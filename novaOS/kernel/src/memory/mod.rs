@@ -505,6 +505,15 @@ pub(crate) const IO_BASE: u64 = 0xffff_c900_0000_0000;
 
 /// Fenêtre superviseur Device/UC dans l'arène dédiée du transport QEMU.
 pub(crate) fn map_io(pa: u64, va: u64) -> Result<()> {
+    map_io_acces(pa, va, Access::ReadWrite)
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "live-logs-6c-qemu"))]
+pub(crate) fn observer_io(pa: u64, va: u64) -> Result<()> {
+    map_io_acces(pa, va, Access::ReadOnly)
+}
+
+fn map_io_acces(pa: u64, va: u64, acces: Access) -> Result<()> {
     if (pa | va) % PAGE != 0
         || pa > frames::PHYS_MASK
         || !(IO_BASE..IO_BASE + 0x100_0000).contains(&va)
@@ -518,7 +527,7 @@ pub(crate) fn map_io(pa: u64, va: u64) -> Result<()> {
         {
             return Err(Error::Reserved);
         }
-        let desc = paging::leaf(pa, Access::ReadWrite, paging::device_cache()?);
+        let desc = paging::leaf(pa, acces, paging::device_cache()?);
         match m.space.descriptor(&m.frames, va) {
             Ok(old) if paging::matches(old, desc) => return Ok(()),
             Ok(_) => return Err(Error::Occupied),

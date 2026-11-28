@@ -35,6 +35,8 @@ fn write(off: usize, value: u32) {
 mod calibrage;
 #[cfg(feature = "live-apic-6b1")]
 pub use calibrage::prepare;
+#[cfg(feature = "live-logs-6c-qemu")]
+pub(crate) use calibrage::releve_journal;
 #[cfg(feature = "live-apic-6b1")]
 pub(super) use calibrage::{bsp_local, measured_tsc};
 

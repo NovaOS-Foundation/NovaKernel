@@ -16,6 +16,7 @@ live-smp-6b = ["live-video-6a"]
 live-smp-6b-pannes = ["live-smp-6b"]
 live-apic-6b1 = ["live-smp-6b"]
 live-logs-6c = ["live-apic-6b1"]
+live-logs-6c-qemu = ["live-logs-6c", "dep:ed25519-dalek"]
 live-logs-6c-pannes = ["live-logs-6c", "live-apic-6b1-pannes"]
 live-apic-6b1-pannes = ["live-apic-6b1", "live-smp-6b-pannes"]
 novaauth-lab = []
@@ -48,6 +49,7 @@ installation-gpt = ["systeme-gpt"]
 
 [dependencies]
 limine = "=0.5.0"
+ed25519-dalek = { version = "=2.2.0", optional = true, default-features = false }
 font8x8 = { version = "0.3.1", default-features = false }
 sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
 hmac = { version = "=0.12.1", default-features = false, optional = true }

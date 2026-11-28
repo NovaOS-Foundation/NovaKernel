@@ -26,6 +26,18 @@ static NOVA6C_SATURE: AtomicU64 = AtomicU64::new(0);
 #[unsafe(no_mangle)]
 static NOVA6C_EVENEMENTS_V1: [Entree; CAPACITE] = [const { Entree::VIDE }; CAPACITE];
 
+#[cfg(feature = "live-logs-6c-qemu")]
+pub(crate) fn visiter(mut voir: impl FnMut([u64; 5])) -> bool {
+    for ligne in &NOVA6C_EVENEMENTS_V1 {
+        let ty = ligne.valide.load(Ordering::Acquire);
+        if ty == 0 { break; }
+        let v = &ligne.champs;
+        voir([ty, v[0].load(Ordering::Relaxed), v[1].load(Ordering::Relaxed),
+              v[2].load(Ordering::Relaxed), v[3].load(Ordering::Relaxed)]);
+    }
+    NOVA6C_SATURE.load(Ordering::Acquire) == 0
+}
+
 pub(crate) fn event(type_evenement: u64, champs: [u64; 4]) {
     // Un refus sur un autre CPU peut interrompre la publication. Chaque producteur
     // réserve sa propre entrée. Le lecteur consomme le préfixe publié en Acquire.

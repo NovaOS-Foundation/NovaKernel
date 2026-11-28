@@ -49,6 +49,18 @@ macro_rules! request {
     };
 }
 
+// Limine 10.8.5 désactive les remappeurs x86 avant le saut si cette requête
+// manque. La crate 0.5 ne déclare pas encore ce type. Le dernier mot est la
+// réponse écrite par le chargeur. Son acquittement ne prouve pas l'isolation.
+#[cfg(all(target_arch = "x86_64", feature = "live-logs-6c"))]
+#[used]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".limine_requests")]
+static mut NOVA6C_KEEP_IOMMU: [u64; 6] = [
+    0xc7b1dd30df4c8b88, 0x0a82e883a194f07b,
+    0x8ebaabe51f490179, 0x2aa86a59ffb4ab0f, 0, 0,
+];
+
 request!(RSDP: limine::request::RsdpRequest = limine::request::RsdpRequest::new());
 #[cfg(target_arch = "aarch64")]
 request!(DTB: limine::request::DeviceTreeBlobRequest = limine::request::DeviceTreeBlobRequest::new());

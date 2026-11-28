@@ -21,6 +21,8 @@ mod input;
 mod live_video;
 #[cfg(all(target_arch = "x86_64", feature = "live-logs-6c"))]
 mod live_logs;
+#[cfg(all(target_arch = "x86_64", feature = "live-logs-6c-qemu"))]
+mod live_usb;
 #[cfg(all(target_arch = "x86_64", feature = "live-smp-6b"))]
 mod live_smp;
 
@@ -90,6 +92,8 @@ pub extern "C" fn nova_start() -> ! {
     heap::install(memory);
     #[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
     live_video::jalon(live_video::MEMOIRE);
+    #[cfg(all(target_arch = "x86_64", feature = "live-logs-6c-qemu"))]
+    live_usb::initialiser();
     if scenario.starts_with(b"heap-") {
         heap::test(scenario);
     }

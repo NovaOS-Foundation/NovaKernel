@@ -71,6 +71,7 @@ pub fn discover() {
     COUNT.store(next, Ordering::Release);
 }
 
+#[cfg_attr(feature = "live-logs-6c-qemu", inline(never))]
 pub fn launch() {
     if count() == 1 {
         #[cfg(all(target_arch = "x86_64", feature = "live-apic-6b1"))]

@@ -142,6 +142,11 @@ pub fn debut() {
     jalon(ENTREE);
 }
 
+#[cfg(feature = "live-logs-6c-qemu")]
+pub(crate) fn persistance(texte:&[u8]) {
+    surface(|slot| if let Some(s)=slot {ligne(s,28,texte);});
+}
+
 pub fn jalon(bit: u64) {
     let mut smp = *b"4  SMP verifie - 00 CPU";
     let mut evenement = bit;
@@ -215,6 +220,8 @@ pub fn terminer(normal: bool) {
     }
     consigner(TERMINE);
     let fin = NOVA6A_JOURNAL.fetch_or(TERMINE, Ordering::AcqRel) | TERMINE;
+    #[cfg(feature = "live-logs-6c-qemu")]
+    crate::live_usb::terminer(fin);
     if let Some(ecrire) = crate::arch::DIAGNOSTIC {
         ecrire(format_args!(
             "NOVA6A journal={fin:#x} refus=R{:02}",
