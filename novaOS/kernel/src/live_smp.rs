@@ -82,6 +82,22 @@ pub(crate) fn check_time() {
         timeout();
     }
 }
-pub(crate) fn watchdog() {
+pub(crate) fn watchdog(_user: bool) {
     if smp::index() == 0 { check_time(); }
+    #[cfg(feature = "live-smp-6b-pannes")]
+    if _user && smp::index() == smp::count() - 1 && injection(4) {
+        // Panne locale après interruption de Ring 3, avant sélection du prochain TCB.
+        // Aucun verrou acquis. Le BSP peut constater la panne et demander l’arrêt.
+        NOVA6B_ORDO_FIGE.store(1 << smp::index(), Ordering::Release);
+        loop {
+            smp::check_stop();
+            // Isoler la décision d’ordonnancement. Les invalidations CPU restent acquittées.
+            crate::arch::poll_translation();
+            core::hint::spin_loop();
+        }
+    }
 }
+
+#[cfg(feature = "live-smp-6b-pannes")]
+#[unsafe(no_mangle)]
+static NOVA6B_ORDO_FIGE: AtomicU64 = AtomicU64::new(0);

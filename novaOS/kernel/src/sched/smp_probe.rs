@@ -17,6 +17,8 @@ fn participate() {
     let bit = 1 << cpu;
     let goal = (1 << smp::count()) - 1;
     let first = PULSES[cpu].load(Ordering::Relaxed);
+    #[cfg(not(all(target_arch = "x86_64", feature = "live-smp-6b")))]
+    let start = ticks();
     #[cfg(all(target_arch = "x86_64", feature = "live-smp-6b-pannes"))]
     if crate::live_smp::injection(2) && cpu == smp::count() - 1 {
         loop { core::hint::spin_loop(); } // AP préemptible qui n'acquitte pas le rendez-vous.
@@ -28,6 +30,10 @@ fn participate() {
         if cpu == 0 {
             crate::live_smp::check_time();
             crate::live_smp::meeting(ARRIVED.load(Ordering::Acquire), DONE.load(Ordering::Acquire));
+        }
+        #[cfg(not(all(target_arch = "x86_64", feature = "live-smp-6b")))]
+        if cpu == 0 {
+            assert!(ticks().wrapping_sub(start) < 5 * u64::from(HZ), "rendez-vous SMP expiré");
         }
         core::hint::spin_loop();
     }

@@ -469,7 +469,7 @@ pub(crate) fn tick(user: bool) {
     crate::smp::check_stop();
     smp_probe::pulse();
     #[cfg(all(target_arch = "x86_64", feature = "live-smp-6b"))]
-    crate::live_smp::watchdog();
+    crate::live_smp::watchdog(user);
     let irq = Guard::new();
     assert!(!irq.was_enabled(), "tick hors interruption");
     #[cfg(feature = "materiel-lab")]
