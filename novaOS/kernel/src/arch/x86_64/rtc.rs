@@ -6,6 +6,21 @@ fn register(index: u8) -> u8 {
     Port::RtcData.read()
 }
 
+/// Sonde bornée du BSP avant lancement des AP, sérialisée avec les autres accès CMOS.
+#[cfg(feature = "live-apic-6b1")]
+pub(super) fn calibration_second() -> Option<u8> {
+    let _irq = crate::hal::interrupts::Guard::new();
+    if register(0x0a) & 0x80 != 0 || register(0x0d) & 0x80 == 0 { return None; }
+    let mode = register(0x0b);
+    let raw = register(0);
+    if register(0x0a) & 0x80 != 0 || mode & 0x80 != 0 { return None; }
+    let sec = if mode & 4 != 0 { raw } else {
+        if raw & 15 > 9 { return None; }
+        (raw >> 4) * 10 + (raw & 15)
+    };
+    (sec < 60).then_some(sec)
+}
+
 fn sample() -> Option<[u8; 8]> {
     if register(0x0a) & 0x80 != 0 || register(0x0d) & 0x80 == 0 {
         return None;

@@ -2,6 +2,8 @@ pub(crate) mod context;
 mod interrupts;
 mod keyboard;
 mod lapic;
+#[cfg(feature = "live-apic-6b1")]
+pub(crate) use lapic::prepare as prepare_boot_timer;
 pub(crate) mod paging;
 mod ports;
 pub(crate) mod rtc;

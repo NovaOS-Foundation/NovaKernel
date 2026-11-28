@@ -13,7 +13,7 @@ pub const SMP: u64 = 8;
 const TERMINE: u64 = 16;
 const SANS_ECRAN: u64 = 256;
 const LARGEUR: usize = 256;
-const HAUTEUR: usize = if cfg!(feature = "live-smp-6b") { 232 } else { 88 };
+const HAUTEUR: usize = if cfg!(feature = "live-apic-6b1") { 366 } else if cfg!(feature = "live-smp-6b") { 232 } else { 88 };
 
 // Bits 0..4 : jalons, bit 8 : sans vidéo, bits 16..23 : premier refus.
 #[unsafe(no_mangle)]
@@ -110,6 +110,15 @@ pub(crate) fn details(stage: &str, started: u64, scheduled: u64, arrived: u64, d
             format_ligne(s, 6, format_args!("CPU {:02} partis {:02} sched {:02}", crate::smp::count(), started.count_ones(), scheduled.count_ones()));
             format_ligne(s, 7, format_args!("RDV {arrived:04x} finis {done:04x}"));
             format_ligne(s, 8, format_args!("Etape {stage}"));
+        }
+    });
+}
+
+#[cfg(feature = "live-apic-6b1")]
+pub(crate) fn calibration(lignes: &[core::fmt::Arguments<'_>]) {
+    surface(|slot| {
+        if let Some(s) = slot {
+            for (i, &args) in lignes.iter().enumerate() { format_ligne(s, 17 + i, args); }
         }
     });
 }

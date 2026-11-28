@@ -50,6 +50,11 @@ fn worker() {
 
 pub(crate) fn run() -> ! {
     let n = smp::count();
+    #[cfg(all(target_arch = "x86_64", feature = "live-apic-6b1"))]
+    hal::log(format_args!("SMP octets core={} slot={} ready={} slots={} courants={} capacite_slots={}",
+        size_of::<super::Core>(), size_of::<Option<super::Thread>>(), size_of::<super::Ready>(),
+        super::with(|s| s.slots.len()), size_of::<[usize; smp::MAX_CPUS]>(),
+        super::with(|s| s.slots.capacity())));
     let memory = crate::heap::audit(true);
     hal::log(format_args!(
         "SMP memoire cpu={n} libres={} tas={}",

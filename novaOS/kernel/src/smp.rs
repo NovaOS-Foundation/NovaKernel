@@ -73,6 +73,11 @@ pub fn discover() {
 
 pub fn launch() {
     if count() == 1 {
+        #[cfg(all(target_arch = "x86_64", feature = "live-apic-6b1"))]
+        {
+            crate::smp_stage!(Apic);
+            arch::prepare_boot_timer();
+        }
         return;
     }
     crate::smp_stage!(Apic);

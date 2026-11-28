@@ -31,6 +31,14 @@ fn write(off: usize, value: u32) {
     unsafe { ((BASE + off) as *mut u32).write_volatile(value) }
 }
 
+#[cfg(feature = "live-apic-6b1")]
+mod calibrage;
+#[cfg(feature = "live-apic-6b1")]
+pub use calibrage::prepare;
+#[cfg(feature = "live-apic-6b1")]
+pub(super) use calibrage::{bsp_local, measured_tsc};
+
+#[cfg(not(feature = "live-apic-6b1"))]
 pub fn prepare() {
     let base = read_msr(0x1b);
     assert_ne!(base & (1 << 11), 0, "LAPIC inactif");
@@ -77,6 +85,8 @@ pub fn start() {
 }
 pub extern "C" fn tick(cs: usize) {
     write(0xb0, 0);
+    #[cfg(feature = "live-apic-6b1")]
+    if smp::index() == 0 { calibrage::interrupt(); }
     sched::tick(cs & 3 == 3);
 }
 pub extern "C" fn ipi() {
