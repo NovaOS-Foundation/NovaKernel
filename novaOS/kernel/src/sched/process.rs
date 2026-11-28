@@ -576,11 +576,21 @@ fn measure(phase: &str) {
 // utilisateur en progrès sur chaque PE avant de libérer les processus.
 pub(super) fn smp_users() {
     let n = crate::smp::count();
+    // Réserver un TCB idle par CPU et celui du coordinateur. Chaque CPU de
+    // chaque groupe conserve deux processus concurrents épinglés sur lui.
+    let par_groupe = (MAX - n - 1) / 2;
+    assert!(par_groupe > 0);
+    for base in (0..n).step_by(par_groupe) {
+        let largeur = (n - base).min(par_groupe);
+        smp_users_group(base, largeur);
+    }
+}
+
+fn smp_users_group(base: usize, largeur: usize) {
     let mut children = alloc::vec::Vec::new();
-    assert!(n <= 4, "sonde dimensionnée pour 1 à 4 CPU");
     // Deux calculs par CPU imposent une permutation, y compris sur les AP.
-    for i in 0..2 * n {
-        let child = demo::spawn_pinned(i % n, 27 + i as u64);
+    for i in 0..2 * largeur {
+        let child = demo::spawn_pinned(base + i % largeur, 27 + i as u64);
         children.push(child);
     }
     let start = ticks();
@@ -603,7 +613,7 @@ pub(super) fn smp_users() {
         sleep(1);
     }
     for (i, child) in children.into_iter().enumerate() {
-        let cpu = i % n;
+        let cpu = base + i % largeur;
         with(|s| {
             let p = s.processes.get(child.0);
             assert_eq!(p.preempted_on, 1 << cpu);

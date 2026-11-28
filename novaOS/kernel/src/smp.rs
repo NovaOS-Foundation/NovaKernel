@@ -75,9 +75,15 @@ pub fn launch() {
     if count() == 1 {
         return;
     }
+    crate::smp_stage!(Apic);
     arch::prepare_secondaries();
+    crate::smp_stage!(Launch);
     IPI_READY.store(true, Ordering::Release);
     for cpu in boot::processors().unwrap().cpus() {
+        #[cfg(all(target_arch = "x86_64", feature = "live-smp-6b-pannes"))]
+        if crate::live_smp::injection(1) && identity(cpu) == hardware(count() - 1) {
+            continue;
+        }
         if boot::scenario() == b"smp-ap-absent"
             && cpu.extra.load(Ordering::Relaxed) as usize == count() - 1
         {
@@ -93,6 +99,8 @@ unsafe extern "C" fn secondary(info: &limine::mp::Cpu) -> ! {
     hal::interrupts::mask();
     let cpu = info.extra.load(Ordering::Acquire) as usize;
     assert!(cpu > 0 && cpu < count() && hardware(cpu) == arch::cpu_id());
+    #[cfg(all(target_arch = "x86_64", feature = "live-smp-6b"))]
+    crate::live_smp::started(cpu);
     check_stop();
     arch::init_secondary(cpu);
     crate::sched::secondary(cpu)

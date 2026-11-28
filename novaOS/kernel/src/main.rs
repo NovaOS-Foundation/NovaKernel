@@ -19,6 +19,16 @@ mod heap;
 mod input;
 #[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
 mod live_video;
+#[cfg(all(target_arch = "x86_64", feature = "live-smp-6b"))]
+mod live_smp;
+
+macro_rules! smp_stage {
+    ($stage:ident) => {
+        #[cfg(all(target_arch = "x86_64", feature = "live-smp-6b"))]
+        crate::live_smp::stage(crate::live_smp::Stage::$stage);
+    };
+}
+pub(crate) use smp_stage;
 mod memory;
 mod sched;
 mod smp;
@@ -38,6 +48,7 @@ pub extern "C" fn nova_start() -> ! {
     #[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
     live_video::debut();
     smp::discover();
+    smp_stage!(Topology);
     hal::init();
     #[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
     if boot::scenario() != b"smp-test" {
@@ -84,6 +95,7 @@ pub extern "C" fn nova_start() -> ! {
 fn main_thread() {
     #[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
     live_video::jalon(live_video::ORDONNANCEUR);
+    smp_stage!(Bsp);
     boot_id::init();
     // Le diagnostic capture les tables tant que le chargeur les possède, sur le BSP seul.
     #[cfg(all(target_arch = "x86_64", feature = "net-q35-lab"))]
@@ -118,16 +130,28 @@ fn main_thread() {
         };
         (mode, admission)
     });
+    smp_stage!(Launch);
     crate::smp::launch();
+    smp_stage!(Online);
     let start = sched::ticks();
+    #[cfg(all(target_arch = "x86_64", feature = "live-smp-6b"))]
+    let start_cycles = hal::timer::counter();
     while crate::smp::ONLINE.load(core::sync::atomic::Ordering::Acquire)
         != (1 << crate::smp::count()) - 1
     {
+        #[cfg(all(target_arch = "x86_64", feature = "live-smp-6b"))]
+        {
+            live_smp::refresh();
+            if hal::timer::counter().wrapping_sub(start_cycles) > arch::stop_budget().saturating_mul(10) {
+                live_smp::timeout();
+            }
+        }
         if sched::ticks().wrapping_sub(start) >= 5 * u64::from(sched::HZ) {
             smp::shutdown("amorcage", format_args!("secondaire sans acquittement"));
         }
         core::hint::spin_loop();
     }
+    smp_stage!(Handoff);
     let (args, screen) = boot::handoff();
     // Sûreté : tous les CPU exécutent leur pile privée et leurs propres tables, GDT/TSS
     // ou VBAR. Les réponses ont été copiées ; aucun lecteur Limine ne subsiste.

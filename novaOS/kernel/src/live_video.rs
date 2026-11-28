@@ -13,7 +13,7 @@ pub const SMP: u64 = 8;
 const TERMINE: u64 = 16;
 const SANS_ECRAN: u64 = 256;
 const LARGEUR: usize = 256;
-const HAUTEUR: usize = 88;
+const HAUTEUR: usize = if cfg!(feature = "live-smp-6b") { 232 } else { 88 };
 
 // Bits 0..4 : jalons, bit 8 : sans vidéo, bits 16..23 : premier refus.
 #[unsafe(no_mangle)]
@@ -68,6 +68,50 @@ fn ligne(ecran: &mut Screen, index: usize, texte: &[u8]) {
             }
         }
     }
+}
+
+#[cfg(feature = "live-smp-6b")]
+fn format_ligne(s: &mut Screen, index: usize, args: core::fmt::Arguments<'_>) {
+    use core::fmt::Write;
+    struct Texte { octets: [u8; 31], n: usize }
+    impl Write for Texte {
+        fn write_str(&mut self, txt: &str) -> core::fmt::Result {
+            let fin = self.n + txt.len();
+            let dst = self.octets.get_mut(self.n..fin).ok_or(core::fmt::Error)?;
+            dst.copy_from_slice(txt.as_bytes());
+            self.n = fin;
+            Ok(())
+        }
+    }
+    let mut t = Texte { octets: [0; 31], n: 0 };
+    if t.write_fmt(args).is_ok() { ligne(s, index, &t.octets[..t.n]); }
+}
+
+#[cfg(feature = "live-smp-6b")]
+pub(crate) fn ids_apic() {
+    surface(|slot| {
+        if let Some(s) = slot {
+            for cpu in (0..crate::smp::count()).step_by(2) {
+                let id = crate::smp::hardware(cpu);
+                if cpu + 1 < crate::smp::count() {
+                    format_ligne(s, 9 + cpu / 2, format_args!("APIC {cpu:02}: {id:08x} {:08x}", crate::smp::hardware(cpu + 1)));
+                } else {
+                    format_ligne(s, 9 + cpu / 2, format_args!("APIC {cpu:02}: {id:08x}"));
+                }
+            }
+        }
+    });
+}
+
+#[cfg(feature = "live-smp-6b")]
+pub(crate) fn details(stage: &str, started: u64, scheduled: u64, arrived: u64, done: u64) {
+    surface(|slot| {
+        if let Some(s) = slot {
+            format_ligne(s, 6, format_args!("CPU {:02} partis {:02} sched {:02}", crate::smp::count(), started.count_ones(), scheduled.count_ones()));
+            format_ligne(s, 7, format_args!("RDV {arrived:04x} finis {done:04x}"));
+            format_ligne(s, 8, format_args!("Etape {stage}"));
+        }
+    });
 }
 
 pub fn debut() {

@@ -468,6 +468,8 @@ fn dispatch_measured(why: Reason, masked_since: u64) {
 pub(crate) fn tick(user: bool) {
     crate::smp::check_stop();
     smp_probe::pulse();
+    #[cfg(all(target_arch = "x86_64", feature = "live-smp-6b"))]
+    crate::live_smp::watchdog();
     let irq = Guard::new();
     assert!(!irq.was_enabled(), "tick hors interruption");
     #[cfg(feature = "materiel-lab")]
@@ -618,6 +620,8 @@ pub fn live(id: Id) -> bool {
 extern "C" fn trampoline() -> ! {
     let cpu = crate::smp::index();
     let entry = with(|s| s.thread(s.current()).entry);
+    #[cfg(all(target_arch = "x86_64", feature = "live-smp-6b"))]
+    crate::live_smp::scheduled(cpu);
     crate::smp::ONLINE.fetch_or(1 << cpu, Ordering::Release);
     context::enable();
     entry();

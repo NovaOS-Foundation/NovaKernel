@@ -1,4 +1,4 @@
-//! LAPIC xAPIC en UC. La fenêtre est également celle de la route disque VT-d.
+//! LAPIC du CPU. En xAPIC la fenêtre UC reste celle de la route disque VT-d.
 use crate::{sched, smp};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -9,20 +9,42 @@ static INVALIDATE: AtomicU64 = AtomicU64::new(0);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static ACK: [AtomicU64; smp::MAX_CPUS] = [const { AtomicU64::new(0) }; smp::MAX_CPUS];
 
+static X2: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn read_msr(msr: u32) -> u64 {
+    let (lo, hi): (u32, u32);
+    // Sûreté : ce module utilise uniquement IA32_APIC_BASE et les registres LAPIC admis.
+    unsafe { core::arch::asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nostack)); }
+    (u64::from(hi) << 32) | u64::from(lo)
+}
+fn write_msr(msr: u32, value: u64) {
+    // Sûreté : uniquement en x2APIC actif, pour les mêmes opérations locales de timer et d'IPI.
+    unsafe { core::arch::asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nostack)); }
+}
+
 fn read(off: usize) -> u32 {
+    if X2.load(Ordering::Acquire) { return read_msr(0x800 + (off >> 4) as u32) as u32; }
     unsafe { ((BASE + off) as *const u32).read_volatile() }
 }
 fn write(off: usize, value: u32) {
+    if X2.load(Ordering::Acquire) { write_msr(0x800 + (off >> 4) as u32, u64::from(value)); return; }
     unsafe { ((BASE + off) as *mut u32).write_volatile(value) }
 }
 
 pub fn prepare() {
-    let (lo, hi): (u32, u32);
-    unsafe {
-        core::arch::asm!("rdmsr", in("ecx") 0x1bu32, out("eax") lo, out("edx") hi);
+    let base = read_msr(0x1b);
+    assert_ne!(base & (1 << 11), 0, "LAPIC inactif");
+    let x2 = base & (1 << 10) != 0;
+    #[cfg(feature = "live-smp-6b")]
+    assert_eq!(x2, crate::boot::processors().unwrap().flags().contains(limine::mp::ResponseFlags::X2APIC), "mode APIC incohérent");
+    #[cfg(not(feature = "live-smp-6b"))]
+    assert!(!x2, "xAPIC attendu");
+    X2.store(x2, Ordering::Release);
+    if !x2 {
+        assert!((0..smp::count()).all(|cpu| smp::hardware(cpu) < 255), "destination xAPIC hors portée");
+        crate::memory::map_io(base & !0xfff, BASE as u64).expect("fenêtre xAPIC UC");
     }
-    assert_eq!((lo & 0xc00, hi), (0x800, 0), "xAPIC attendu");
-    crate::memory::map_io((lo & !0xfff) as u64, BASE as u64).expect("fenêtre xAPIC UC");
+    crate::hal::log(format_args!("SMP LAPIC {}", if x2 { "x2APIC" } else { "xAPIC" }));
     write(0xf0, read(0xf0) | 0x1ff);
     write(0x3e0, 3);
     write(0x320, (1 << 16) | 0xe0);
@@ -30,6 +52,8 @@ pub fn prepare() {
     let tsc = super::timer::counter();
     let start = sched::ticks();
     while sched::ticks() - start < 8 {
+        #[cfg(feature = "live-smp-6b")]
+        crate::live_smp::check_time();
         core::hint::spin_loop();
     }
     let elapsed = sched::ticks() - start;
@@ -42,7 +66,10 @@ pub fn prepare() {
     PERIOD.store(period as u32, Ordering::Release);
 }
 pub fn start() {
-    assert_eq!(read(0x20) >> 24, crate::arch::cpu_id() as u32);
+    let x2 = X2.load(Ordering::Acquire);
+    assert_eq!(read_msr(0x1b) & 0xc00, if x2 { 0xc00 } else { 0x800 }, "mode LAPIC secondaire");
+    let raw = read(0x20);
+    assert_eq!(if x2 { raw } else { raw >> 24 }, crate::arch::cpu_id() as u32);
     write(0xf0, read(0xf0) | 0x1ff);
     write(0x3e0, 3);
     write(0x320, (1 << 17) | 0xe0);
@@ -86,8 +113,7 @@ pub fn shootdown(va: u64) {
             continue;
         }
         wait_delivery(start);
-        write(0x310, (smp::hardware(cpu) as u32) << 24);
-        write(0x300, 0xe1);
+        send(smp::hardware(cpu) as u32, 0xe1);
         while ACK[cpu].load(Ordering::Acquire) != seq {
             assert!(
                 super::timer::counter().wrapping_sub(start)
@@ -100,7 +126,7 @@ pub fn shootdown(va: u64) {
 }
 
 fn wait_delivery(start: u64) {
-    while read(0x300) & (1 << 12) != 0 {
+    while !X2.load(Ordering::Acquire) && read(0x300) & (1 << 12) != 0 {
         assert!(
             super::timer::counter().wrapping_sub(start) < TIMEOUT_CYCLES.load(Ordering::Relaxed),
             "IPI non livrée"
@@ -109,14 +135,23 @@ fn wait_delivery(start: u64) {
     }
 }
 
+// ICR x2APIC : destination et commande dans une seule écriture de 64 bits.
+fn send(destination: u32, command: u32) {
+    if X2.load(Ordering::Acquire) {
+        write_msr(0x830, (u64::from(destination) << 32) | u64::from(command));
+    } else {
+        write(0x310, destination << 24);
+        write(0x300, command);
+    }
+}
+
 pub fn kick() {
     wait_delivery(super::timer::counter());
-    write(0x300, 0xc0000 | 0xe2);
+    send(0, 0xc0000 | 0xe2);
 }
 pub fn kick_one(cpu: usize) {
     wait_delivery(super::timer::counter());
-    write(0x310, (smp::hardware(cpu) as u32) << 24);
-    write(0x300, 0xe2);
+    send(smp::hardware(cpu) as u32, 0xe2);
 }
 pub extern "C" fn wake() {
     write(0xb0, 0);
@@ -125,8 +160,8 @@ pub extern "C" fn wake() {
 
 // Pas d'attente ICR dans le chemin fatal. Le timer local relaie aussi la demande.
 pub fn stop_ipi() {
-    if read(0x300) & (1 << 12) == 0 {
-        write(0x300, 0xc0000 | 0xe2);
+    if X2.load(Ordering::Acquire) || read(0x300) & (1 << 12) == 0 {
+        send(0, 0xc0000 | 0xe2);
     }
 }
 pub fn stop_budget() -> u64 {

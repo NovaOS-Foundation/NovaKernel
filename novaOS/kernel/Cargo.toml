@@ -12,6 +12,8 @@ bench = false
 
 [features]
 live-video-6a = []
+live-smp-6b = ["live-video-6a"]
+live-smp-6b-pannes = ["live-smp-6b"]
 novaauth-lab = []
 materiel-lab = []
 vtd-lab = ["materiel-lab"]

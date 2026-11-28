@@ -12,18 +12,31 @@ static RELEASE: AtomicBool = AtomicBool::new(false);
 pub(super) fn pulse() {
     PULSES[smp::index()].fetch_add(1, Ordering::Relaxed);
 }
-fn worker() {
+fn participate() {
     let cpu = smp::index();
     let bit = 1 << cpu;
     let goal = (1 << smp::count()) - 1;
     let first = PULSES[cpu].load(Ordering::Relaxed);
+    #[cfg(all(target_arch = "x86_64", feature = "live-smp-6b-pannes"))]
+    if crate::live_smp::injection(2) && cpu == smp::count() - 1 {
+        loop { core::hint::spin_loop(); } // AP préemptible qui n'acquitte pas le rendez-vous.
+    }
     assert_eq!(ARRIVED.fetch_or(bit, Ordering::AcqRel) & bit, 0);
     while ARRIVED.load(Ordering::Acquire) != goal || PULSES[cpu].load(Ordering::Relaxed) - first < 4
     {
+        #[cfg(all(target_arch = "x86_64", feature = "live-smp-6b"))]
+        if cpu == 0 {
+            crate::live_smp::check_time();
+            crate::live_smp::meeting(ARRIVED.load(Ordering::Acquire), DONE.load(Ordering::Acquire));
+        }
         core::hint::spin_loop();
     }
     OBSERVED[cpu].store(hal::cpu::id(), Ordering::Release);
     DONE.fetch_or(bit, Ordering::Release);
+}
+
+fn worker() {
+    participate();
     while !RELEASE.load(Ordering::Acquire) {
         core::hint::spin_loop();
     }
@@ -36,23 +49,34 @@ pub(crate) fn run() -> ! {
         "SMP memoire cpu={n} libres={} tas={}",
         memory.free_pages, memory.occupied
     ));
+    crate::smp_stage!(Clock);
     let freq = hal::timer::counter_hz();
+    #[cfg(all(target_arch = "x86_64", feature = "live-smp-6b"))]
+    crate::live_smp::arm(freq);
     profile::ACTIVE.store(true, Ordering::Release);
     hal::log(format_args!("SMP frequence={freq}"));
+    crate::smp_stage!(Users);
     process::smp_users();
+    crate::smp_stage!(Compute);
     compute(n, freq);
+    crate::smp_stage!(Ipc);
     process::ipc::smp_roundtrip(freq);
     let preemptions = with(|s| s.stats.preemptions);
     hal::log(format_args!("SMP preemptions={preemptions}"));
     if n > 1 {
+        crate::smp_stage!(Tlb);
         remote_translations();
     }
+    crate::smp_stage!(Meeting);
     let mut tasks = Vec::new();
-    for cpu in 0..n {
+    // Le coordinateur est déjà épinglé au BSP. Son propre TCB complète le
+    // rendez-vous, y compris quand les 16 piles idle sont réservées.
+    for cpu in 1..n {
         tasks.push(spawn_on(worker, 1 << cpu).expect("travailleur SMP"));
     }
     let goal = (1 << n) - 1;
     let start = ticks();
+    participate();
     while DONE.load(Ordering::Acquire) != goal {
         assert!(
             ticks() - start < 5 * u64::from(HZ),
@@ -60,6 +84,8 @@ pub(crate) fn run() -> ! {
         );
         yield_now();
     }
+    #[cfg(all(target_arch = "x86_64", feature = "live-smp-6b"))]
+    crate::live_smp::meeting(goal, goal);
     RELEASE.store(true, Ordering::Release);
     while tasks.iter().copied().any(live) {
         yield_now();
@@ -71,6 +97,7 @@ pub(crate) fn run() -> ! {
             PULSES[cpu].load(Ordering::Relaxed)
         ));
     }
+    crate::smp_stage!(Migration);
     if n > 1 {
         let from = smp::index();
         let migrator = spawn_on(migrate, 1 << from).unwrap();
@@ -82,6 +109,7 @@ pub(crate) fn run() -> ! {
         }
     }
     profile::report();
+    crate::smp_stage!(Park);
     smp::request_park();
     while smp::ONLINE.load(Ordering::Acquire) != 1 {
         assert!(
@@ -90,6 +118,7 @@ pub(crate) fn run() -> ! {
         );
         yield_now();
     }
+    crate::smp_stage!(Complete);
     hal::log(format_args!("SMP stationnes={} en_ligne=1", n - 1));
     #[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
     crate::live_video::jalon(crate::live_video::SMP);
@@ -183,6 +212,10 @@ fn remote_translations() {
 static COMPUTE_GO: AtomicBool = AtomicBool::new(false);
 static COMPLETED: AtomicUsize = AtomicUsize::new(0);
 fn calculate() {
+    #[cfg(all(target_arch = "x86_64", feature = "live-smp-6b-pannes"))]
+    if crate::live_smp::injection(3) {
+        loop { core::hint::spin_loop(); } // Des tâches restent exécutables, sans résultat.
+    }
     while !COMPUTE_GO.load(Ordering::Acquire) {
         yield_now();
     }

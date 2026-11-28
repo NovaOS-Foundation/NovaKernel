@@ -31,11 +31,15 @@ pub fn counter() -> u64 {
 pub fn counter_hz() -> u64 {
     let start = crate::sched::ticks();
     while crate::sched::ticks() == start {
+        #[cfg(feature = "live-smp-6b")]
+        crate::live_smp::check_time();
         core::hint::spin_loop();
     }
     let first = crate::sched::ticks();
     let a = counter();
     while crate::sched::ticks() - first < 64 {
+        #[cfg(feature = "live-smp-6b")]
+        crate::live_smp::check_time();
         core::hint::spin_loop();
     }
     (counter() - a) * u64::from(crate::sched::HZ) / (crate::sched::ticks() - first)

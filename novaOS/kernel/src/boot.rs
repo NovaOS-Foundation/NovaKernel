@@ -93,6 +93,9 @@ request!(MAP: MemoryMapRequest = MemoryMapRequest::new());
 request!(HHDM: HhdmRequest = HhdmRequest::new());
 request!(IMAGE: ExecutableAddressRequest = ExecutableAddressRequest::new());
 request!(MODE: PagingModeRequest = PagingModeRequest::new().with_max_mode(Mode::FOUR_LEVEL));
+#[cfg(all(target_arch = "x86_64", feature = "live-smp-6b"))]
+request!(MP: limine::request::MpRequest = limine::request::MpRequest::new().with_flags(limine::mp::RequestFlags::X2APIC));
+#[cfg(not(all(target_arch = "x86_64", feature = "live-smp-6b")))]
 request!(MP: limine::request::MpRequest = limine::request::MpRequest::new());
 pub(crate) fn processors() -> Option<&'static limine::response::MpResponse> {
     assert!(!RETIRED.load(core::sync::atomic::Ordering::Acquire));
