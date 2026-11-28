@@ -31,6 +31,9 @@ pub(crate) fn stage(s: Stage) {
         started(0);
         live_video::ids_apic();
     }
+    #[cfg(feature = "live-logs-6c")]
+    crate::live_logs::event(crate::live_logs::ETAPE_SMP, [s as u64, crate::smp::count() as u64,
+        NOVA6B_PROGRES[1].load(Ordering::Acquire), NOVA6B_PROGRES[2].load(Ordering::Acquire)]);
     drop(irq);
     draw();
 }

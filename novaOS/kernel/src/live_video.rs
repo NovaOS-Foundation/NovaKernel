@@ -13,7 +13,7 @@ pub const SMP: u64 = 8;
 const TERMINE: u64 = 16;
 const SANS_ECRAN: u64 = 256;
 const LARGEUR: usize = 256;
-const HAUTEUR: usize = if cfg!(feature = "live-apic-6b1") { 366 } else if cfg!(feature = "live-smp-6b") { 232 } else { 88 };
+const HAUTEUR: usize = if cfg!(feature = "live-logs-6c") { 379 } else if cfg!(feature = "live-apic-6b1") { 366 } else if cfg!(feature = "live-smp-6b") { 232 } else { 88 };
 
 // Bits 0..4 : jalons, bit 8 : sans vidéo, bits 16..23 : premier refus.
 #[unsafe(no_mangle)]
@@ -22,6 +22,8 @@ static NOVA6A_JOURNAL: AtomicU64 = AtomicU64::new(0);
 #[unsafe(no_mangle)]
 static NOVA6A_EVENEMENTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 fn consigner(code: u64) {
+    #[cfg(feature = "live-logs-6c")]
+    crate::live_logs::event(crate::live_logs::JALON, [code, 0, 0, 0]);
     for cellule in &NOVA6A_EVENEMENTS {
         if cellule
             .compare_exchange(0, code, Ordering::Release, Ordering::Relaxed)
@@ -133,6 +135,8 @@ pub fn debut() {
         *slot = video;
         if let Some(s) = slot {
             ligne(s, 0, b"NovaOS - Diagnostic noyau");
+            #[cfg(feature = "live-logs-6c")]
+            ligne(s, 28, b"Journal RAM - USB sans bail");
         }
     });
     jalon(ENTREE);

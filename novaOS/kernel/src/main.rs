@@ -19,6 +19,8 @@ mod heap;
 mod input;
 #[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
 mod live_video;
+#[cfg(all(target_arch = "x86_64", feature = "live-logs-6c"))]
+mod live_logs;
 #[cfg(all(target_arch = "x86_64", feature = "live-smp-6b"))]
 mod live_smp;
 
@@ -83,6 +85,8 @@ pub extern "C" fn nova_start() -> ! {
         memory.report("init", memory::Resident::default());
     }
     let kernel_space = memory.space_id();
+    #[cfg(all(target_arch = "x86_64", feature = "live-logs-6c"))]
+    live_logs::event(live_logs::PAGES_LIBRES, [memory.free_pages(), 0, 0, 0]);
     heap::install(memory);
     #[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
     live_video::jalon(live_video::MEMOIRE);
