@@ -82,6 +82,7 @@ fn main() {
         "storage/failure",
         "storage/relay",
         "storage/disk",
+        "storage/stream_disk",
         "storage/requester",
         "storage/control",
         "storage/fileclient",
@@ -107,7 +108,7 @@ fn main() {
             if env::var_os("CARGO_FEATURE_ETHERNET_2B_LAB").is_none() { continue; }
             println!("cargo::rerun-if-changed=../tests/ethernet_v1/phase2b");
         }
-        let file_client = input || (port && matches!(name,"ethernet_port" | "ethernet_client" | "net_preparation")) || name == "ethernet_2b" || matches!(name, "pipe_compute" | "storage/fileclient" | "tmp_sample" | "service_manager" | "system_service" | "journal_service" | "service_control_test" | "cache_client_test" | "storage/managed");
+        let file_client = name == "storage/stream_disk" || input || (port && matches!(name,"ethernet_port" | "ethernet_client" | "net_preparation")) || name == "ethernet_2b" || matches!(name, "pipe_compute" | "storage/fileclient" | "tmp_sample" | "service_manager" | "system_service" | "journal_service" | "service_control_test" | "cache_client_test" | "storage/managed");
         let linker = format!(
             "link-arg=-T{}",
             user.join(if file_client {
@@ -145,7 +146,7 @@ fn main() {
         if name == "net_preparation" && net { rust.args(["--cfg","net_ethernet_lab"]); }
         let compact = name.starts_with("nvme_") || matches!(
             name,
-            "instance_manager" | "instance_sample" | "devices" | "net_preparation" | "edu" | "edu_dma" | "storage/relay" | "storage/disk" | "storage/requester" | "storage/control"
+            "instance_manager" | "instance_sample" | "devices" | "net_preparation" | "edu" | "edu_dma" | "storage/relay" | "storage/disk" | "storage/stream_disk" | "storage/requester" | "storage/control"
         );
         if name == "devices" && env::var_os("CARGO_FEATURE_MATERIEL_LAB").is_some() {
             rust.arg("--cfg").arg("materiel_lab");
@@ -190,6 +191,10 @@ fn main() {
             "ethernet_client" => "ethernet/client",
             "pipe_compute" => "demo",
             "nvme_rw_driver" => "nvme_driver",
+            "storage/stream_disk" => {
+                rust.args(["--cfg", "storage_stream"]);
+                "storage/disk"
+            }
             "storage/managed" => {
                 rust.args(["--cfg", "service_managed"]);
                 "storage/service"
@@ -289,14 +294,18 @@ fn main() {
     if env::var_os("CARGO_FEATURE_NOVAFS_TRANSACTIONS_T3").is_some() {
         println!("cargo::rerun-if-changed=../abi/file_tx.rs");
         println!("cargo::rerun-if-changed=../user/novafs");
-        let t4_variants = [
+        println!("cargo::rerun-if-changed=../tests/novafs_t5/cut_probe.rs");
+        println!("cargo::rerun-if-changed=../tests/novafs_t5/cost_probe.rs");
+        let fault_variants = [
+            ("CARGO_FEATURE_NOVAFS_T5_COST", "t5-cost"),
+            ("CARGO_FEATURE_NOVAFS_T5_CUT", "t5-cut"),
             ("CARGO_FEATURE_NOVAFS_T4_EXIT_F1", "t4-exit-f1"),
             ("CARGO_FEATURE_NOVAFS_T4_EXIT_F2", "t4-exit-f2"),
             ("CARGO_FEATURE_NOVAFS_T4_FLIGHT", "t4-flight"),
         ];
-        let mut enabled = t4_variants.iter().filter(|(name, _)| env::var_os(name).is_some());
+        let mut enabled = fault_variants.iter().filter(|(name, _)| env::var_os(name).is_some());
         let selected = enabled.next();
-        assert!(enabled.next().is_none(), "select one T4 injection");
+        assert!(enabled.next().is_none(), "select one publication fault injection");
         let feature = if let Some((_, selected)) = selected {
             selected
         } else if env::var_os("CARGO_FEATURE_NOVAFS_TRANSACTIONS_T3_DEATH").is_some() {
@@ -347,6 +356,10 @@ fn main() {
     let mut cli = Command::new(env::var_os("CARGO").unwrap());
     if env::var_os("CARGO_FEATURE_NSH_NOVAFS_6F").is_some() {
         cli.args(["build", "--features", "nsh-novafs-6f"]);
+        if env::var_os("CARGO_FEATURE_NOVAFS_TRANSACTIONS_T5_PROBE").is_some() {
+            println!("cargo::rerun-if-changed=../tests/novafs_t5/client.rs");
+            cli.args(["--features","transactions-t5-probe"]);
+        }
         if env::var_os("CARGO_FEATURE_NOVAFS_T4_REPLAY").is_some() {
             println!("cargo::rerun-if-changed=../tests/novafs_t4/client.rs");
             cli.args(["--features", "transactions-t4-replay"]);

@@ -167,6 +167,7 @@ pub(crate) fn test() {
 }
 
 const RELAY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/storage-relay.bin"));
+const STREAM_DISK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/storage-stream_disk.bin"));
 const DISK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/storage-disk.bin"));
 const REQUESTER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/storage-requester.bin"));
 pub(crate) fn qualify_transport(delayed: bool) {
@@ -266,7 +267,7 @@ pub(super) fn focused_group(
             [
                 (RELAY, 15),
                 (MEDIA, 1),
-                (DISK, 0),
+                (STREAM_DISK, 0),
                 (shell, 0),
                 (peer, 0),
                 (shell, 0),
@@ -280,7 +281,7 @@ pub(super) fn focused_group(
     }
     #[cfg(not(feature = "novafs-transactions-t3-probe"))]
     ipc::publish_block_group(
-        [(RELAY, 15), (MEDIA, 1), (DISK, 0), (shell, 0)],
+        [(RELAY, 15), (MEDIA, 1), (STREAM_DISK, 0), (shell, 0)],
         key,
         41,
         None,
@@ -350,7 +351,14 @@ pub(crate) fn volume_detail(mode: u64, session: Option<(u64, [u8; 16])>, _profil
     let members = [
         (RELAY, 15),
         (MEDIA, 1),
-        (DISK, 0),
+        (
+            if matches!(mode, 41 | 42) {
+                STREAM_DISK
+            } else {
+                DISK
+            },
+            0,
+        ),
         (
             if probe == Some(b"tmp-contention".as_slice()) {
                 FILE_CLIENT
