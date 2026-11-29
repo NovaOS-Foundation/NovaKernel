@@ -95,7 +95,15 @@ pub(in crate::sched::process) fn spawn_program(number: u64, addr: u64, len: u64)
     with(|s| threads::status(s))?;
     let parent = with(|s| s.thread(s.current()).owner.unwrap());
     let authority = with(|s| s.processes.get(parent).terminal);
-    if authority & tty::LAUNCH == 0 {
+    #[cfg(feature = "nsh-hid-6e")]
+    let documents_only = with(|s| s.input_shell == Some(parent));
+    #[cfg(not(feature = "nsh-hid-6e"))]
+    let documents_only = false;
+    if documents_only {
+        // The focused shell may invoke only the ordinary immutable documentation
+        // entries. In particular, PIPE_OPEN must be rejected before it allocates.
+        if number >= IMAGES.len() as u64 { return Err(DENIED); }
+    } else if authority & tty::LAUNCH == 0 {
         return Err(DENIED);
     }
     if number == tty::EXEC_TICKET { return Err(BAD_ARGUMENT); }
@@ -171,6 +179,7 @@ pub(in crate::sched::process) fn spawn_program(number: u64, addr: u64, len: u64)
         return Err(DENIED);
     }
     let documentation = stream.is_none() && document_launch::eligible(has_documentation, (input, output), ports, word(3), &data[tty::HEADER..]);
+    if documents_only && !documentation { return Err(DENIED); }
     data[..24].fill(0);
     let start = hal::timer::counter();
     drop(_guard);
@@ -182,6 +191,7 @@ pub(in crate::sched::process) fn spawn_program(number: u64, addr: u64, len: u64)
     let legacy_p8 = with(|s| s.processes.get(parent).legacy_p8_launcher);
     // L'admission et l'identité sont celles d'un ELF isolé. Aucun chemin de fichier
     // ni handle métier n’entre dans un lancement documentaire.
+    if documents_only && workers.workers() { return Err(DENIED); }
     let child = if documentation && !workers.workers() {
         let child = image.launch(data, false, None)?;
         workers.bind(with(|s| s.processes.get(child.0).instance));
@@ -235,6 +245,10 @@ pub(in crate::sched::process) fn spawn_program(number: u64, addr: u64, len: u64)
     });
     match setup {
         Ok(key) => {
+            #[cfg(feature = "nsh-hid-6e")]
+            if documents_only {
+                hal::log(format_args!("NSH6E document image={number} enfant={} flux={ports}", child.0.number));
+            }
             let sample = authority & tty::QUALIFY != 0;
             if sample {
                 let pages = with(|s| {

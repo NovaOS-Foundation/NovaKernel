@@ -8,6 +8,12 @@ mod hid_contract;
 #[cfg(feature = "input-6d-xhci")]
 mod native;
 
+/// Read-only observation for the QEMU owner; only the kernel records the death of the focus.
+#[cfg(feature = "nsh-hid-6e")]
+#[used]
+#[unsafe(no_mangle)]
+static NOVA6E_FOCUS_LEFT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 const DRIVER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/input-driver.bin"));
 const SESSION: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/input-session.bin"));
 
@@ -19,18 +25,23 @@ fn restrict(s: &mut Core, pid: Pid, key: u64, rights: u32) -> Res<()> {
 
 fn publish(
     ps2: bool,
+    shell: bool,
     fr: bool,
     echo: Option<crate::console::InputEcho>,
 ) -> Res<([Child; 3], u64, u64)> {
     let _guard = Guard::new();
-    let children = launch([(SESSION, ALL), (DRIVER, SEND), (SESSION, 0)])?;
+    #[cfg(feature = "nsh-hid-6e")]
+    let focused: &[u8] = if shell { include_bytes!(concat!(env!("OUT_DIR"), "/shell.elf")) } else { SESSION };
+    #[cfg(not(feature = "nsh-hid-6e"))]
+    let focused = SESSION;
+    let children = launch([(focused, ALL), (DRIVER, SEND), (SESSION, 0)])?;
     let [client, driver, observer] = children.each_ref().map(|c| c.0);
     let setup = with(|s| {
         let events = s.ipc.caps(client).ok_or(DENIED)?.bootstrap;
         let raw = s.ipc.create(driver)?;
         restrict(s, client, events, RECEIVE)?;
         restrict(s, driver, raw, RECEIVE)?;
-        configure_session(s, client, 0, u64::from(fr));
+        configure_session(s, client, 0, (if shell { 0x6e00 } else { 0 }) | u64::from(fr));
         configure_session(s, driver, raw, u64::from(ps2));
         configure_session(s, observer, events, 2);
         let space = s.processes.get(driver).space.as_ref().unwrap();
@@ -40,7 +51,20 @@ fn publish(
         })
         .unwrap();
         s.processes.get_mut(client).terminal = crate::terminal::OUTPUT;
+        #[cfg(feature = "nsh-hid-6e")]
+        if shell {
+            s.processes.get_mut(client).terminal |= crate::terminal::ERROR | crate::terminal::EDIT;
+            let space = s.processes.get(client).space.as_ref().unwrap();
+            let columns = echo.as_ref().map_or(80, |display| display.columns());
+            heap::with_pages(|m| { space.write_data(m, 2, columns as u64); Ok(()) }).unwrap();
+            let (data, stack) = space.page_counts();
+            s.input_last_pages = data + stack;
+            s.input_peak_pages = s.input_last_pages;
+            s.input_shell = Some(client);
+        }
         s.input_display = echo.map(|display| (client, display));
+        #[cfg(feature = "nsh-hid-6e")]
+        if shell && let Some((_, display)) = &mut s.input_display { display.enable_caret(); }
         let pages = |p| s.processes.get(p).space.as_ref().unwrap().page_counts();
         hal::log(format_args!(
             "INPUT6D pages driver={:?} session={:?} probe={:?}",
@@ -177,9 +201,10 @@ pub(crate) fn run(
     if is_native {
         return Err(REFUSED);
     }
+    let shell = scenario.windows(5).any(|part| part == b"-nsh-");
     let echo = screen.and_then(crate::console::InputEcho::new);
     let start = with(|s| (ticks(), s.stats));
-    let ([client, driver, observer], raw, events) = publish(ps2, scenario.ends_with(b"fr"), echo)?;
+    let ([client, driver, observer], raw, events) = publish(ps2, shell, scenario.ends_with(b"fr"), echo)?;
     let mut src = Source {
         ps2,
         #[cfg(feature = "input-6d-xhci")]
@@ -195,6 +220,11 @@ pub(crate) fn run(
     let status = loop {
         if client.try_result().is_some() {
             client_left = true;
+            #[cfg(feature = "nsh-hid-6e")]
+            if shell && let Some(device) = &mut src.native && !device.retired() {
+                NOVA6E_FOCUS_LEFT.store(1, core::sync::atomic::Ordering::Release);
+                break device.finish_without_input();
+            }
             break Ok(());
         }
         if let Some(outcome) = driver.try_result() {
@@ -232,6 +262,10 @@ pub(crate) fn run(
     hal::log(format_args!("INPUT6D actors {outcomes:?}"));
     with(|s| {
         s.input_display = None;
+        #[cfg(feature = "nsh-hid-6e")]
+        if s.input_shell.take().is_some() {
+            hal::log(format_args!("NSH6E pages peak={} last={}", s.input_peak_pages, s.input_last_pages));
+        }
         hal::log(format_args!(
             "INPUT6D ticks={} idle={} preemptions={} wakes={} hz={}",
             ticks().saturating_sub(start.0),
@@ -246,6 +280,14 @@ pub(crate) fn run(
     if src.native.as_ref().is_some_and(|n| !n.retired()) {
         hal::log(format_args!("INPUT6D native quarantine"));
         return Err(REVOKED);
+    }
+    // A completed native withdrawal and a clean driver/observer distinguish
+    // an explicit shell exit status from an early failure with DMA still active.
+    #[cfg(feature = "nsh-hid-6e")]
+    if scenario.starts_with(b"input-usb-nsh-") && src.native.as_ref().is_some_and(|n| n.retired())
+        && let (Outcome::Exit(0 | CLOSED | DENIED), Outcome::Exit(code @ 1..=255), Outcome::Exit(0)) = outcomes {
+        hal::log(format_args!("NSH6E exit={code}"));
+        return Err(code);
     }
     match outcomes {
         (Outcome::Exit(0), Outcome::Exit(0), Outcome::Exit(0)) => Ok(()),

@@ -183,7 +183,9 @@ fn main_thread() {
     }
     let scenario = args.as_slice();
     #[cfg(feature = "input-6d-lab")]
-    if matches!(scenario, b"input-hid-fr" | b"input-hid-us" | b"input-ps2-fr" | b"input-ps2-us" | b"input-usb-fr" | b"input-usb-us") {
+    if matches!(scenario, b"input-hid-fr" | b"input-hid-us" | b"input-ps2-fr" | b"input-ps2-us" | b"input-usb-fr" | b"input-usb-us")
+        || (cfg!(feature = "nsh-hid-6e") && matches!(scenario,
+            b"input-usb-nsh-fr" | b"input-usb-nsh-us" | b"input-hid-nsh-fr" | b"input-hid-nsh-us")) {
         let result = sched::process::ipc::input::run(scenario, screen.ok());
         log(format_args!("INPUT6D terminal {result:?}"));
         hal::cpu::halt()

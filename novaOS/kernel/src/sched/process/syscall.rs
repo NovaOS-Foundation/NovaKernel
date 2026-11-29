@@ -167,6 +167,13 @@ pub(crate) fn call(id: u64, args: [u64; 3], pc: u64, sp: u64, level: &'static st
                     BAD_ARGUMENT
                 }
             })?;
+            #[cfg(feature = "nsh-hid-6e")]
+            if s.input_shell == Some(pid) && b != a {
+                let (data, stack) = space.page_counts();
+                let pages = data + stack;
+                s.input_peak_pages = s.input_peak_pages.max(pages);
+                s.input_last_pages = pages;
+            }
             if b < a {
                 threads::invalidate_range(s, pid, b, a);
             }
@@ -409,6 +416,25 @@ fn console_io(port: u64, address: u64, len: u64) -> Result<u64, u64> {
     use crate::terminal::*;
     let right = u8::try_from(port).map_err(|_| BAD_ARGUMENT)?;
     if right == SCREEN {
+        // Focus grants presentation only. READ_TIMED would disclose UART input.
+        #[cfg(feature = "nsh-hid-6e")]
+        if with(|s| s.input_shell == Some(caller(s))) {
+            if len != 0 || !matches!(address, FRESH_LINE | CLEAR_SCREEN | ERASE_EOL) {
+                return Err(DENIED);
+            }
+            let _guard = Guard::new();
+            with(|s| {
+                if let Some((_, display)) = s.input_display.as_mut() {
+                    match address {
+                        CLEAR_SCREEN => display.clear(),
+                        ERASE_EOL => display.erase_tail(),
+                        FRESH_LINE if LINE_OPEN.load(Ordering::Relaxed) => display.write("\n"),
+                        _ => (),
+                    }
+                }
+            });
+            return present(address, len);
+        }
         let owner = INPUT | OUTPUT | EDIT;
         if with(|s| s.processes.get(caller(s)).terminal & owner != owner) {
             return Err(DENIED);
@@ -458,6 +484,12 @@ fn console_io(port: u64, address: u64, len: u64) -> Result<u64, u64> {
             1 => "\x08",
             _ => return Err(BAD_ARGUMENT),
         };
+        #[cfg(feature = "nsh-hid-6e")]
+        with(|s| {
+            if s.input_shell == Some(pid) && let Some((_, display)) = s.input_display.as_mut() {
+                display.move_column(address == 0);
+            }
+        });
         crate::arch::serial::output(text).map_err(|_| REFUSED)?;
         return Ok(0);
     }
@@ -487,10 +519,17 @@ fn console_io(port: u64, address: u64, len: u64) -> Result<u64, u64> {
     }
     let _guard = Guard::new();
     #[cfg(feature = "input-6d-lab")]
-    if right == OUTPUT {
+    if right == OUTPUT || right == ERROR {
         with(|s| {
+            #[cfg(feature = "nsh-hid-6e")]
+            let document = s.input_shell.is_some_and(|owner|
+                s.processes.slots.get(owner.slot).and_then(Option::as_ref)
+                    .filter(|p| p.pid == owner).and_then(|p| p.wait_right)
+                    .is_some_and(|right| right.target == pid));
+            #[cfg(not(feature = "nsh-hid-6e"))]
+            let document = false;
             if let Some((owner, display)) = s.input_display.as_mut()
-                && *owner == pid {
+                && (*owner == pid || document) {
                 display.write(text);
             }
         });

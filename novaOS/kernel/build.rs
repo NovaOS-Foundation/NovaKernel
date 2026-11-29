@@ -299,8 +299,13 @@ fn main() {
             components.join(path).display()
         );
     }
-    let result = Command::new(env::var_os("CARGO").unwrap())
-        .args(["build", "--release", "--locked", "--target", &target])
+    let mut cli = Command::new(env::var_os("CARGO").unwrap());
+    if env::var_os("CARGO_FEATURE_NSH_HID_6E").is_some() {
+        cli.args(["build", "--features", "nsh-hid-6e"]);
+    } else {
+        cli.arg("build");
+    }
+    let result = cli.args(["--release", "--locked", "--target", &target])
         .current_dir(&components)
         .env("CARGO_TARGET_DIR", &work)
         .env("CARGO_ENCODED_RUSTFLAGS", &flags)

@@ -305,6 +305,27 @@ impl Native {
         self.stopped
     }
 
+    /// Focus exited before the owner withdrew its lease. Stop issuing INs immediately.
+    /// The owner still performs the established 6D invalidation; discard the one
+    /// possible completion and never forward it to another session.
+    #[cfg(feature = "nsh-hid-6e")]
+    pub(super) fn finish_without_input(&mut self) -> Result<()> {
+        let since = sched::ticks();
+        while word(0) == ACTIVE {
+            self.isolation.verify(false)?;
+            self.verify_port()?;
+            require(sched::ticks().saturating_sub(since) < 5 * u64::from(sched::HZ))?;
+            sched::sleep(1);
+        }
+        require(word(0) == WITHDRAW)?;
+        let mut discarded = [0; 128];
+        while !self.stopped {
+            self.poll(&mut discarded)?;
+            if !self.stopped { sched::sleep(1); }
+        }
+        Ok(())
+    }
+
     pub(super) fn poll(&mut self, dst: &mut [u8; 128]) -> Result<Option<usize>> {
         if !self.announced {
             self.announced = true;

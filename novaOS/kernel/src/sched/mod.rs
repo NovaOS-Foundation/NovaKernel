@@ -117,6 +117,12 @@ struct Stats {
 struct Core {
     #[cfg(feature = "input-6d-lab")]
     input_display: Option<(process::Pid, crate::console::InputEcho)>,
+    #[cfg(feature = "nsh-hid-6e")]
+    input_shell: Option<process::Pid>,
+    #[cfg(feature = "nsh-hid-6e")]
+    input_peak_pages: usize,
+    #[cfg(feature = "nsh-hid-6e")]
+    input_last_pages: usize,
     #[cfg(feature = "ipc-equite-lab")]
     equite: equite::Mesures,
     kernel_space: SpaceId,
@@ -683,6 +689,12 @@ pub fn start(main: fn(), kernel_space: SpaceId) -> ! {
         CORE.0.get().write(Some(Core {
             #[cfg(feature = "input-6d-lab")]
             input_display: None,
+            #[cfg(feature = "nsh-hid-6e")]
+            input_shell: None,
+            #[cfg(feature = "nsh-hid-6e")]
+            input_peak_pages: 0,
+            #[cfg(feature = "nsh-hid-6e")]
+            input_last_pages: 0,
             #[cfg(feature = "ipc-equite-lab")]
             equite: equite::Mesures::new(),
             kernel_space,

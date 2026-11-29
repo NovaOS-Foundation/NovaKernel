@@ -13,6 +13,7 @@ bench = false
 [features]
 input-6d-lab = []
 input-6d-xhci = ["input-6d-lab"]
+nsh-hid-6e = ["input-6d-xhci"]
 live-video-6a = []
 live-smp-6b = ["live-video-6a"]
 live-smp-6b-pannes = ["live-smp-6b"]
