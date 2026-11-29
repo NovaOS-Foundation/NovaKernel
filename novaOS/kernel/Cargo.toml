@@ -11,6 +11,12 @@ test = false
 bench = false
 
 [features]
+novafs-t4-relay-f1 = ["novafs-t4-flight"]
+novafs-t4-relay-f2 = ["novafs-t4-flight"]
+novafs-t4-replay = ["novafs-transactions-t3"]
+novafs-t4-flight = ["novafs-transactions-t3-death"]
+novafs-t4-exit-f1 = ["novafs-transactions-t3-death"]
+novafs-t4-exit-f2 = ["novafs-transactions-t3-death"]
 novafs-transactions-t3-prepare-death = ["novafs-transactions-t3-probe"]
 novafs-transactions-t3-death = ["novafs-transactions-t3-probe"]
 input-6d-lab = []
