@@ -52,7 +52,7 @@ pub struct Keyboard {
 }
 
 impl Keyboard {
-    pub fn init() -> Result<Self, &'static str> {
+    pub(crate) fn enable_port() -> Result<(), &'static str> {
         let _irq = crate::sched::Guard::new();
         send(Port::Controller, 0xad)?; // Suspendre les deux ports avant la purge.
         send(Port::Controller, 0xa7)?;
@@ -75,6 +75,11 @@ impl Keyboard {
         send(Port::Controller, 0x60)?;
         send(Port::KeyboardData, (config & !0x10) | 1)?;
         interrupts::allow_keyboard();
+        Ok(())
+    }
+
+    pub fn init() -> Result<Self, &'static str> {
+        Self::enable_port()?;
         Ok(Self {
             decoder: PS2Keyboard::new(
                 ScancodeSet2::new(),
@@ -84,6 +89,16 @@ impl Keyboard {
             accent: None,
             following: None,
         })
+    }
+
+    #[cfg(feature = "input-6d-lab")]
+    pub(crate) fn poll_port() -> Result<Option<u8>, &'static str> {
+        let _irq = crate::sched::Guard::new();
+        let status = Port::Controller.read();
+        if status & OUTPUT_FULL == 0 { return Ok(None) }
+        let byte = Port::KeyboardData.read();
+        if status & 0xc0 != 0 { return Err("i8042 parity/timeout") }
+        Ok((status & AUX_DATA == 0).then_some(byte))
     }
 
     fn decode(&mut self, byte: u8) -> Option<char> {

@@ -115,6 +115,8 @@ struct Stats {
     event_waits: u64,
 }
 struct Core {
+    #[cfg(feature = "input-6d-lab")]
+    input_display: Option<(process::Pid, crate::console::InputEcho)>,
     #[cfg(feature = "ipc-equite-lab")]
     equite: equite::Mesures,
     kernel_space: SpaceId,
@@ -679,6 +681,8 @@ pub fn start(main: fn(), kernel_space: SpaceId) -> ! {
     // Sûreté : initialisation unique sur la pile d’amorçage, IRQ masquées.
     unsafe {
         CORE.0.get().write(Some(Core {
+            #[cfg(feature = "input-6d-lab")]
+            input_display: None,
             #[cfg(feature = "ipc-equite-lab")]
             equite: equite::Mesures::new(),
             kernel_space,

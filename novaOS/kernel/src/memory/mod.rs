@@ -508,7 +508,10 @@ pub(crate) fn map_io(pa: u64, va: u64) -> Result<()> {
     map_io_acces(pa, va, Access::ReadWrite)
 }
 
-#[cfg(all(target_arch = "x86_64", feature = "live-logs-6c-qemu"))]
+#[cfg(any(
+    all(target_arch = "x86_64", feature = "live-logs-6c-qemu"),
+    feature = "input-6d-xhci"
+))]
 pub(crate) fn observer_io(pa: u64, va: u64) -> Result<()> {
     map_io_acces(pa, va, Access::ReadOnly)
 }

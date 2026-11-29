@@ -77,3 +77,49 @@ impl Console {
         }
     }
 }
+
+/// Output for the sole focused client of the laboratory input route.
+#[cfg(feature = "input-6d-lab")]
+pub(crate) struct InputEcho {
+    console: Console,
+    column: usize,
+}
+#[cfg(feature = "input-6d-lab")]
+impl InputEcho {
+    pub(crate) fn new(screen: Screen) -> Option<Self> {
+        let mut console = Console::new(screen, 0).ok()?;
+        console
+            .screen
+            .fill(0, console.y, console.screen.width, ROW, console.paper);
+        Some(Self { console, column: 0 })
+    }
+
+    pub(crate) fn write(&mut self, text: &str) {
+        for ch in text.chars() {
+            if ch == '⌫' {
+                self.column = self.column.saturating_sub(1);
+            } else if ch == '\n' || self.column == self.console.columns {
+                self.console.newline();
+                self.column = 0;
+                self.console.screen.fill(
+                    0,
+                    self.console.y,
+                    self.console.screen.width,
+                    ROW,
+                    self.console.paper,
+                );
+                if ch == '\n' {
+                    continue;
+                }
+            }
+            let x = (self.column + 1) * CELL;
+            self.console
+                .screen
+                .fill(x, self.console.y, CELL, ROW, self.console.paper);
+            if ch != '⌫' {
+                self.console.draw(self.column, ch);
+                self.column += 1;
+            }
+        }
+    }
+}

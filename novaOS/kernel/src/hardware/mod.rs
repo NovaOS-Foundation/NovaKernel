@@ -19,6 +19,10 @@ pub(crate) mod block;
 pub mod framebuffer;
 #[cfg(target_arch = "x86_64")]
 mod pci_ports;
+#[cfg(all(target_arch = "x86_64", feature = "input-6d-xhci"))]
+pub(crate) fn input_pci_read(rid: u16, offset: usize) -> u32 {
+    pci_ports::port(rid, offset, 4, None)
+}
 #[cfg(target_arch = "aarch64")]
 mod virt_dtb;
 

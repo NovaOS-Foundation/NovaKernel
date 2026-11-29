@@ -182,6 +182,12 @@ fn main_thread() {
         }
     }
     let scenario = args.as_slice();
+    #[cfg(feature = "input-6d-lab")]
+    if matches!(scenario, b"input-hid-fr" | b"input-hid-us" | b"input-ps2-fr" | b"input-ps2-us" | b"input-usb-fr" | b"input-usb-us") {
+        let result = sched::process::ipc::input::run(scenario, screen.ok());
+        log(format_args!("INPUT6D terminal {result:?}"));
+        hal::cpu::halt()
+    }
     #[cfg(all(target_arch = "aarch64", feature = "net-arm-mesure"))]
     if scenario==b"net-arm-p9" {
         let r=hardware::block::qualification::net_p9();

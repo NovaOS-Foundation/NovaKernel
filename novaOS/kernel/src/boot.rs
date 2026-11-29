@@ -52,7 +52,7 @@ macro_rules! request {
 // Limine 10.8.5 désactive les remappeurs x86 avant le saut si cette requête
 // manque. La crate 0.5 ne déclare pas encore ce type. Le dernier mot est la
 // réponse écrite par le chargeur. Son acquittement ne prouve pas l'isolation.
-#[cfg(all(target_arch = "x86_64", feature = "live-logs-6c"))]
+#[cfg(all(target_arch = "x86_64", any(feature = "live-logs-6c", feature = "input-6d-xhci")))]
 #[used]
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".limine_requests")]

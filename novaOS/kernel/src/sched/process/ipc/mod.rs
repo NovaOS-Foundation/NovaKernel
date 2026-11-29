@@ -18,6 +18,8 @@ use pool::{Bits, Pool};
 mod bulk;
 mod probes;
 mod traffic;
+#[cfg(feature = "input-6d-lab")]
+pub(crate) mod input;
 #[cfg(feature="ethernet-v1-port")]
 pub(super) mod liaison_ethernet;
 mod pipe;

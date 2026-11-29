@@ -42,7 +42,7 @@ enum Head {
 }
 
 impl Domain {
-    fn next_rank(&mut self, ep: Reference) -> Res<u64> {
+    pub(super) fn next_rank(&mut self, ep: Reference) -> Res<u64> {
         let e = self.ends.get_mut(ep.slot());
         if e.sequence == u64::MAX
             && e.len == 0

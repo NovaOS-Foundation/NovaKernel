@@ -1,6 +1,6 @@
 pub(crate) mod context;
 mod interrupts;
-mod keyboard;
+pub(crate) mod keyboard;
 mod lapic;
 #[cfg(feature = "live-logs-6c-qemu")]
 pub(crate) use lapic::releve_journal;

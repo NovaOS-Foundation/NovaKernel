@@ -1,0 +1,257 @@
+//! Laboratory mediation. Only bounded input records cross into the user driver.
+//! The USB profile accepts a private IOMMU grant. User actors have no MMIO or block-device handles.
+use super::*;
+#[cfg(feature = "input-6d-xhci")]
+#[allow(dead_code)]
+#[path = "../../../../../user/input/hid.rs"]
+mod hid_contract;
+#[cfg(feature = "input-6d-xhci")]
+mod native;
+
+const DRIVER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/input-driver.bin"));
+const SESSION: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/input-session.bin"));
+
+fn restrict(s: &mut Core, pid: Pid, key: u64, rights: u32) -> Res<()> {
+    let node = s.ipc.lookup(pid, key, ALL)?;
+    s.ipc.nodes.get_mut(node.id.slot()).rights = rights;
+    Ok(())
+}
+
+fn publish(
+    ps2: bool,
+    fr: bool,
+    echo: Option<crate::console::InputEcho>,
+) -> Res<([Child; 3], u64, u64)> {
+    let _guard = Guard::new();
+    let children = launch([(SESSION, ALL), (DRIVER, SEND), (SESSION, 0)])?;
+    let [client, driver, observer] = children.each_ref().map(|c| c.0);
+    let setup = with(|s| {
+        let events = s.ipc.caps(client).ok_or(DENIED)?.bootstrap;
+        let raw = s.ipc.create(driver)?;
+        restrict(s, client, events, RECEIVE)?;
+        restrict(s, driver, raw, RECEIVE)?;
+        configure_session(s, client, 0, u64::from(fr));
+        configure_session(s, driver, raw, u64::from(ps2));
+        configure_session(s, observer, events, 2);
+        let space = s.processes.get(driver).space.as_ref().unwrap();
+        heap::with_pages(|m| {
+            space.write_data(m, 2, u64::from(HZ));
+            Ok(())
+        })
+        .unwrap();
+        s.processes.get_mut(client).terminal = crate::terminal::OUTPUT;
+        s.input_display = echo.map(|display| (client, display));
+        let pages = |p| s.processes.get(p).space.as_ref().unwrap().page_counts();
+        hal::log(format_args!(
+            "INPUT6D pages driver={:?} session={:?} probe={:?}",
+            pages(driver),
+            pages(client),
+            pages(observer)
+        ));
+        Ok((raw, events))
+    });
+    match setup {
+        Ok((raw, events)) => Ok((children, raw, events)),
+        Err(e) => {
+            for c in children {
+                retire_unpublished(c)
+            }
+            Err(e)
+        }
+    }
+}
+
+fn offer(pid: Pid, key: u64, b: &[u8]) -> Res<()> {
+    with(|s| {
+        let n = s.ipc.lookup(pid, key, RECEIVE)?;
+        let ep = s.ipc.ends.get(n.endpoint.slot());
+        if n.rights != RECEIVE || ep.root != n.id || ep.owner != pid.number {
+            return Err(DENIED);
+        }
+        if ep.len == ep.deposits.len() {
+            return Err(WOULD_BLOCK);
+        }
+        let rank = s.ipc.next_rank(n.endpoint)?;
+        let mut msg = Message {
+            tag: ticks().saturating_mul(1000) / u64::from(HZ),
+            ..Message::EMPTY
+        };
+        msg.bytes
+            .get_mut(..b.len())
+            .ok_or(LIMIT)?
+            .copy_from_slice(b);
+        msg.len = b.len() as u32;
+        let ep = s.ipc.ends.get_mut(n.endpoint.slot());
+        let at = (ep.head + ep.len) % ep.deposits.len();
+        ep.deposits[at] = Deposit {
+            rank,
+            msg,
+            admitted: metrics::stamp(),
+        };
+        ep.len += 1;
+        s.ipc.signal_heads();
+        s.flush_ipc();
+        Ok(())
+    })
+}
+
+fn shut(pid: Pid, key: u64) {
+    with(|s| {
+        if let Ok(n) = s.ipc.lookup(pid, key, RECEIVE) {
+            s.ipc.close(n);
+            s.ipc.signal_heads();
+            s.flush_ipc();
+            s.ipc.collect()
+        }
+    })
+}
+
+/// Private laboratory UART framing: one length byte followed by a complete record.
+struct Source {
+    ps2: bool,
+    #[cfg(feature = "input-6d-xhci")]
+    native: Option<native::Native>,
+    buf: [u8; 128],
+    want: usize,
+    used: usize,
+    start: u64,
+}
+impl Source {
+    fn poll(&mut self) -> Res<Option<usize>> {
+        #[cfg(feature = "input-6d-xhci")]
+        if let Some(p) = &mut self.native {
+            return p.poll(&mut self.buf);
+        }
+        if self.ps2 {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(byte) = crate::arch::keyboard::Keyboard::poll_port().map_err(|_| REFUSED)? {
+                self.buf[..2].copy_from_slice(&[5, byte]);
+                return Ok(Some(2));
+            }
+            return Ok(None);
+        }
+        if self.want == 0 {
+            let Some(n) = crate::arch::serial::input() else {
+                return Ok(None);
+            };
+            self.want = usize::from(n);
+            if self.want == 0 || self.want > self.buf.len() {
+                return Err(BAD_ARGUMENT);
+            }
+            self.used = 0;
+            self.start = ticks();
+        }
+        while self.used < self.want {
+            let Some(byte) = crate::arch::serial::input() else {
+                if ticks().saturating_sub(self.start) > u64::from(HZ) * 2 {
+                    return Err(TIMED_OUT);
+                }
+                return Ok(None);
+            };
+            self.buf[self.used] = byte;
+            self.used += 1;
+        }
+        Ok(Some(core::mem::take(&mut self.want)))
+    }
+}
+
+pub(crate) fn run(
+    scenario: &[u8],
+    screen: Option<crate::hardware::framebuffer::Screen>,
+) -> Res<()> {
+    let ps2 = scenario.starts_with(b"input-ps2");
+    if ps2 {
+        #[cfg(target_arch = "x86_64")]
+        crate::arch::keyboard::Keyboard::enable_port().map_err(|_| REFUSED)?;
+        #[cfg(not(target_arch = "x86_64"))]
+        return Err(REFUSED);
+    }
+    let is_native = scenario.starts_with(b"input-usb-");
+    #[cfg(feature = "input-6d-xhci")]
+    let native = if is_native {
+        Some(native::Native::open()?)
+    } else {
+        None
+    };
+    #[cfg(not(feature = "input-6d-xhci"))]
+    if is_native {
+        return Err(REFUSED);
+    }
+    let echo = screen.and_then(crate::console::InputEcho::new);
+    let start = with(|s| (ticks(), s.stats));
+    let ([client, driver, observer], raw, events) = publish(ps2, scenario.ends_with(b"fr"), echo)?;
+    let mut src = Source {
+        ps2,
+        #[cfg(feature = "input-6d-xhci")]
+        native,
+        buf: [0; 128],
+        want: 0,
+        used: 0,
+        start: 0,
+    };
+    let mut pending = None;
+    let mut end_requested = None;
+    let mut client_left = false;
+    let status = loop {
+        if client.try_result().is_some() {
+            client_left = true;
+            break Ok(());
+        }
+        if let Some(outcome) = driver.try_result() {
+            if outcome != Outcome::Exit(0) {
+                break Err(REFUSED);
+            }
+            let start = *end_requested.get_or_insert_with(ticks);
+            if ticks().saturating_sub(start) >= 2 * u64::from(HZ) {
+                break Err(TIMED_OUT);
+            }
+            sleep(1);
+            continue;
+        }
+        if pending.is_none() {
+            match src.poll() {
+                Ok(v) => pending = v,
+                Err(e) => break Err(e),
+            }
+        }
+        if let Some(n) = pending {
+            match offer(driver.0, raw, &src.buf[..n]) {
+                Ok(()) => {
+                    pending = None;
+                    continue;
+                }
+                Err(WOULD_BLOCK) => (),
+                Err(e) => break Err(e),
+            }
+        }
+        sleep(1);
+    };
+    shut(driver.0, raw);
+    shut(client.0, events);
+    let outcomes = (driver.join(), client.join(), observer.join());
+    hal::log(format_args!("INPUT6D actors {outcomes:?}"));
+    with(|s| {
+        s.input_display = None;
+        hal::log(format_args!(
+            "INPUT6D ticks={} idle={} preemptions={} wakes={} hz={}",
+            ticks().saturating_sub(start.0),
+            s.stats.idle_ticks.saturating_sub(start.1.idle_ticks),
+            s.stats.preemptions.saturating_sub(start.1.preemptions),
+            s.stats.wakes.saturating_sub(start.1.wakes),
+            HZ
+        ));
+    });
+    status?;
+    #[cfg(feature = "input-6d-xhci")]
+    if src.native.as_ref().is_some_and(|n| !n.retired()) {
+        hal::log(format_args!("INPUT6D native quarantine"));
+        return Err(REVOKED);
+    }
+    match outcomes {
+        (Outcome::Exit(0), Outcome::Exit(0), Outcome::Exit(0)) => Ok(()),
+        (Outcome::Exit(CLOSED | DENIED), Outcome::Exit(0), Outcome::Exit(0)) if client_left => {
+            Ok(())
+        }
+        _ => Err(REFUSED),
+    }
+}

@@ -31,8 +31,14 @@ fn main() {
     let port = env::var_os("CARGO_FEATURE_ETHERNET_V1_PORT").is_some();
     let net = env::var_os("CARGO_FEATURE_NET_ETHERNET_LAB").is_some();
     let nvme_lab = target == "x86_64-unknown-none" && env::var_os("CARGO_FEATURE_NVME_LAB").is_some();
+    if env::var_os("CARGO_FEATURE_INPUT_6D_LAB").is_some() {
+        println!("cargo::rerun-if-changed=../user/input");
+        println!("cargo::rerun-if-changed=../abi/input.rs");
+    }
     for name in [
         "demo",
+        "input/driver",
+        "input/session",
         "pipe_compute",
         "instance_manager",
         "instance_sample",
@@ -69,6 +75,10 @@ fn main() {
     ] {
         if name == "net_preparation" && !net && env::var_os("CARGO_FEATURE_NET_ARM_LAB").is_none() { continue; }
         if matches!(name, "ethernet_port" | "ethernet_client") && !port { continue; }
+        let input = name.starts_with("input/");
+        if input && env::var_os("CARGO_FEATURE_INPUT_6D_LAB").is_none() {
+            continue;
+        }
         let nvme_rw = matches!(name, "nvme_rw_driver" | "nvme_rw_block");
         let output = out.join(format!("{}.bin", name.replace('/', "-")));
         if name == "edu_dma" && (env::var_os("CARGO_FEATURE_VTD_LAB").is_none() || target != "x86_64-unknown-none") {
@@ -84,7 +94,7 @@ fn main() {
             if env::var_os("CARGO_FEATURE_ETHERNET_2B_LAB").is_none() { continue; }
             println!("cargo::rerun-if-changed=../tests/ethernet_v1/phase2b");
         }
-        let file_client = (port && matches!(name,"ethernet_port" | "ethernet_client" | "net_preparation")) || name == "ethernet_2b" || matches!(name, "pipe_compute" | "storage/fileclient" | "tmp_sample" | "service_manager" | "system_service" | "journal_service" | "service_control_test" | "cache_client_test" | "storage/managed");
+        let file_client = input || (port && matches!(name,"ethernet_port" | "ethernet_client" | "net_preparation")) || name == "ethernet_2b" || matches!(name, "pipe_compute" | "storage/fileclient" | "tmp_sample" | "service_manager" | "system_service" | "journal_service" | "service_control_test" | "cache_client_test" | "storage/managed");
         let linker = format!(
             "link-arg=-T{}",
             user.join(if file_client {
@@ -133,6 +143,9 @@ fn main() {
         // La machine invitée ne charge que PT_LOAD. Les sections DWARF et les
         // tables de symboles n'ont pas besoin de rester résidentes au démarrage.
         if matches!(name, "service_manager" | "system_service" | "journal_service" | "service_control_test" | "cache_client_test" | "storage/managed") {
+            rust.args(["-C", "strip=symbols"]);
+        }
+        if input {
             rust.args(["-C", "strip=symbols"]);
         }
         if compact {

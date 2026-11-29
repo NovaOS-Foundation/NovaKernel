@@ -486,6 +486,15 @@ fn console_io(port: u64, address: u64, len: u64) -> Result<u64, u64> {
         return Err(BAD_ARGUMENT);
     }
     let _guard = Guard::new();
+    #[cfg(feature = "input-6d-lab")]
+    if right == OUTPUT {
+        with(|s| {
+            if let Some((owner, display)) = s.input_display.as_mut()
+                && *owner == pid {
+                display.write(text);
+            }
+        });
+    }
     if color {
         crate::arch::serial::output("\x1b[34m").map_err(|_| REFUSED)?;
     }
