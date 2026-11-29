@@ -101,6 +101,8 @@ pub(super) struct Native {
     event: Window,
     ring: Window,
     report: Window,
+    #[cfg(all(target_arch = "x86_64", feature = "nsh-novafs-6f1"))]
+    shared_irq: Option<u64>,
     submitted: u64,
     events: u64,
     pending: Option<u64>,
@@ -113,7 +115,7 @@ pub(super) struct Native {
     withdrawing: Option<u64>,
 }
 impl Native {
-    pub(super) fn open() -> Result<Self> {
+    pub(super) fn open(shared: bool) -> Result<Self> {
         let epoch = crate::boot_id::current().ok_or(REFUSED)?;
         require(word(0) == 0)?;
         for i in 0..2 {
@@ -124,13 +126,17 @@ impl Native {
         }
         put(0, REQUEST);
         crate::hal::log(format_args!("INPUT6D native request"));
-        let result = until(GRANTED).and_then(|()| Self::claim());
+        let result = until(GRANTED).and_then(|()| {
+            let expected=if shared {u64::from_le_bytes(*b"N6F1Q35A")} else {0};
+            require(word(37)==expected)?;
+            Self::claim(shared)
+        });
         if result.is_err() {
             put(0, QUARANTINE)
         }
         result
     }
-    fn claim() -> Result<Self> {
+    fn claim(shared:bool) -> Result<Self> {
         require(
             word(34) == u64::from_le_bytes(*b"N6DHID01")
                 && word(3) == 1
@@ -176,7 +182,7 @@ impl Native {
                 .map(u64::from)
                 == Ok(word(15)),
         )?;
-        let isolation = Isolation::open(root, unit, rid as u16, bar)?;
+        let isolation = Isolation::open(root, unit, rid as u16, bar, shared)?;
         let cap = Window::new(bar, 0, false)?;
         let op = (cap.r(0) & 255) as usize;
         let po = op + 0x400 + 16 * (port as usize - 1);
@@ -198,6 +204,8 @@ impl Native {
             event: page(4, 3, false)?,
             ring: page(8, 4, true)?,
             report: page(10, 5, false)?,
+            #[cfg(all(target_arch = "x86_64", feature = "nsh-novafs-6f1"))]
+            shared_irq: shared.then_some(0),
             submitted: 0,
             events: word(13),
             pending: None,
@@ -233,6 +241,8 @@ impl Native {
                 && out.q(ep + 8) == 0x8001
                 && (0..512).all(|i| p.ring.q(i * 8) == 0),
         )?;
+        #[cfg(all(target_arch = "x86_64", feature = "nsh-novafs-6f1"))]
+        if p.shared_irq.is_some(){crate::hardware::block::shared::start_hid().map_err(|_| REVOKED)?;}
         put(0, ACTIVE);
         Ok(p)
     }
@@ -269,10 +279,18 @@ impl Native {
         self.pending = Some(0x8000 + i as u64 * 16);
         self.submitted = self.submitted.checked_add(1).ok_or(LIMIT)?;
         device_barrier();
+        #[cfg(all(target_arch = "x86_64", feature = "nsh-novafs-6f1"))]
+        if let Some(baseline)=&mut self.shared_irq {*baseline=crate::hardware::block::shared::hid_sequence();}
         self.door.w(self.door_off, self.dci);
         Ok(())
     }
     fn completed(&mut self, dst: &mut [u8; 128]) -> Result<Option<usize>> {
+        #[cfg(all(target_arch = "x86_64", feature = "nsh-novafs-6f1"))]
+        if let Some(baseline)=self.shared_irq {
+            let count=crate::hardware::block::shared::hid_sequence();
+            if count==baseline { return Ok(None); }
+            require(baseline.checked_add(1)==Some(count))?;
+        }
         let off = (self.events % 256) as usize * 16;
         let c = self.event.r(off + 12);
         if c & 1 != (1 ^ ((self.events / 256) as u32 & 1)) {
@@ -352,6 +370,14 @@ impl Native {
             put(40, self.events);
             put(41, self.submitted);
             put(0, DRAINED);
+            #[cfg(all(target_arch = "x86_64", feature = "nsh-novafs-6f1"))]
+            if self.shared_irq.is_some() {
+                // 9 is the supervisor's controller-halt notice. The guest owns QI
+                // and independently verifies halt, purges the route and unmaps.
+                until(9)?;
+                crate::hardware::block::shared::revoke_hid().map_err(|_| REVOKED)?;
+            } else { until(INVALIDATED)?; }
+            #[cfg(not(all(target_arch="x86_64", feature="nsh-novafs-6f1")))]
             until(INVALIDATED)?;
             self.isolation.verify(true)?;
             self.isolation.verify_scope(true)?;

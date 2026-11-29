@@ -199,6 +199,10 @@ impl Source {
     }
 }
 
+pub(crate) fn shared_volume(scenario: &[u8]) -> bool {
+    cfg!(all(target_arch = "x86_64", feature = "nsh-novafs-6f1")) && scenario == b"input-usb-nsh-6f1-us"
+}
+
 pub(crate) fn run(
     scenario: &[u8],
     screen: Option<crate::hardware::framebuffer::Screen>,
@@ -213,7 +217,7 @@ pub(crate) fn run(
     let is_native = scenario.starts_with(b"input-usb-");
     #[cfg(feature = "input-6d-xhci")]
     let native = if is_native {
-        Some(native::Native::open()?)
+        Some(native::Native::open(shared_volume(scenario))?)
     } else {
         None
     };
@@ -227,7 +231,7 @@ pub(crate) fn run(
     #[cfg(feature = "nsh-novafs-6f")]
     let mut services = None;
     #[cfg(feature = "nsh-novafs-6f")]
-    let key = if scenario.windows(4).any(|s| s == b"-6f-") {
+    let key = if scenario.windows(4).any(|s| s == b"-6f-") || shared_volume(scenario) {
         Some(crate::hardware::block::open_focus(is_native).map_err(|e| {
             hal::log(format_args!("NOVA6F admission refusee {e:?}"));
             DENIED
@@ -267,8 +271,13 @@ pub(crate) fn run(
     let mut client_left = false;
     let status = loop {
         #[cfg(feature = "nsh-novafs-6f")]
-        if key.is_some_and(|k| !crate::hardware::block::focus_permits(k)) {
+        if services.is_some() && key.is_some_and(|k| !crate::hardware::block::focus_permits(k)) {
             if let Some(s) = &services { s.stop_requests(); }
+            #[cfg(all(target_arch = "x86_64", feature = "nsh-novafs-6f1"))]
+            if shared_volume(scenario) && let Some(s)=services.take() {
+                if let Err(error) = s.close(false) { break Err(error); }
+                continue;
+            }
             break Err(REVOKED);
         }
         if client.try_result().is_some() {
@@ -283,6 +292,13 @@ pub(crate) fn run(
         if let Some(outcome) = driver.try_result() {
             if outcome != Outcome::Exit(0) {
                 break Err(REFUSED);
+            }
+            #[cfg(all(target_arch="x86_64",feature="nsh-novafs-6f1"))]
+            if shared_volume(scenario) && src.native.as_ref().is_some_and(|n|n.retired()) {
+                // END is in the private focus FIFO. A command already accepted by
+                // nsh keeps its storage lease until it exits or that lease is revoked.
+                sleep(1);
+                continue;
             }
             let start = *end_requested.get_or_insert_with(ticks);
             if ticks().saturating_sub(start) >= 2 * u64::from(HZ) {

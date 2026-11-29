@@ -13,7 +13,8 @@ pub(super) struct Isolation {
     ps: u32,
 }
 impl Isolation {
-    pub(super) fn open(root: u64, unit: u64, rid: u16, bar: u64) -> Result<Self> {
+    pub(super) fn open(root: u64, unit: u64, rid: u16, bar: u64, shared:bool) -> Result<Self> {
+        require(!shared)?;
         let ecam = word(36);
         require(ecam != 0 && ecam % PAGE == 0)?;
         let cfg = Window::new(

@@ -32,6 +32,8 @@ pub(super) fn permits(key: u64) -> bool {
     if key == 0 || GENERATION.load(Ordering::Acquire) != key {
         return true;
     }
+    #[cfg(all(target_arch="x86_64",feature="nsh-novafs-6f1"))]
+    if super::shared::uncertain(){ LOST.store(true,Ordering::Release); }
     match word(0) {
         ACTIVE => (),
         WITHDRAW => CLOSING.store(true, Ordering::Release),
@@ -116,10 +118,13 @@ fn admit(native_keyboard: bool, epoch: [u64; 2], offer: [u64; 9]) -> Result<u64>
     {
         return Err(Error::Geometry);
     }
-    // The Q35 HID lease checks the entire active VT-d root. Admission must fail
-    // before probing a disk or changing a device register on that topology.
+    // A native Q35 keyboard normally owns the entire root. Only the explicitly
+    // named two-domain profile can admit a disk before probing its identity.
     if cfg!(target_arch = "x86_64") && native_keyboard {
+        #[cfg(not(feature="nsh-novafs-6f1"))]
         return Err(Error::Route);
+        #[cfg(all(target_arch="x86_64",feature="nsh-novafs-6f1"))]
+        {if !super::shared::claimed() {return Err(Error::Route);} super::shared::resources()?;}
     }
     lease::begin_with(15, || {
         let mut transport = Transport::open()?;

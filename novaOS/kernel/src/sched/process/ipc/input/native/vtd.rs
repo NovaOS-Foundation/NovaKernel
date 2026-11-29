@@ -1,6 +1,8 @@
 use super::*;
 pub(super) const KIND: u64 = 1;
 pub(super) struct Isolation {
+    #[cfg(feature="nsh-novafs-6f1")]
+    shared: bool,
     tables: [Window; 6],
     unit: Window,
     root: u64,
@@ -9,7 +11,9 @@ pub(super) struct Isolation {
     queue: Window,
 }
 impl Isolation {
-    pub(super) fn open(root: u64, unit: u64, rid: u16, bar: u64) -> Result<Self> {
+    pub(super) fn open(root: u64, unit: u64, rid: u16, bar: u64, shared:bool) -> Result<Self> {
+        #[cfg(not(feature="nsh-novafs-6f1"))]
+        require(!shared)?;
         require(rid <= 255)?;
         let config = |off| crate::hardware::input_pci_read(rid, off);
         require(
@@ -17,12 +21,18 @@ impl Isolation {
                 && config(4) & 7 == 6
                 && (u64::from(config(16) & !15) | u64::from(config(20)) << 32) == bar,
         )?;
+        #[cfg(feature = "nsh-novafs-6f1")]
+        if shared {
+            crate::hardware::block::shared::claim(root,unit,rid,bar).map_err(|_|REFUSED)?;
+        }
         let first = Window::new(root, 8, false)?;
         let mut tables = [first; 6];
         for (i, t) in tables.iter_mut().enumerate().skip(1) {
             *t = Window::new(root + i as u64 * PAGE, 8 + i, false)?;
         }
         Ok(Self {
+            #[cfg(feature="nsh-novafs-6f1")]
+            shared,
             tables,
             unit: Window::new(unit, 15, false)?,
             root,
@@ -32,6 +42,8 @@ impl Isolation {
         })
     }
     pub(super) fn verify(&self, removed: bool) -> Result<()> {
+        #[cfg(feature = "nsh-novafs-6f1")]
+        if self.shared {return crate::hardware::block::shared::verify_hid(removed).map_err(|_|REVOKED);}
         require(
             self.unit.r(0x1c) == 0xc4000000
                 && self.unit.q(0x20) == self.root
@@ -60,6 +72,8 @@ impl Isolation {
         Ok(())
     } // verify() walks the entire root.
     pub(super) fn receipt(&self) -> Result<()> {
+        #[cfg(feature = "nsh-novafs-6f1")]
+        if self.shared {return crate::hardware::block::shared::verify_hid(true).map_err(|_|REVOKED);}
         let cookie = word(42);
         require(
             cookie != 0

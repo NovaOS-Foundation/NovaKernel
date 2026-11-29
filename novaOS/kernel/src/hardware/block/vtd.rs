@@ -21,6 +21,8 @@ enum Installation {
     Stationnee,
 }
 pub(super) struct Domain {
+    #[cfg(feature = "nsh-novafs-6f1")]
+    shared: bool,
     phase: Installation,
     en_vol: bool,
     anchors: [Frame; 9],
@@ -34,6 +36,11 @@ impl Domain {
     pub fn preparer(sid: u8) -> Result<Self> {
         if u16::from(sid) != SID {
             return Err(Error::Route);
+        }
+        #[cfg(feature = "nsh-novafs-6f1")]
+        if super::shared::claimed() {
+            let (regs,apic,record)=super::shared::resources()?;
+            return Ok(Self {shared:true,phase:Installation::Active,en_vol:false,anchors:[EMPTY;9],regs,apic,tail:0,cookie:0,record});
         }
         {
             let mut garee = PARKED.lock();
@@ -88,6 +95,8 @@ impl Domain {
             }
         }
         let d = Self {
+            #[cfg(feature = "nsh-novafs-6f1")]
+            shared:false,
             phase: Installation::Racine,
             en_vol: false,
             anchors,
@@ -142,6 +151,8 @@ impl Domain {
         Ok(())
     }
     pub fn start(&mut self, p: &Pages) -> Result<()> {
+        #[cfg(feature = "nsh-novafs-6f1")]
+        if self.shared {return super::shared::start_disk();}
         self.activer()?;
         if self.phase == Installation::Stationnee {
             self.anchors[1].mem.w64(16 * usize::from(SID) + 8, 0x102);
@@ -190,6 +201,8 @@ impl Domain {
         if n >= 7 || pa % 4096 != 0 || rights > 3 {
             return Err(Error::Geometry);
         }
+        #[cfg(feature = "nsh-novafs-6f1")]
+        if self.shared {return super::shared::disk_page(n,pa,rights,p.0[16+n].pa);}
         let offset = 8 * ((super::addr(n) >> 12) & 511) as usize;
         self.anchors[5].mem.w64(offset, pa | u64::from(rights));
         self.invalidate(p, &[0xd2])
@@ -210,13 +223,7 @@ impl Domain {
                 return Err(Error::Route);
             }
             // Un seul handle remappable attribué par le noyau, SID exact et destination CPU0.
-            self.anchors[6]
-                .mem
-                .w64(ENTRY * 16 + 8, (1 << 18) | u64::from(SID));
-            self.anchors[6]
-                .mem
-                .w64(ENTRY * 16, (u64::from(VECTOR) << 16) | 1);
-            self.invalidate(p, &[4])?;
+            self.set_route(p,true)?;
             table.w32(12, 1);
             table.w32(0, 0xfee0_0010 | ((ENTRY as u32) << 5));
             table.w32(4, 0);
@@ -225,13 +232,21 @@ impl Domain {
             table.w32(12, 0);
             self.apic.w32(0xf0, (self.apic.r32(0xf0) & !0xff) | 0x1ff);
             d.cfg.put(cap + 2, 2, (ctrl | 0x8000) & !0x4000);
+            #[cfg(feature="nsh-novafs-6f1")]
+            if self.shared { super::shared::bind_disk_irq(d)?; }
         } else {
             table.w32(12, 1);
             d.cfg.put(cap + 2, 2, ctrl | 0x4000);
-            self.anchors[6].mem.w64(ENTRY * 16, 0);
-            self.invalidate(p, &[4])?;
+            self.set_route(p,false)?;
         }
         Ok(())
+    }
+    fn set_route(&mut self,p:&Pages,on:bool)->Result<()> {
+        #[cfg(feature = "nsh-novafs-6f1")]
+        if self.shared {return super::shared::disk_route(on);}
+        if on {self.anchors[6].mem.w64(ENTRY*16+8,(1<<18)|u64::from(SID));}
+        self.anchors[6].mem.w64(ENTRY*16,if on{(u64::from(VECTOR)<<16)|1}else{0});
+        self.invalidate(p,&[4])
     }
     pub fn clear_pending(&self, d: Device) -> Result<()> {
         // IRR et ISR appartiennent au LAPIC qui reçoit la route MSI.
@@ -246,6 +261,8 @@ impl Domain {
         wait(|| self.apic.r32(0x220) & (1 << 17) == 0 && self.apic.r32(0x120) & (1 << 17) == 0)
     }
     pub fn faults(&self, _: &Pages) -> Result<()> {
+        #[cfg(feature="nsh-novafs-6f1")]
+        if self.shared {return super::shared::disk_health();}
         if self.regs.r32(0x34) & 0x13 != 0 || self.regs.r64(self.record + 8) & (1 << 63) != 0 {
             Err(Error::Fault)
         } else {
@@ -256,6 +273,8 @@ impl Domain {
         self.map(p, n, 0, 0)
     }
     pub fn stop(&mut self, p: &Pages) -> Result<()> {
+        #[cfg(feature = "nsh-novafs-6f1")]
+        if self.shared {return super::shared::stop_disk();}
         self.activer()?;
         self.collecter()?;
         self.anchors[1].mem.w64(16 * usize::from(SID), 0);
@@ -287,6 +306,8 @@ impl Domain {
         Ok(())
     }
     pub fn garer(self) {
+        #[cfg(feature = "nsh-novafs-6f1")]
+        if self.shared { return; }
         assert!(self.phase == Installation::Stationnee && !self.en_vol);
         let mut parked = PARKED.lock();
         assert!(parked.is_none());

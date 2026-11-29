@@ -187,6 +187,8 @@ pub(super) fn install() {
     {
         table.0[0x53] = Gate::new(vtd_fault_entry as *const () as usize, cs);
     }
+    #[cfg(feature = "nsh-novafs-6f1")]
+    {table.0[crate::hardware::block::shared::HID_VECTOR as usize]=Gate::new(shared_hid_entry as *const () as usize, cs);}
     table.0[0x51] = Gate::new(disk_entry as *const () as usize, cs);
     table.0[0xff] = Gate::new(spurious_master as *const () as usize, cs);
     table.0[0x27] = Gate::new(spurious_master as *const () as usize, cs);
@@ -306,6 +308,8 @@ extern "C" fn orphan_irq() {
 }
 irq_entry!(orphan_entry, orphan_irq);
 irq_entry!(disk_entry, disk_irq);
+#[cfg(feature = "nsh-novafs-6f1")]
+irq_entry!(shared_hid_entry, crate::hardware::block::shared::hid_interrupt);
 #[cfg(feature = "vtd-lab")]
 irq_entry!(vtd_fault_entry, crate::hardware::vtd_lab::fault_irq);
 irq_entry!(timer_entry, super::timer::tick);

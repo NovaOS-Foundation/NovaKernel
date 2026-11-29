@@ -11,6 +11,8 @@ mod focus;
 pub(crate) use focus::{open_focus, close_focus};
 #[cfg(feature = "nsh-novafs-6f")]
 pub(crate) fn focus_permits(key: u64) -> bool { focus::permits(key) }
+#[cfg(all(target_arch = "x86_64", feature = "nsh-novafs-6f1"))]
+pub(crate) mod shared;
 mod pci;
 #[cfg(all(target_arch = "aarch64", feature = "dma-sequentiel"))]
 pub(crate) mod qualification;
@@ -106,7 +108,7 @@ static LAPIC: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn eoi() {
     let addr = LAPIC.load(Ordering::Acquire);
     if addr != 0 {
-        // Sûreté : fenêtre UC du LAPIC, une écriture alignée du BSP après une IRQ 0x51.
+        // Sûreté : fenêtre UC du LAPIC, une écriture alignée du BSP après une interruption locale routée.
         unsafe { ((addr + 0xb0) as *mut u32).write_volatile(0) }
     }
 }
