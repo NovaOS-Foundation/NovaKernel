@@ -5,6 +5,12 @@ pub(super) mod io;
 mod lease;
 pub(crate) mod metrics;
 mod ownership;
+#[cfg(feature = "nsh-novafs-6f")]
+mod focus;
+#[cfg(feature = "nsh-novafs-6f")]
+pub(crate) use focus::{open_focus, close_focus};
+#[cfg(feature = "nsh-novafs-6f")]
+pub(crate) fn focus_permits(key: u64) -> bool { focus::permits(key) }
 mod pci;
 #[cfg(all(target_arch = "aarch64", feature = "dma-sequentiel"))]
 pub(crate) mod qualification;

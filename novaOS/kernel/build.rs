@@ -300,7 +300,9 @@ fn main() {
         );
     }
     let mut cli = Command::new(env::var_os("CARGO").unwrap());
-    if env::var_os("CARGO_FEATURE_NSH_HID_6E").is_some() {
+    if env::var_os("CARGO_FEATURE_NSH_NOVAFS_6F").is_some() {
+        cli.args(["build", "--features", "nsh-novafs-6f"]);
+    } else if env::var_os("CARGO_FEATURE_NSH_HID_6E").is_some() {
         cli.args(["build", "--features", "nsh-hid-6e"]);
     } else {
         cli.arg("build");

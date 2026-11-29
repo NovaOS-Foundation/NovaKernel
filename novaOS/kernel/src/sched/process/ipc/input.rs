@@ -7,6 +7,8 @@ use super::*;
 mod hid_contract;
 #[cfg(feature = "input-6d-xhci")]
 mod native;
+#[cfg(feature = "nsh-novafs-6f")]
+mod volume;
 
 /// Read-only observation for the QEMU owner; only the kernel records the death of the focus.
 #[cfg(feature = "nsh-hid-6e")]
@@ -28,29 +30,47 @@ fn publish(
     shell: bool,
     fr: bool,
     echo: Option<crate::console::InputEcho>,
+    #[cfg(feature = "nsh-novafs-6f")] mount: Option<(u64, &[u64;24], &mut Option<volume::Services>)>,
 ) -> Res<([Child; 3], u64, u64)> {
-    let _guard = Guard::new();
     #[cfg(feature = "nsh-hid-6e")]
     let focused: &[u8] = if shell { include_bytes!(concat!(env!("OUT_DIR"), "/shell.elf")) } else { SESSION };
     #[cfg(not(feature = "nsh-hid-6e"))]
     let focused = SESSION;
-    let children = launch([(focused, ALL), (DRIVER, SEND), (SESSION, 0)])?;
+    #[cfg(feature = "nsh-novafs-6f")]
+    let mounted = mount.is_some();
+    #[cfg(not(feature = "nsh-novafs-6f"))]
+    let mounted = false;
+    let ordinary = || launch([(focused, ALL), (DRIVER, SEND), (SESSION, 0)]);
+    #[cfg(feature = "nsh-novafs-6f")]
+    let children = if let Some((key, frames, slot)) = mount {
+        let (children, services) = volume::Services::publish(fr, key, frames)?;
+        *slot = Some(services);
+        children
+    } else { ordinary()? };
+    #[cfg(not(feature = "nsh-novafs-6f"))]
+    let children = ordinary()?;
     let [client, driver, observer] = children.each_ref().map(|c| c.0);
     let setup = with(|s| {
-        let events = s.ipc.caps(client).ok_or(DENIED)?.bootstrap;
+        let events = if mounted {
+            let sender = s.ipc.caps(driver).ok_or(DENIED)?.bootstrap;
+            let node = s.ipc.lookup(driver, sender, SEND)?;
+            s.ipc.node(s.ipc.ends.get(node.endpoint.slot()).root).ok_or(DENIED)?.key
+        } else { s.ipc.caps(client).ok_or(DENIED)?.bootstrap };
         let raw = s.ipc.create(driver)?;
-        restrict(s, client, events, RECEIVE)?;
+        if !mounted { restrict(s, client, events, RECEIVE)?; }
         restrict(s, driver, raw, RECEIVE)?;
-        configure_session(s, client, 0, (if shell { 0x6e00 } else { 0 }) | u64::from(fr));
+        if !mounted { configure_session(s, client, 0, (if shell { 0x6e00 } else { 0 }) | u64::from(fr)); }
         configure_session(s, driver, raw, u64::from(ps2));
         configure_session(s, observer, events, 2);
         let space = s.processes.get(driver).space.as_ref().unwrap();
         heap::with_pages(|m| {
             space.write_data(m, 2, u64::from(HZ));
+            if mounted { space.write_data(m, 3, 0x6f); }
             Ok(())
         })
         .unwrap();
         s.processes.get_mut(client).terminal = crate::terminal::OUTPUT;
+        if mounted { s.processes.get_mut(client).terminal |= crate::terminal::LAUNCH; }
         #[cfg(feature = "nsh-hid-6e")]
         if shell {
             s.processes.get_mut(client).terminal |= crate::terminal::ERROR | crate::terminal::EDIT;
@@ -204,7 +224,35 @@ pub(crate) fn run(
     let shell = scenario.windows(5).any(|part| part == b"-nsh-");
     let echo = screen.and_then(crate::console::InputEcho::new);
     let start = with(|s| (ticks(), s.stats));
-    let ([client, driver, observer], raw, events) = publish(ps2, shell, scenario.ends_with(b"fr"), echo)?;
+    #[cfg(feature = "nsh-novafs-6f")]
+    let mut services = None;
+    #[cfg(feature = "nsh-novafs-6f")]
+    let key = if scenario.windows(4).any(|s| s == b"-6f-") {
+        Some(crate::hardware::block::open_focus(is_native).map_err(|e| {
+            hal::log(format_args!("NOVA6F admission refusee {e:?}"));
+            DENIED
+        })?)
+    } else { None };
+    #[cfg(feature = "nsh-novafs-6f")]
+    let mounted = if let Some(token) = key {
+        match crate::hardware::block::private_frames() {
+            Ok(frames) => Some((token, frames)),
+            Err(_) => { let _ = crate::hardware::block::close_focus(); return Err(DENIED); }
+        }
+    } else { None };
+    let launched = {
+        let _guard = Guard::new();
+        let result = publish(ps2, shell, scenario.ends_with(b"fr"), echo,
+            #[cfg(feature = "nsh-novafs-6f")] mounted.as_ref().map(|(k, frames)| (*k, frames, &mut services)));
+        #[cfg(feature = "nsh-novafs-6f")]
+        if result.is_err() && let Some(s) = services.take() { s.undo(); }
+        result
+    };
+    #[cfg(feature = "nsh-novafs-6f")]
+    if launched.is_err() && key.is_some() {
+        let _ = crate::hardware::block::close_focus();
+    }
+    let ([client, driver, observer], raw, events) = launched?;
     let mut src = Source {
         ps2,
         #[cfg(feature = "input-6d-xhci")]
@@ -218,6 +266,11 @@ pub(crate) fn run(
     let mut end_requested = None;
     let mut client_left = false;
     let status = loop {
+        #[cfg(feature = "nsh-novafs-6f")]
+        if key.is_some_and(|k| !crate::hardware::block::focus_permits(k)) {
+            if let Some(s) = &services { s.stop_requests(); }
+            break Err(REVOKED);
+        }
         if client.try_result().is_some() {
             client_left = true;
             #[cfg(feature = "nsh-hid-6e")]
@@ -275,6 +328,8 @@ pub(crate) fn run(
             HZ
         ));
     });
+    #[cfg(feature = "nsh-novafs-6f")]
+    if let Some(s) = services { s.close(status.is_ok())?; }
     status?;
     #[cfg(feature = "input-6d-xhci")]
     if src.native.as_ref().is_some_and(|n| !n.retired()) {

@@ -959,7 +959,7 @@ pub(super) fn launch_block_identifie<const N: usize>(
 
 // Le propriétaire tient la garde de publication de l’ensemble. Le relevé des
 // cadres DMA a déjà libéré le mutex du périphérique avant cette garde.
-fn publish_block_group<const N: usize>(
+pub(super) fn publish_block_group<const N: usize>(
     images: [(&'static [u8], u32); N],
     key: u64,
     profile: u64,

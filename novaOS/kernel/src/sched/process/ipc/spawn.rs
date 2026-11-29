@@ -96,7 +96,7 @@ pub(in crate::sched::process) fn spawn_program(number: u64, addr: u64, len: u64)
     let parent = with(|s| s.thread(s.current()).owner.unwrap());
     let authority = with(|s| s.processes.get(parent).terminal);
     #[cfg(feature = "nsh-hid-6e")]
-    let documents_only = with(|s| s.input_shell == Some(parent));
+    let documents_only = with(|s| s.input_shell == Some(parent)) && authority & tty::LAUNCH == 0;
     #[cfg(not(feature = "nsh-hid-6e"))]
     let documents_only = false;
     if documents_only {

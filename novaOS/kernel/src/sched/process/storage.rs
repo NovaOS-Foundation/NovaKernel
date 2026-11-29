@@ -253,6 +253,12 @@ pub(crate) fn qualify_transport(delayed: bool) {
 
 const MEDIA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/storage-media.bin"));
 const CONTROL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/storage-control.bin"));
+#[cfg(feature = "nsh-novafs-6f")]
+pub(super) fn focused_group(key: u64, frames: &[u64; 24]) -> Result<[Child; 4], u64> {
+    let shell = include_bytes!(concat!(env!("OUT_DIR"), "/nsh.elf"));
+    ipc::publish_block_group([(RELAY, 15), (MEDIA, 1), (DISK, 0), (shell, 0)], key, 41, None, frames)
+}
+
 const FILE_CLIENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/storage-fileclient.bin"));
 // Les versions historiques du relais, du pilote et de nsh gardent leur
 // configuration. Seul NovaFS reçoit le sélecteur distinct de format.
