@@ -21,6 +21,19 @@ fn main() {
     println!("cargo::rerun-if-changed=../abi");
     let target = env::var("TARGET").unwrap();
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    if env::var_os("CARGO_FEATURE_NOVAFS_TRANSACTIONS_T3_PROBE").is_some() {
+        println!("cargo::rerun-if-changed=../tests/novafs_t3");
+        println!("cargo::rerun-if-changed=../libs/nova-system");
+        assert!(
+            Command::new("python3")
+                .args(["-B", "../tests/novafs_t3/build_peer.py", &target])
+                .arg(&out)
+                .status()
+                .unwrap()
+                .success(),
+            "T3 read-only SDK witness"
+        );
+    }
     // Le banc Q35 double assemble les modules historiques dans une copie isolée.
     println!("cargo::rustc-check-cfg=cfg(feature, values(\"net-q35-duo\"))");
     println!("cargo::rerun-if-env-changed=NOVAOS_NET_SERIE");
@@ -265,6 +278,20 @@ fn main() {
         }
         cargo_service.args(["--features", "novaauth-lab"]);
     }
+    if env::var_os("CARGO_FEATURE_NOVAFS_TRANSACTIONS_T3").is_some() {
+        println!("cargo::rerun-if-changed=../abi/file_tx.rs");
+        println!("cargo::rerun-if-changed=../user/novafs");
+        let feature = if env::var_os("CARGO_FEATURE_NOVAFS_TRANSACTIONS_T3_DEATH").is_some() {
+            "transactions-t3-death"
+        } else if env::var_os("CARGO_FEATURE_NOVAFS_TRANSACTIONS_T3_PREPARE_DEATH").is_some() {
+            "transactions-t3-prepare-death"
+        } else if env::var_os("CARGO_FEATURE_NOVAFS_TRANSACTIONS_T3_PROBE").is_some() {
+            "transactions-t3-observation"
+        } else {
+            "transactions-t3"
+        };
+        cargo_service.args(["--features", feature]);
+    }
     if nvme_lab {
         cargo_service.args(["--features", "nvme-lab"]);
     }
@@ -302,6 +329,14 @@ fn main() {
     let mut cli = Command::new(env::var_os("CARGO").unwrap());
     if env::var_os("CARGO_FEATURE_NSH_NOVAFS_6F").is_some() {
         cli.args(["build", "--features", "nsh-novafs-6f"]);
+        if env::var_os("CARGO_FEATURE_NOVAFS_TRANSACTIONS_T3_PROBE").is_some() {
+            let feature = if env::var_os("CARGO_FEATURE_NOVAFS_TRANSACTIONS_T3_DEATH").is_some() {
+                "transactions-t3-death"
+            } else {
+                "transactions-t3-probe"
+            };
+            cli.args(["--features", feature]);
+        }
     } else if env::var_os("CARGO_FEATURE_NSH_HID_6E").is_some() {
         cli.args(["build", "--features", "nsh-hid-6e"]);
     } else {

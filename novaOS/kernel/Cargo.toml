@@ -11,11 +11,15 @@ test = false
 bench = false
 
 [features]
+novafs-transactions-t3-prepare-death = ["novafs-transactions-t3-probe"]
+novafs-transactions-t3-death = ["novafs-transactions-t3-probe"]
 input-6d-lab = []
 input-6d-xhci = ["input-6d-lab"]
 nsh-hid-6e = ["input-6d-xhci"]
 nsh-novafs-6f = ["nsh-hid-6e"]
 nsh-novafs-6f1 = ["nsh-novafs-6f"]
+novafs-transactions-t3 = ["nsh-novafs-6f1"]
+novafs-transactions-t3-probe = ["novafs-transactions-t3"]
 live-video-6a = []
 live-smp-6b = ["live-video-6a"]
 live-smp-6b-pannes = ["live-smp-6b"]

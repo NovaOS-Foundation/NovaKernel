@@ -1,11 +1,11 @@
 //! ISO de laboratoire. La pile P9 et le pilote bloc sont les acteurs ordinaires.
 use super::*;
 use crate::hardware::block;
-pub(super) struct Services([Child; 3], u64);
+pub(super) struct Services([Child; 3], u64, Option<[Child; 2]>);
 
 impl Services {
     pub(super) fn publish(fr: bool, key: u64, frames: &[u64; 24]) -> Res<([Child; 3], Self)> {
-        let group = storage::focused_group(key, frames)?;
+        let (group, reader) = storage::focused_group(key, frames)?;
         let [relay, fs, disk, shell] = group;
         let keyboard = create_image(DRIVER, &[], None, None).map_err(launch_error);
         let pair = keyboard.and_then(|driver| {
@@ -49,9 +49,16 @@ impl Services {
             }
         });
         match setup {
-            Ok((driver, probe)) => Ok(([shell, driver, probe], Self([relay, fs, disk], key))),
+            Ok((driver, probe)) => {
+                Ok(([shell, driver, probe], Self([relay, fs, disk], key, reader)))
+            }
             Err(e) => {
                 block::died(disk.0.number);
+                if let Some(children) = reader {
+                    for child in children {
+                        retire_unpublished(child);
+                    }
+                }
                 for child in [relay, fs, disk, shell] {
                     retire_unpublished(child)
                 }
@@ -87,17 +94,26 @@ impl Services {
         block::died(disk.0.number);
         close_block_channels(&ids);
         let results = [fs.join(), disk.join(), relay.join()];
+        let reader_result = self.2.map(|children| children.map(Child::join));
         let result = block::close_focus();
         hal::log(format_args!(
             "NOVA6F fin acteurs={results:?} retrait={result:?}"
         ));
         result.map_err(|_| REVOKED)?;
-        if orderly && results != [Outcome::Exit(0); 3] {
+        if orderly
+            && (results != [Outcome::Exit(0); 3]
+                || reader_result.is_some_and(|r| r != [Outcome::Exit(0); 2]))
+        {
             return Err(REFUSED);
         }
         Ok(())
     }
     pub(super) fn undo(self) {
+        if let Some(children) = self.2 {
+            for child in children {
+                retire_unpublished(child);
+            }
+        }
         let [relay, fs, disk] = self.0;
         block::died(disk.0.number);
         for child in [relay, fs, disk] {

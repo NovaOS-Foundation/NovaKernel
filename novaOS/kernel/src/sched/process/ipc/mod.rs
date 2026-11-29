@@ -16,6 +16,8 @@ pub(crate) mod metrics;
 mod pool;
 use pool::{Bits, Pool};
 mod bulk;
+#[cfg(feature = "novafs-transactions-t3-probe")]
+mod t3_fixture;
 mod probes;
 mod traffic;
 #[cfg(feature = "input-6d-lab")]
@@ -1026,11 +1028,14 @@ pub(super) fn publish_block_group<const N: usize>(
             })
             .unwrap();
         }
-        for (i, member) in group[3..].iter().enumerate() {
+        let t3_fixture = cfg!(feature = "novafs-transactions-t3-probe") && mode == 41 && N == 6;
+        let dual = N == 5 || t3_fixture;
+        let client_end = if t3_fixture { 5 } else { N };
+        for (i, member) in group[3..client_end].iter().enumerate() {
             let control = member.0;
             let a = s.ipc.create(consumer)?;
             let b = s.ipc.create(consumer)?;
-            let shell = matches!(mode, 41 | 42);
+            let shell = matches!(mode, 41 | 42) && !(t3_fixture && i == 1);
             let rights = if shell { SEND | GRANT } else { SEND };
             let tx = s.ipc.derive(consumer, a, control, rights.into())?;
             if shell {
@@ -1052,7 +1057,12 @@ pub(super) fn publish_block_group<const N: usize>(
             let app = s.processes.get(control).space.as_ref().unwrap();
             // L'endpoint témoin appartient au client. Sa mort révoque la vue
             // RECEIVE du service sans toucher au canal de l'autre session.
-            let life = if N == 5 {
+            // Child of the shell launch grant. Process retirement revokes descendants
+            // before closing that grant. NovaFS already owns this same endpoint.
+            let supervised_shell = cfg!(feature = "novafs-transactions-t3") && shell && i == 0;
+            let life = if supervised_shell {
+                s.ipc.derive(control, tx, consumer, SEND.into())?
+            } else if dual {
                 let token = s.ipc.create(control)?;
                 s.ipc.derive(control, token, consumer, RECEIVE.into())?
             } else {
@@ -1066,6 +1076,19 @@ pub(super) fn publish_block_group<const N: usize>(
                 Ok(())
             })
             .unwrap();
+        }
+        #[cfg(feature = "novafs-transactions-t3-probe")]
+        if t3_fixture && cfg!(feature = "novafs-transactions-t3-death") {
+            let service = s.processes.get(consumer).space.as_ref().unwrap();
+            heap::with_pages(|m| {
+                service.write_data(m, 19, 0x54335055);
+                Ok(())
+            })
+            .unwrap();
+        }
+        #[cfg(feature = "novafs-transactions-t3-probe")]
+        if t3_fixture {
+            t3_fixture::signals(s, group[3].0, group[4].0, group[5].0)?;
         }
         if N == 5 {
             // Canal du banc pour observer les deux CWD au même instant.

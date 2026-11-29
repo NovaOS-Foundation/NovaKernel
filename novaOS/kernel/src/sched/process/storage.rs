@@ -254,9 +254,39 @@ pub(crate) fn qualify_transport(delayed: bool) {
 const MEDIA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/storage-media.bin"));
 const CONTROL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/storage-control.bin"));
 #[cfg(feature = "nsh-novafs-6f")]
-pub(super) fn focused_group(key: u64, frames: &[u64; 24]) -> Result<[Child; 4], u64> {
+pub(super) fn focused_group(
+    key: u64,
+    frames: &[u64; 24],
+) -> Result<([Child; 4], Option<[Child; 2]>), u64> {
     let shell = include_bytes!(concat!(env!("OUT_DIR"), "/nsh.elf"));
-    ipc::publish_block_group([(RELAY, 15), (MEDIA, 1), (DISK, 0), (shell, 0)], key, 41, None, frames)
+    #[cfg(feature = "novafs-transactions-t3-probe")]
+    {
+        let peer = include_bytes!(concat!(env!("OUT_DIR"), "/t3-reader.elf"));
+        let [r, fs, d, sh, reader, alias] = ipc::publish_block_group(
+            [
+                (RELAY, 15),
+                (MEDIA, 1),
+                (DISK, 0),
+                (shell, 0),
+                (peer, 0),
+                (shell, 0),
+            ],
+            key,
+            41,
+            None,
+            frames,
+        )?;
+        Ok(([r, fs, d, sh], Some([reader, alias])))
+    }
+    #[cfg(not(feature = "novafs-transactions-t3-probe"))]
+    ipc::publish_block_group(
+        [(RELAY, 15), (MEDIA, 1), (DISK, 0), (shell, 0)],
+        key,
+        41,
+        None,
+        frames,
+    )
+    .map(|group| (group, None))
 }
 
 const FILE_CLIENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/storage-fileclient.bin"));
