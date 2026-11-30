@@ -22,6 +22,15 @@ mod udp_wire;
 #[path="../../../../../user/ethernet/tcp_wire.rs"]
 mod tcp_wire;
 
+#[cfg(feature="net-config-lab")]
+#[path="../../../../../user/ethernet/config_link.rs"]
+mod config_link;
+#[cfg(feature="net-config-lab")]
+#[path="../../../../../user/ethernet/config_filter.rs"]
+mod config_filter;
+#[cfg(feature="net-config-lab")]
+fn tx_autorise(trame:&[u8])->bool { config_filter::tx(trame) }
+#[cfg(not(feature="net-config-lab"))]
 fn tx_autorise(trame: &[u8]) -> bool {
     #[cfg(feature="tcp-lab")]
     if tcp_wire::permitted(trame,ipv4::Direction::Tx) { return true; }

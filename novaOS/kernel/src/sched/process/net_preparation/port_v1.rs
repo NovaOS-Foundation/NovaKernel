@@ -157,7 +157,10 @@ fn setup(
         group[1] = Some(create_image(SERVICE, &[], None, None).map_err(ipc::launch_error)?);
         group[2] = Some(create_image(CLIENT, &[], None, None).map_err(ipc::launch_error)?);
         #[cfg(feature="udp-lab")]
-        for (slot, image) in apps.iter_mut().zip(udp_witness::IMAGES) {
+        for (index, (slot, image)) in apps.iter_mut().zip(udp_witness::IMAGES).enumerate() {
+            let image=if cfg!(feature="net-config-lab") && option_env!("NOVAOS_ETH3_CASE")==Some("config-shell") && index==0 {
+                include_bytes!(concat!(env!("OUT_DIR"),"/nsh.elf")).as_slice()
+            }else{image};
             *slot = Some(create_image(image, &[], None, None).map_err(ipc::launch_error)?);
         }
         let six=cfg!(gestionnaire_dynamique) && option_env!("NOVAOS_ETH3_CASE")==Some("six-boites");
@@ -219,6 +222,20 @@ fn setup(
                 app_keys[i]=keys;
                 ecrire(k,app,&[(1,keys[0]),(2,keys[1])])?;
                 ecrire(k,c,&[(80+i*2,service[0]),(81+i*2,service[1])])?;
+                #[cfg(feature="net-config-lab")]
+                {
+                    // Bits OBSERVE, CONFIGURE, LISTEN, TRANSMIT. Le processus B ne peut pas administrer.
+                    let console=option_env!("NOVAOS_ETH3_CASE")==Some("config-shell");
+                    if console && i==0 {
+                        use crate::terminal::{INPUT, OUTPUT, ERROR, EDIT};
+                        k.processes.get_mut(app).terminal=INPUT|OUTPUT|ERROR|EDIT;
+                        ecrire(k,app,&[(1,0x4e434653)])?;
+                    }
+                    let rights = if console {if i==0 {3}else{1}} else if i==0 {15} else if option_env!("NOVAOS_ETH3_CASE")==Some("config6") {12} else {13};
+                    ecrire(k,c,&[(84+i,rights)])?;
+                    // Descripteur du lanceur : NC v1 et les deux canaux, aucun droit matériel.
+                    ecrire(k,app,&[(88,0x4e434601),(89,keys[0]),(90,keys[1])])?;
+                }
                 hal::log(format_args!("{} application={} pid={} service={} racines={}",udp_witness::PROFILE,i,app.number,c.number,k.ipc.racines_pilotes(app)));
             }
             let roots = [c, s, d].map(|p| k.ipc.racines_pilotes(p));

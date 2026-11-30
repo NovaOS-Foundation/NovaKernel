@@ -47,11 +47,15 @@ fn main() {
     let stack = env::var_os("CARGO_FEATURE_NET_STACK_LAB").is_some();
     let udp = env::var_os("CARGO_FEATURE_UDP_LAB").is_some();
     let tcp = env::var_os("CARGO_FEATURE_TCP_LAB").is_some();
-    let active_v6 = env::var("NOVAOS_ETH3_CASE").as_deref() == Ok("tcp6");
+    let configurable=env::var_os("CARGO_FEATURE_NET_CONFIG_LAB").is_some();
+    let active_v6 = matches!(env::var("NOVAOS_ETH3_CASE").as_deref(),Ok("tcp6"|"config6"));
     let udp_sdk = out.join("libnova_system_udp.rlib");
+    if configurable {println!("cargo::rerun-if-changed=../../components/shell/netctl_command.rs");}
     if udp {
         println!("cargo::rerun-if-changed=../libs/nova-system/src");
-        let built=Command::new(env::var_os("RUSTC").unwrap())
+        let mut sdk=Command::new(env::var_os("RUSTC").unwrap());
+        if configurable {sdk.args(["--cfg","feature=\"network-v1\"","--cfg","feature=\"udp-v1-ffi\""]);}
+        let built=sdk
             .args(["--edition=2024","--crate-type=rlib","--crate-name","nova_system","--cfg",if tcp {"feature=\"tcp-v1-ffi\""} else {"feature=\"udp-v1-ffi\""},
                    "--target",&target,"-Cpanic=abort","-Copt-level=s","-Cno-redzone=yes",
                    "-Crelocation-model=static","../libs/nova-system/src/lib.rs","-o"])
@@ -62,10 +66,14 @@ fn main() {
             ("clang","-std=c11","udp_app_c.c","udp-app-c.o"),
             ("clang++","-std=c++20","udp_app_b.cpp","udp-app-b.o"),
         ] {
-            if tcp && compiler=="clang" {continue;}
-            let source=if tcp {"tcp_app_b.cpp"} else {source};
+            if tcp && compiler=="clang" && !configurable {continue;}
+            let source=if configurable && compiler=="clang" {"config_client.c"} else if tcp {"tcp_app_b.cpp"} else {source};
             let mut cc=Command::new(compiler);
             if tcp {cc.arg("-nostdinc++");}
+            if configurable {
+                cc.arg("-DNOVA_NET_CONFIG");
+                if env::var("NOVAOS_ETH3_CASE").as_deref()==Ok("config-shell") {cc.arg("-DNOVA_NET_CONSOLE");}
+            }
             if tcp && active_v6 {cc.arg("-DTCP_ACTIVE_V6");}
             if target=="x86_64-unknown-none" {
                 cc.args(["--target=x86_64-none-elf","-mno-red-zone","-mno-sse","-mno-mmx"]);
@@ -79,7 +87,7 @@ fn main() {
     }
     if ipv4 {
         let case = env::var("NOVAOS_ETH3_CASE").unwrap();
-        assert!(if tcp {matches!(case.as_str(),"tcp4"|"tcp6")} else if udp { matches!(case.as_str(),"udp"|"udp-data") } else if stack { matches!(case.as_str(), "reseau" | "reseau-data" | "reseau-revocation") }
+        assert!(if configurable {matches!(case.as_str(),"config4"|"config6"|"config-shell")} else if tcp {matches!(case.as_str(),"tcp4"|"tcp6")} else if udp { matches!(case.as_str(),"udp"|"udp-data") } else if stack { matches!(case.as_str(), "reseau" | "reseau-data" | "reseau-revocation") }
                 else { matches!(case.as_str(),"ipv4" | "ipv4-data" | "ipv4-revocation") });
         let arch = if target == "x86_64-unknown-none" { "CARGO_FEATURE_NET_Q35_LAB" } else { "CARGO_FEATURE_NET_ARM_LAB" };
         assert!(env::var_os(arch).is_some(), "profil VirtIO-net de laboratoire requis");
@@ -185,6 +193,7 @@ fn main() {
         if nvme_lab && (nvme_rw || name == "storage/fileclient") {
             rust.arg("--cfg").arg("nvme_rw");
         }
+        if configurable && (udp_app || matches!(name,"ethernet_client"|"ethernet_port"|"net_preparation")) {rust.args(["--cfg","ethernet_config"]);}
         if tcp && (udp_app || matches!(name,"ethernet_client"|"ethernet_port")) { rust.args(["--cfg","ethernet_tcp"]); }
         if tcp && name == "ethernet_client" && target.starts_with("aarch64-")
             && env::var("NOVAOS_TCP_ENTROPY").as_deref() == Ok("qemu-max-rndr") {
@@ -248,7 +257,7 @@ fn main() {
             "udp_app_a" if tcp => "ethernet/tcp_app",
             "udp_app_a" => "ethernet/udp_app",
             "udp_app_b" => {
-                for object in ["udp-app-c.o","udp-app-b.o"] {if tcp && object=="udp-app-c.o" {continue;} rust.args(["-C",&format!("link-arg={}",out.join(object).display())]);}
+                for object in ["udp-app-c.o","udp-app-b.o"] {if tcp && object=="udp-app-c.o" && !configurable {continue;} rust.args(["-C",&format!("link-arg={}",out.join(object).display())]);}
                 "ethernet/udp_app_b"
             }
             "ethernet_2b" => "ipc",
