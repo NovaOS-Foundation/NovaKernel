@@ -229,3 +229,10 @@ pub fn terminer(normal: bool) {
         ));
     }
 }
+
+#[cfg(feature = "live-admission-a8")]
+pub(crate) fn prendre_surface() -> Option<Screen> {
+    let mut sortie = None;
+    surface(|slot| sortie = slot.take());
+    sortie
+}

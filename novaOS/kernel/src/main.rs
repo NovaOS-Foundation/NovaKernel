@@ -12,6 +12,8 @@ mod instance_abi;
 mod arch;
 mod boot;
 mod boot_id;
+#[cfg(all(target_arch = "x86_64", feature = "live-admission-a8"))]
+mod admission_a8;
 mod console;
 pub mod hal;
 mod hardware;
@@ -104,6 +106,10 @@ fn main_thread() {
     #[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
     live_video::jalon(live_video::ORDONNANCEUR);
     smp_stage!(Bsp);
+    #[cfg(all(target_arch = "x86_64", feature = "live-admission-a8"))]
+    if boot::scenario() == b"smp-test" {
+        admission_a8::executer();
+    }
     boot_id::init();
     // Le diagnostic capture les tables tant que le chargeur les possède, sur le BSP seul.
     #[cfg(all(target_arch = "x86_64", feature = "net-q35-lab"))]

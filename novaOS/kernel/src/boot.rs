@@ -52,7 +52,7 @@ macro_rules! request {
 // Limine 10.8.5 désactive les remappeurs x86 avant le saut si cette requête
 // manque. La crate 0.5 ne déclare pas encore ce type. Le dernier mot est la
 // réponse écrite par le chargeur. Son acquittement ne prouve pas l'isolation.
-#[cfg(all(target_arch = "x86_64", any(feature = "live-logs-6c", feature = "input-6d-xhci")))]
+#[cfg(all(target_arch = "x86_64", any(feature = "live-logs-6c", feature = "input-6d-xhci", feature = "live-admission-a8")))]
 #[used]
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".limine_requests")]
@@ -207,4 +207,20 @@ pub(crate) fn handoff() -> (
     let screen = framebuffer().and_then(|f| crate::hardware::framebuffer::Screen::from_limine(&f));
     RETIRED.store(true, core::sync::atomic::Ordering::Release);
     (args, screen)
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "live-admission-a8"))]
+pub(crate) fn inventaire_a8() -> Option<alloc::vec::Vec<u8>> {
+    #[used]
+    #[unsafe(link_section = ".limine_requests")]
+    static mut REQUETE: [u64; 6] = [
+        0xc7b1dd30df4c8b88, 0x0a82e883a194f07b,
+        0x5cb79cd754046d65, 0x82744d08107e721b, 0, 0,
+    ];
+    let info = memory().ok()?;
+    // La réponse Limine est une adresse HHDM. Copier via le mappeur RO/NX de la HAL.
+    let va = unsafe { core::ptr::read_volatile((&raw const REQUETE).cast::<u64>().add(5)) };
+    let pa = va.checked_sub(info.offset)?;
+    let mut copie = alloc::vec![0; 4096];
+    (pa != 0 && crate::memory::firmware::copier_remise(pa, &mut copie)).then_some(copie)
 }

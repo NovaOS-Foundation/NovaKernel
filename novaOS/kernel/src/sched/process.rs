@@ -534,6 +534,21 @@ pub(crate) fn device_manager(inventory: &[u8]) -> bool {
     }
 }
 
+/// Exécute une image utilisateur du profil passif, sans création d'un handle matériel.
+#[cfg(all(target_arch = "x86_64", feature = "live-admission-a8"))]
+pub(crate) fn observer_pci(image: &'static [u8], mots: &[u64]) -> Option<u64> {
+    let mut config = [0; 96];
+    if mots.len() > config.len()/8 { return None; }
+    for (dst, mot) in config.chunks_exact_mut(8).zip(mots) {
+        dst.copy_from_slice(&mot.to_le_bytes());
+    }
+    let child = spawn_image(image, &config, None, None).ok()?;
+    match child.join() {
+        Outcome::Exit(code) => Some(code),
+        Outcome::Fault(_) => None,
+    }
+}
+
 impl Drop for Child {
     fn drop(&mut self) {
         with(|s| s.processes.release_observer(self.0));

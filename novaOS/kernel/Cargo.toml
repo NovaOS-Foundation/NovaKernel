@@ -11,6 +11,7 @@ test = false
 bench = false
 
 [features]
+live-admission-a8 = ["live-apic-6b1", "dep:novaos-vtd-multi"]
 novafs-t4-relay-f1 = ["novafs-t4-flight"]
 novafs-t4-relay-f2 = ["novafs-t4-flight"]
 novafs-t4-replay = ["novafs-transactions-t3"]
@@ -72,6 +73,7 @@ systeme-gpt = ["dma-sequentiel"]
 installation-gpt = ["systeme-gpt"]
 
 [dependencies]
+novaos-vtd-multi = { path = "../boot/diagnostic-5u", optional = true }
 limine = "=0.5.0"
 ed25519-dalek = { version = "=2.2.0", optional = true, default-features = false }
 font8x8 = { version = "0.3.1", default-features = false }

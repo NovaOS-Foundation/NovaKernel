@@ -3,6 +3,11 @@
 //! Les futurs appels devront être sérialisés, y compris retrait et mort du propriétaire.
 //! Les domaines VirtIO et Q35 qualifiés ont leur propre chemin dans block/ownership.rs.
 
+#[path = "physical_dma/interruptions.rs"]
+pub(crate) mod interruptions;
+#[path = "physical_dma/tables.rs"]
+pub(crate) mod tables;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Group {
     pub unit: u32,
@@ -18,6 +23,8 @@ pub(crate) enum Direction {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Token {
+    incarnation: u64,
+    demarrage: [u8; 16],
     group: Group,
     owner: u64,
     epoch: u64,
@@ -48,6 +55,88 @@ pub(crate) struct Page {
     pub direction: Direction,
 }
 
+/// Reçus internes fournis après achèvement, liés au titulaire et à l'époque du groupe.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Retrait {
+    Drainage,
+    Interruptions,
+    Traductions,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Confirmation {
+    pub token: Token,
+    pub etape: Retrait,
+}
+
+/// Produit uniquement après relecture du cliché complet de l'unité et du lot épinglé.
+/// Le fournisseur sérialise la mesure, la vérification et l'ouverture sous la même autorité.
+pub(crate) struct Preparation(Token);
+/// Entrée du registre indépendant du superviseur, établie lors de la prise
+/// de propriété du groupe. Les adresses de la table et les routes proviennent
+/// de ce registre, jamais du demandeur Ring 3.
+pub(crate) struct AttributionVtd<'a> {
+    pub titulaire: Token,
+    pub rid: u16,
+    pub did: u16,
+    pub interruptions: interruptions::TableIrq<'a>,
+}
+pub(crate) fn verifier_preparation_vtd(
+    token: Token,
+    pages: &[Option<Page>],
+    attribution: AttributionVtd<'_>,
+    r: tables::Registres,
+    memoire: &[tables::Table<'_>],
+    contextes: &[tables::Contexte],
+    feuilles: &[tables::Feuille],
+) -> Result<Preparation> {
+    let AttributionVtd {
+        titulaire,
+        rid,
+        did,
+        interruptions,
+    } = attribution;
+    if titulaire != token
+        || r.gsts != interruptions.gsts
+        || !interruptions.verifier(r.bits_physiques)
+        || !interruptions.routes.iter().any(|route| route.rid == rid)
+        || interruptions
+            .routes
+            .iter()
+            .any(|route| !contextes.iter().any(|c| c.rid == route.rid))
+        || memoire
+            .iter()
+            .any(|t| interruptions.contient_cadre(t.cadre))
+        || feuilles
+            .iter()
+            .any(|f| interruptions.contient_cadre(f.cadre))
+    {
+        return Err(Error::Denied);
+    }
+    tables::verifier(r, memoire, contextes, feuilles).map_err(|_| Error::Denied)?;
+    if !contextes.iter().any(|c| (c.rid, c.did) == (rid, did))
+        || feuilles.iter().filter(|f| f.did == did).count() != pages.len()
+        || !pages.iter().all(|slot| {
+            slot.is_some_and(|p| {
+                feuilles.iter().any(|f| {
+                    (f.did, f.iova, f.cadre, f.droits)
+                        == (
+                            did,
+                            p.iova,
+                            p.frame,
+                            match p.direction {
+                                Direction::ReadByDevice => 1,
+                                Direction::WrittenByDevice => 2,
+                            },
+                        )
+                })
+            })
+        })
+    {
+        return Err(Error::Denied);
+    }
+    Ok(Preparation(token))
+}
+
 /// Contrat d'une unité qualifiée. Un échec peut survenir après un effet partiel,
 /// sauf pour pin() dont l'échec doit garantir l'absence de nouvel épinglage.
 pub(crate) trait Unit {
@@ -61,6 +150,10 @@ pub(crate) trait Unit {
     /// La traduction ne peut conférer que le sens demandé. Le groupe garde son
     /// admission fermée. Réaliser la maintenance cache avant accès du périphérique.
     fn configure_page(&mut self, token: Token, page: Page) -> Result<()>;
+    /// Relire les traductions sous le verrou du fournisseur. Comparer les cadres,
+    /// sens et autres domaines au registre indépendant (tables::verifier pour VT-d).
+    /// Une lecture non attribuable ou un alias non résolu interdit l'ouverture.
+    fn verifier_preparation(&self, token: Token, pages: &[Option<Page>]) -> Result<Preparation>;
     /// Publier tables et invalidations, achever leur synchronisation, ensuite
     /// seulement autoriser la source. Aucun appel ultérieur n'ajoute de page.
     fn publish_and_open(&mut self, token: Token) -> Result<()>;
@@ -68,7 +161,7 @@ pub(crate) trait Unit {
     /// Fermer les soumissions, arrêter la source, drainer les transactions, retirer
     /// mappings et domaines, invalider IOTLB et ATC si présents, attendre leur
     /// acquittement et assurer la cohérence CPU. L'absence de preuve rend Err.
-    fn retire_and_confirm(&mut self, token: Token) -> Result<()>;
+    fn confirmer_retrait(&mut self, token: Token, etape: Retrait) -> Result<Confirmation>;
     /// Appelé exclusivement après confirmation. L'épinglage est unique par cadre.
     fn unpin(&mut self, token: Token, page: Page);
 }
@@ -85,6 +178,8 @@ enum State {
 pub(crate) struct Domain<B: Unit, const N: usize> {
     unit: B,
     group: Group,
+    demarrage: [u8; 16],
+    incarnation: u64,
     epoch: u64,
     active: Option<(Token, State)>,
     pinned: [Option<Page>; N],
@@ -92,10 +187,12 @@ pub(crate) struct Domain<B: Unit, const N: usize> {
 }
 
 impl<B: Unit, const N: usize> Domain<B, N> {
-    pub(crate) fn new(group: Group, unit: B) -> Self {
+    pub(crate) fn new(group: Group, unit: B, demarrage: [u8; 16], incarnation: u64) -> Self {
         Self {
             unit,
             group,
+            demarrage,
+            incarnation,
             epoch: 0,
             active: None,
             pinned: [None; N],
@@ -107,11 +204,17 @@ impl<B: Unit, const N: usize> Domain<B, N> {
         if self.active.is_some() {
             return Err(Error::Busy);
         }
-        if owner == 0 || !self.unit.permits_group(self.group, owner) {
+        if owner == 0
+            || self.incarnation == 0
+            || self.demarrage == [0; 16]
+            || !self.unit.permits_group(self.group, owner)
+        {
             return Err(Error::Denied);
         }
         self.epoch = self.epoch.checked_add(1).ok_or(Error::Exhausted)?;
         let token = Token {
+            demarrage: self.demarrage,
+            incarnation: self.incarnation,
             group: self.group,
             owner,
             epoch: self.epoch,
@@ -165,7 +268,12 @@ impl<B: Unit, const N: usize> Domain<B, N> {
         if self.authorize(owner, token)? != State::Preparing || self.used == 0 {
             return Err(Error::Denied);
         }
-        if self.unit.publish_and_open(token).is_err() {
+        let preuve = self
+            .unit
+            .verifier_preparation(token, &self.pinned[..self.used]);
+        if !matches!(preuve,Ok(Preparation(t)) if t==token)
+            || self.unit.publish_and_open(token).is_err()
+        {
             self.active = Some((token, State::Quarantined));
             return Err(Error::Quarantined);
         }
@@ -183,9 +291,18 @@ impl<B: Unit, const N: usize> Domain<B, N> {
     pub(crate) fn retire(&mut self) -> Result<()> {
         let (token, _) = self.active.ok_or(Error::Denied)?;
         self.active = Some((token, State::Quarantined));
-        self.unit
-            .retire_and_confirm(token)
-            .map_err(|_| Error::Quarantined)?;
+        // Les trois opérations ciblées sont idempotentes pour cette incarnation.
+        // Un acquittement ancien ou relatif à un autre groupe conserve les épinglages.
+        for etape in [
+            Retrait::Drainage,
+            Retrait::Interruptions,
+            Retrait::Traductions,
+        ] {
+            let attendu = Confirmation { token, etape };
+            if self.unit.confirmer_retrait(token, etape) != Ok(attendu) {
+                return Err(Error::Quarantined);
+            }
+        }
         for page in &mut self.pinned[..self.used] {
             self.unit.unpin(token, page.take().expect("cadre épinglé"));
         }
@@ -198,3 +315,9 @@ impl<B: Unit, const N: usize> Domain<B, N> {
 #[cfg(test)]
 #[path = "physical_dma/tests.rs"]
 mod tests;
+
+/// Aucun fournisseur enregistré ne peut attribuer les ressources physiques sur ce profil.
+#[cfg(feature = "live-admission-a8")]
+pub(crate) fn motif_physique() -> &'static str {
+    "Activation refusee : domaine, IRQ, PHY et drainage non prouves"
+}

@@ -55,6 +55,17 @@ impl Console {
         }
     }
 
+    #[cfg(feature = "live-admission-a8")]
+    pub(crate) fn rapport(&mut self, texte: &str) {
+        for groupe in texte.as_bytes().chunks(self.columns) {
+            self.screen.fill(0, self.y, self.screen.width, ROW, self.paper);
+            for (i, &b) in groupe.iter().enumerate() {
+                self.draw(i, if b.is_ascii_graphic() { char::from(b) } else { ' ' });
+            }
+            self.newline();
+        }
+    }
+
     pub fn line(&mut self, text: &[char], cursor: bool) {
         self.screen
             .fill(0, self.y, self.screen.width, ROW, self.paper);
