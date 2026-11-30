@@ -178,6 +178,7 @@ fn setup(
                     (10, hw),
                     (11, case),
                     (12, total),
+                    (19, TX_REVOCATION),
                 ],
             )?;
             ecrire(
@@ -198,7 +199,7 @@ fn setup(
                     (17, if case == 7 { 6 } else { 7 }),
                 ],
             )?;
-            ecrire(k, d, &[(14, adapter[0]), (15, adapter[1]), (16, case)])?;
+            ecrire(k, d, &[(14, adapter[0]), (15, adapter[1]), (16, case), (19, TX_REVOCATION)])?;
             let roots = [c, s, d].map(|p| k.ipc.racines_pilotes(p));
             if roots != [0, 4, 1] {
                 return Err(abi::LIMIT);
@@ -247,6 +248,8 @@ pub(crate) fn admettre(scenario: &[u8]) -> bool {
     CAS_ADMIS.store(mode, core::sync::atomic::Ordering::Release);
     true
 }
+// Point d’injection du banc, exprimé en trames matériellement publiées.
+const TX_REVOCATION: u64 = if cfg!(feature="net-stack-lab") {2} else {1};
 type Groupe = (Child, Child, Child, u64, [[u64; 2]; 2]);
 static DERNIERE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static DERNIERE_CLE: AtomicU64 = AtomicU64::new(0);
@@ -271,6 +274,8 @@ impl EthernetActor {
             Some("reset-deces") => 3,
             Some("reset-revocation") => 6,
             Some("reset-incertain") => 4,
+            Some("reseau-data") if cfg!(feature="net-stack-lab") => 2,
+            Some("reseau-revocation") if cfg!(feature="net-stack-lab") => 6,
             Some("ipv4-data") if cfg!(feature="ipv4-icmp-lab") => 2,
             Some("ipv4-revocation") if cfg!(feature="ipv4-icmp-lab") => 6,
             Some("data") => 2,
@@ -476,6 +481,9 @@ pub(crate) fn ethernet_actor(
     let mut last = ticks();
     let mut status = Err(abi::TIMED_OUT);
     let mut calls = 0u64;
+    #[cfg(feature="net-stack-lab")]
+    let mut memoire_service_lue=false;
+    let mut avant_revocation = TX_REVOCATION as usize;
     let mut peak = free_open;
     loop {
         let request = with(|s| s.ipc.lab_pop(pid, hw));
@@ -524,19 +532,25 @@ pub(crate) fn ethernet_actor(
             });
             hal::log(format_args!("E3B transport_client={selection:?}"));
         }
+        #[cfg(feature="net-stack-lab")]
+        if op>=32 && !memoire_service_lue && let Some([slots,bytes,requests,pending,state])=with(|k|{
+                let space=k.processes.get(cp).space.as_ref()?;
+                heap::with_pages(|m| Ok(core::array::from_fn(|i|space.read_data(m,73+i)))).ok()
+            }){memoire_service_lue=true;hal::log(format_args!("RESEAU mem voisins={slots}/{bytes} requetes={requests}/{pending} etat={state}"));}
         #[cfg(feature = "ipv4-icmp-lab")]
         if op == 4 {
+            let protocol = if cfg!(feature="net-stack-lab") {"RESEAU"} else {"IPV4"};
             if let Some([invalid, unmatched, matched, answers]) = with(|k| {
                 let space = k.processes.get(cp).space.as_ref()?;
                 heap::with_pages(|m| Ok(core::array::from_fn(|i| space.read_data(m, 65 + i)))).ok()
             }) {
-                hal::log(format_args!("IPV4 decode invalides={invalid} sans_demande={unmatched} correspondances={matched} reponses={answers}"));
+                hal::log(format_args!("{protocol} decode invalides={invalid} sans_demande={unmatched} correspondances={matched} reponses={answers}"));
             }
             if let Some([free, rx, returned, complete]) = with(|k| {
                 let space = k.processes.get(sp).space.as_ref()?;
                 heap::with_pages(|m| Ok(core::array::from_fn(|i| space.read_data(m, 69 + i)))).ok()
             }) {
-                hal::log(format_args!("IPV4 fermeture credits={free} rx={rx} rendus={returned} tx_complets={complete}"));
+                hal::log(format_args!("{protocol} fermeture credits={free} rx={rx} rendus={returned} tx_complets={complete}"));
             }
         }
         last = ticks();
@@ -585,8 +599,9 @@ pub(crate) fn ethernet_actor(
                     (3, seq),
                 ],
             )?;}
-            if case == 6 && op >= 32 && ret.is_ok() {
-                k.ipc.lab_close_sender(pid, hw);
+            if case == 6 && op >= 32 && let Ok(n) = ret {
+                avant_revocation = avant_revocation.saturating_sub(n);
+                if avant_revocation == 0 { k.ipc.lab_close_sender(pid, hw); }
             }
             Ok(ret)
         });

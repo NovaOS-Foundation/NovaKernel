@@ -7,11 +7,18 @@ use super::*;
 #[path = "../../../../../user/ethernet/ipv4.rs"]
 mod ipv4;
 
+#[cfg(feature="net-stack-lab")]
+#[allow(dead_code)]
+#[path = "../../../../../user/ethernet/net_wire.rs"]
+mod net_wire;
+
 fn tx_autorise(trame: &[u8]) -> bool {
-    #[cfg(feature = "ipv4-icmp-lab")]
+    #[cfg(feature="net-stack-lab")]
+    { net_wire::decode(&net_wire::LAB,trame,ipv4::Direction::Tx).is_some() }
+    #[cfg(all(feature="ipv4-icmp-lab",not(feature="net-stack-lab")))]
     { ipv4::decode(trame, ipv4::Direction::Tx).is_some() }
     #[cfg(not(feature = "ipv4-icmp-lab"))]
-    { trame[12..14] == [0x88, 0xb5] }
+    { trame[..6] == [2, 0x4e, 0x56, 0, 0, 1] && trame[6..12] == [0x52, 0x54, 0, 0x12, 0x34, 0x56] && trame[12..14] == [0x88, 0xb5] }
 }
 
 #[derive(Default)]
@@ -47,8 +54,6 @@ impl Port<'_> {
                 if !(72..=1526).contains(&len)
                     || len > copie.len()
                     || copie[..12] != [0; 12]
-                    || copie[12..18] != [2, 0x4e, 0x56, 0, 0, 1]
-                    || copie[18..24] != [0x52, 0x54, 0, 0x12, 0x34, 0x56]
                     || !tx_autorise(&copie[12..len])
                 {
                     return Err(abi::BAD_ARGUMENT);
