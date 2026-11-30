@@ -2,6 +2,7 @@
 //! racines applicatives installées à la création de l'instance B.
 use super::*;
 
+pub(super) const PROFILE:&str=if cfg!(feature="tcp-lab") {"TCP"}else{"UDP"};
 pub(super) const IMAGES: [&[u8]; 2] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/udp_app_a.bin")),
     include_bytes!(concat!(env!("OUT_DIR"), "/udp_app_b.bin")),
@@ -47,7 +48,7 @@ pub(super) fn withdraw_when_ready(apps: &[Child; 2], keys: [u64; 2]) -> bool {
             }
         }
         hal::log(format_args!(
-            "UDP retrait externe pid={} deux racines fermees",
+            "{PROFILE} retrait externe pid={} deux racines fermees",
             owner.number
         ));
         true
@@ -60,6 +61,6 @@ pub(super) fn collect(apps: [Child; 2]) -> bool {
         }
         app.join()
     });
-    hal::log(format_args!("UDP applications={result:?}"));
+    hal::log(format_args!("{PROFILE} applications={result:?}"));
     result.iter().all(|v| *v == Outcome::Exit(0))
 }

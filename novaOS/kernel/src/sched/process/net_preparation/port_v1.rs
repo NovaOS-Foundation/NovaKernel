@@ -219,7 +219,7 @@ fn setup(
                 app_keys[i]=keys;
                 ecrire(k,app,&[(1,keys[0]),(2,keys[1])])?;
                 ecrire(k,c,&[(80+i*2,service[0]),(81+i*2,service[1])])?;
-                hal::log(format_args!("UDP application={} pid={} service={} racines={}",i,app.number,c.number,k.ipc.racines_pilotes(app)));
+                hal::log(format_args!("{} application={} pid={} service={} racines={}",udp_witness::PROFILE,i,app.number,c.number,k.ipc.racines_pilotes(app)));
             }
             let roots = [c, s, d].map(|p| k.ipc.racines_pilotes(p));
             if roots != [0, 4, 1] {
@@ -592,7 +592,7 @@ pub(crate) fn ethernet_actor(
         }) {
             memoire_service_lue=true;
             #[cfg(feature="udp-lab")]
-            hal::log(format_args!("UDP memoire_sessions={}",words[0]));
+            hal::log(format_args!("{} memoire_sessions={}",udp_witness::PROFILE,words[0]));
             #[cfg(not(feature="udp-lab"))]
             {
                 let [slots,bytes,requests,pending,state]=words;
@@ -606,7 +606,9 @@ pub(crate) fn ethernet_actor(
                 let space = k.processes.get(cp).space.as_ref()?;
                 heap::with_pages(|m| Ok(core::array::from_fn(|i| space.read_data(m, 65 + i)))).ok()
             }) {
-                #[cfg(feature="udp-lab")]
+                #[cfg(feature="tcp-lab")]
+                hal::log(format_args!("TCP invalides={invalid} requetes_ipc={unmatched} segments_rx={matched}"));
+                #[cfg(all(feature="udp-lab",not(feature="tcp-lab")))]
                 hal::log(format_args!("UDP reception invalides={invalid} quota={unmatched} livres={matched} hors_socket={answers}"));
                 #[cfg(not(feature="udp-lab"))]
                 hal::log(format_args!("{protocol} decode invalides={invalid} sans_demande={unmatched} correspondances={matched} reponses={answers}"));
@@ -762,7 +764,7 @@ pub(crate) fn ethernet_actor(
         p.store(0, Relaxed);
     }
     #[cfg(feature="udp-lab")]
-    hal::log(format_args!("UDP IPC A={:?} B={:?}",ipc[3],ipc[4]));
+    hal::log(format_args!("{} IPC A={:?} B={:?}",udp_witness::PROFILE,ipc[3],ipc[4]));
     let taux = crate::sched::profile::temps_bsp();
     let periodes: [u64; 3] = core::array::from_fn(|i| taux[i] - cpu[i]);
     hal::log(format_args!(
