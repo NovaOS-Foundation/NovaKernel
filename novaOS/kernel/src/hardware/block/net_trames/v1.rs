@@ -22,6 +22,10 @@ mod udp_wire;
 #[path="../../../../../user/ethernet/tcp_wire.rs"]
 mod tcp_wire;
 
+#[cfg(feature="net-auto-lab")]
+#[allow(dead_code)]
+#[path="../../../../../user/ethernet/auto_link.rs"]
+mod auto_link;
 #[cfg(feature="net-config-lab")]
 #[path="../../../../../user/ethernet/config_link.rs"]
 mod config_link;

@@ -158,7 +158,7 @@ fn setup(
         group[2] = Some(create_image(CLIENT, &[], None, None).map_err(ipc::launch_error)?);
         #[cfg(feature="udp-lab")]
         for (index, (slot, image)) in apps.iter_mut().zip(udp_witness::IMAGES).enumerate() {
-            let image=if cfg!(feature="net-config-lab") && option_env!("NOVAOS_ETH3_CASE")==Some("config-shell") && index==0 {
+            let image=if cfg!(feature="net-config-lab") && matches!(option_env!("NOVAOS_ETH3_CASE"),Some("config-shell"|"auto-shell")) && index==0 {
                 include_bytes!(concat!(env!("OUT_DIR"),"/nsh.elf")).as_slice()
             }else{image};
             *slot = Some(create_image(image, &[], None, None).map_err(ipc::launch_error)?);
@@ -225,13 +225,13 @@ fn setup(
                 #[cfg(feature="net-config-lab")]
                 {
                     // Bits OBSERVE, CONFIGURE, LISTEN, TRANSMIT. Le processus B ne peut pas administrer.
-                    let console=option_env!("NOVAOS_ETH3_CASE")==Some("config-shell");
+                    let console=matches!(option_env!("NOVAOS_ETH3_CASE"),Some("config-shell"|"auto-shell"));
                     if console && i==0 {
                         use crate::terminal::{INPUT, OUTPUT, ERROR, EDIT};
                         k.processes.get_mut(app).terminal=INPUT|OUTPUT|ERROR|EDIT;
                         ecrire(k,app,&[(1,0x4e434653)])?;
                     }
-                    let rights = if console {if i==0 {3}else{1}} else if i==0 {15} else if option_env!("NOVAOS_ETH3_CASE")==Some("config6") {12} else {13};
+                    let rights = if cfg!(feature="net-auto-lab") {if i==0 {19}else{17}} else if console {if i==0 {3}else{1}} else if i==0 {15} else if option_env!("NOVAOS_ETH3_CASE")==Some("config6") {12} else {13};
                     ecrire(k,c,&[(84+i,rights)])?;
                     // Descripteur du lanceur : NC v1 et les deux canaux, aucun droit matériel.
                     ecrire(k,app,&[(88,0x4e434601),(89,keys[0]),(90,keys[1])])?;

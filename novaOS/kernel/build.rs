@@ -72,7 +72,8 @@ fn main() {
             if tcp {cc.arg("-nostdinc++");}
             if configurable {
                 cc.arg("-DNOVA_NET_CONFIG");
-                if env::var("NOVAOS_ETH3_CASE").as_deref()==Ok("config-shell") {cc.arg("-DNOVA_NET_CONSOLE");}
+                if env::var_os("CARGO_FEATURE_NET_AUTO_LAB").is_some(){cc.arg("-DNOVA_NET_AUTO");}
+                if matches!(env::var("NOVAOS_ETH3_CASE").as_deref(),Ok("config-shell"|"auto-shell")) {cc.arg("-DNOVA_NET_CONSOLE");}
             }
             if tcp && active_v6 {cc.arg("-DTCP_ACTIVE_V6");}
             if target=="x86_64-unknown-none" {
@@ -85,9 +86,10 @@ fn main() {
             assert!(status.success(),"construction de {source}");
         }
     }
+    let auto = env::var_os("CARGO_FEATURE_NET_AUTO_LAB").is_some();
     if ipv4 {
         let case = env::var("NOVAOS_ETH3_CASE").unwrap();
-        assert!(if configurable {matches!(case.as_str(),"config4"|"config6"|"config-shell")} else if tcp {matches!(case.as_str(),"tcp4"|"tcp6")} else if udp { matches!(case.as_str(),"udp"|"udp-data") } else if stack { matches!(case.as_str(), "reseau" | "reseau-data" | "reseau-revocation") }
+        assert!(if auto {case=="auto-shell"} else if configurable {matches!(case.as_str(),"config4"|"config6"|"config-shell")} else if tcp {matches!(case.as_str(),"tcp4"|"tcp6")} else if udp { matches!(case.as_str(),"udp"|"udp-data") } else if stack { matches!(case.as_str(), "reseau" | "reseau-data" | "reseau-revocation") }
                 else { matches!(case.as_str(),"ipv4" | "ipv4-data" | "ipv4-revocation") });
         let arch = if target == "x86_64-unknown-none" { "CARGO_FEATURE_NET_Q35_LAB" } else { "CARGO_FEATURE_NET_ARM_LAB" };
         assert!(env::var_os(arch).is_some(), "profil VirtIO-net de laboratoire requis");
@@ -193,6 +195,7 @@ fn main() {
         if nvme_lab && (nvme_rw || name == "storage/fileclient") {
             rust.arg("--cfg").arg("nvme_rw");
         }
+        if auto && (udp_app || matches!(name,"ethernet_client"|"ethernet_port"|"net_preparation")) {rust.args(["--cfg","ethernet_auto"]);}
         if configurable && (udp_app || matches!(name,"ethernet_client"|"ethernet_port"|"net_preparation")) {rust.args(["--cfg","ethernet_config"]);}
         if tcp && (udp_app || matches!(name,"ethernet_client"|"ethernet_port")) { rust.args(["--cfg","ethernet_tcp"]); }
         if tcp && name == "ethernet_client" && target.starts_with("aarch64-")
