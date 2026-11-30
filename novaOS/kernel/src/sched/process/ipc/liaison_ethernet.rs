@@ -24,7 +24,7 @@ pub(in crate::sched::process) fn installer(
     }
     Ok(([req, rep], [data, back]))
 }
-#[cfg(gestionnaire_dynamique)]
+#[cfg(any(gestionnaire_dynamique,feature="udp-lab"))]
 pub(in crate::sched::process) fn controle(s: &mut Core, client: Pid, manager: Pid) -> Res<([u64;2],[u64;2])> {
     let req = s.ipc.create(client)?;
     let rep = s.ipc.create(client)?;
@@ -74,4 +74,10 @@ pub(in crate::sched::process) fn retirer(s: &mut Core, owner: Pid, keys: [u64; 2
     }
     s.ipc.signal_heads();
     s.flush_ipc();
+}
+
+#[cfg(feature="udp-lab")]
+pub(in crate::sched::process) fn retirer_controle(s:&mut Core,owner:Pid,keys:[u64;2])->bool {
+    retirer(s,owner,keys);
+    keys.into_iter().all(|key|s.ipc.lookup(owner,key,0).is_err())
 }

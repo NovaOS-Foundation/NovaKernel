@@ -44,9 +44,35 @@ fn main() {
     let port = env::var_os("CARGO_FEATURE_ETHERNET_V1_PORT").is_some();
     let ipv4 = env::var_os("CARGO_FEATURE_IPV4_ICMP_LAB").is_some();
     let stack = env::var_os("CARGO_FEATURE_NET_STACK_LAB").is_some();
+    let udp = env::var_os("CARGO_FEATURE_UDP_LAB").is_some();
+    let udp_sdk = out.join("libnova_system_udp.rlib");
+    if udp {
+        println!("cargo::rerun-if-changed=../libs/nova-system/src");
+        let built=Command::new(env::var_os("RUSTC").unwrap())
+            .args(["--edition=2024","--crate-type=rlib","--crate-name","nova_system","--cfg","feature=\"udp-v1-ffi\"",
+                   "--target",&target,"-Cpanic=abort","-Copt-level=s","-Cno-redzone=yes",
+                   "-Crelocation-model=static","../libs/nova-system/src/lib.rs","-o"])
+            .arg(&udp_sdk).status().unwrap();
+        assert!(built.success(),"compilation du SDK UDP");
+        println!("cargo::rerun-if-changed=../libs/nova-system/include");
+        for (compiler,std,source,object) in [
+            ("clang","-std=c11","udp_app_c.c","udp-app-c.o"),
+            ("clang++","-std=c++20","udp_app_b.cpp","udp-app-b.o"),
+        ] {
+            let mut cc=Command::new(compiler);
+            if target=="x86_64-unknown-none" {
+                cc.args(["--target=x86_64-none-elf","-mno-red-zone","-mno-sse","-mno-mmx"]);
+            }else{ cc.args(["--target=aarch64-none-elf","-mgeneral-regs-only"]); }
+            if compiler=="clang++" {cc.args(["-fno-exceptions","-fno-rtti"]);}
+            let status=cc.args([std,"-Os","-ffreestanding","-fno-stack-protector","-fno-builtin",
+                    "-Wall","-Wextra","-Werror","-I../libs/nova-system/include","-c"])
+                .arg(Path::new("../tests/ethernet_v1").join(source)).arg("-o").arg(out.join(object)).status().unwrap();
+            assert!(status.success(),"construction de {source}");
+        }
+    }
     if ipv4 {
         let case = env::var("NOVAOS_ETH3_CASE").unwrap();
-        assert!(if stack { matches!(case.as_str(), "reseau" | "reseau-data" | "reseau-revocation") }
+        assert!(if udp { matches!(case.as_str(),"udp"|"udp-data") } else if stack { matches!(case.as_str(), "reseau" | "reseau-data" | "reseau-revocation") }
                 else { matches!(case.as_str(),"ipv4" | "ipv4-data" | "ipv4-revocation") });
         let arch = if target == "x86_64-unknown-none" { "CARGO_FEATURE_NET_Q35_LAB" } else { "CARGO_FEATURE_NET_ARM_LAB" };
         assert!(env::var_os(arch).is_some(), "profil VirtIO-net de laboratoire requis");
@@ -87,6 +113,8 @@ fn main() {
         "net_preparation",
         "ethernet_port",
         "ethernet_client",
+        "udp_app_a",
+        "udp_app_b",
         "storage/service",
         "storage/client",
         "storage/failure",
@@ -99,6 +127,8 @@ fn main() {
     ] {
         if name == "net_preparation" && !net && env::var_os("CARGO_FEATURE_NET_ARM_LAB").is_none() { continue; }
         if matches!(name, "ethernet_port" | "ethernet_client") && !port { continue; }
+        let udp_app = matches!(name,"udp_app_a"|"udp_app_b");
+        if udp_app && !udp { continue; }
         let input = name.starts_with("input/");
         if input && env::var_os("CARGO_FEATURE_INPUT_6D_LAB").is_none() {
             continue;
@@ -118,7 +148,7 @@ fn main() {
             if env::var_os("CARGO_FEATURE_ETHERNET_2B_LAB").is_none() { continue; }
             println!("cargo::rerun-if-changed=../tests/ethernet_v1/phase2b");
         }
-        let file_client = name == "storage/stream_disk" || input || (port && matches!(name,"ethernet_port" | "ethernet_client" | "net_preparation")) || name == "ethernet_2b" || matches!(name, "pipe_compute" | "storage/fileclient" | "tmp_sample" | "service_manager" | "system_service" | "journal_service" | "service_control_test" | "cache_client_test" | "storage/managed");
+        let file_client = udp_app || name == "storage/stream_disk" || input || (port && matches!(name,"ethernet_port" | "ethernet_client" | "net_preparation")) || name == "ethernet_2b" || matches!(name, "pipe_compute" | "storage/fileclient" | "tmp_sample" | "service_manager" | "system_service" | "journal_service" | "service_control_test" | "cache_client_test" | "storage/managed");
         let linker = format!(
             "link-arg=-T{}",
             user.join(if file_client {
@@ -148,12 +178,14 @@ fn main() {
         if nvme_lab && (nvme_rw || name == "storage/fileclient") {
             rust.arg("--cfg").arg("nvme_rw");
         }
+        if udp_app { rust.arg("--extern").arg(format!("nova_system={}",udp_sdk.display())); }
         if port && matches!(name,"ethernet_client"|"net_preparation")
             && matches!(env::var("NOVAOS_ETH3_CASE").as_deref(),Ok("segment-interrompu"|"recu-collecte"|"rattrapage")) {
             rust.arg("--cfg").arg("ethernet_3b_incidents");
         }
         if ipv4 && matches!(name, "ethernet_client" | "ethernet_port" | "net_preparation") {
             rust.args(["--cfg", "ethernet_ipv4"]);
+            if udp { rust.args(["--cfg","ethernet_udp"]); }
             if stack { rust.args(["--cfg", "ethernet_socle"]); }
         }
         if port && name=="net_preparation" { rust.args(["--cfg","ethernet_v1_port"]); }
@@ -200,6 +232,11 @@ fn main() {
             rust.args(["-C", "link-arg=--oformat=binary"]);
         }
         let source = match name {
+            "udp_app_a" => "ethernet/udp_app",
+            "udp_app_b" => {
+                for object in ["udp-app-c.o","udp-app-b.o"] {rust.args(["-C",&format!("link-arg={}",out.join(object).display())]);}
+                "ethernet/udp_app_b"
+            }
             "ethernet_2b" => "ipc",
             "ethernet_port" => "ethernet/service",
             "ethernet_client" => "ethernet/client",

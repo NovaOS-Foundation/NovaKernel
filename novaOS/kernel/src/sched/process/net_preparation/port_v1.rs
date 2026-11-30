@@ -7,6 +7,9 @@ const SERVICE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ethernet_port.b
 const CLIENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ethernet_client.bin"));
 #[path = "profil_3b.rs"]
 pub(crate) mod profil_3b;
+#[cfg(feature = "udp-lab")]
+#[path = "udp_witness.rs"]
+mod udp_witness;
 const N: usize = 16384;
 static VEILLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub(crate) fn bloque(pid: u64, id: u64, ptr: u64) {
@@ -24,8 +27,9 @@ static LOT: AtomicU64 = AtomicU64::new(0);
 static START: AtomicU64 = AtomicU64::new(0);
 static SAMPLES: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 static COUNT: AtomicU64 = AtomicU64::new(0);
-static ACTEURS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-static IPC: [[AtomicU64; 6]; 3] = [const { [const { AtomicU64::new(0) }; 6] }; 3];
+const ACTOR_COUNT: usize = if cfg!(feature = "udp-lab") { 5 } else { 3 };
+static ACTEURS: [AtomicU64; ACTOR_COUNT] = [const { AtomicU64::new(0) }; ACTOR_COUNT];
+static IPC: [[AtomicU64; 6]; ACTOR_COUNT] = [const { [const { AtomicU64::new(0) }; 6] }; ACTOR_COUNT];
 pub(crate) fn compter(pid: u64, id: u64, args: [u64; 3], wakes: u64) {
     #[cfg(gestionnaire_dynamique)]
     if id==abi::IPC_SEND {super::dynamique::horodater(pid,id,args[0]);}
@@ -135,19 +139,27 @@ fn setup(
     case: u64,
     total: u64,
     #[cfg(gestionnaire_dynamique)] ticket: super::dynamique::Ticket,
-) -> Option<(Child, Child, Child, u64, [[u64; 2]; 2])> {
+) -> Option<Groupe> {
     let _guard = Guard::new();
     let boot = crate::boot_id::current()?;
     #[cfg(gestionnaire_dynamique)]
     let (driver, hw) = super::dynamique::lancer(ticket, generation)?;
     #[cfg(not(gestionnaire_dynamique))]
     let (driver, hw) = creer(3, None, generation)?;
+    #[cfg(feature="udp-lab")]
+    let mut apps = [None, None];
+    #[cfg(feature="udp-lab")]
+    let mut app_keys = [[0; 2]; 2];
     let mut group = [Some(driver), None, None];
     let mut reserves: [Option<Child>; 3] = [None, None, None];
     let mut racines = [[0; 2]; 2];
     let attempt = (|| -> Result<(), u64> {
         group[1] = Some(create_image(SERVICE, &[], None, None).map_err(ipc::launch_error)?);
         group[2] = Some(create_image(CLIENT, &[], None, None).map_err(ipc::launch_error)?);
+        #[cfg(feature="udp-lab")]
+        for (slot, image) in apps.iter_mut().zip(udp_witness::IMAGES) {
+            *slot = Some(create_image(image, &[], None, None).map_err(ipc::launch_error)?);
+        }
         let six=cfg!(gestionnaire_dynamique) && option_env!("NOVAOS_ETH3_CASE")==Some("six-boites");
         if case == 9 || six {
             for child in &mut reserves {
@@ -200,6 +212,15 @@ fn setup(
                 ],
             )?;
             ecrire(k, d, &[(14, adapter[0]), (15, adapter[1]), (16, case), (19, TX_REVOCATION)])?;
+            #[cfg(feature="udp-lab")]
+            for (i,app) in apps.iter().enumerate() {
+                let app=app.as_ref().unwrap().0;
+                let (keys,service)=ipc::liaison_ethernet::controle(k,app,c)?;
+                app_keys[i]=keys;
+                ecrire(k,app,&[(1,keys[0]),(2,keys[1])])?;
+                ecrire(k,c,&[(80+i*2,service[0]),(81+i*2,service[1])])?;
+                hal::log(format_args!("UDP application={} pid={} service={} racines={}",i,app.number,c.number,k.ipc.racines_pilotes(app)));
+            }
             let roots = [c, s, d].map(|p| k.ipc.racines_pilotes(p));
             if roots != [0, 4, 1] {
                 return Err(abi::LIMIT);
@@ -220,6 +241,11 @@ fn setup(
         ipc::undo_unpublished(child);
     }
     if attempt.is_err() {
+        #[cfg(feature="udp-lab")]
+        for child in apps.into_iter().flatten() {
+            with(|s| s.ipc.death(child.0,ticks()));
+            ipc::undo_unpublished(child);
+        }
         for child in group.into_iter().flatten() {
             with(|s| s.ipc.death(child.0, ticks()));
             ipc::undo_unpublished(child);
@@ -227,7 +253,9 @@ fn setup(
         return None;
     }
     let [d, s, c] = group.map(Option::unwrap);
-    Some((d, s, c, hw, racines))
+    Some((d, s, c, hw, racines,
+        #[cfg(feature="udp-lab")] (apps.map(Option::unwrap), app_keys[1]),
+    ))
 }
 #[cfg(feature = "net-q35-duo")]
 static CAS_ADMIS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(u8::MAX);
@@ -250,7 +278,10 @@ pub(crate) fn admettre(scenario: &[u8]) -> bool {
 }
 // Point d’injection du banc, exprimé en trames matériellement publiées.
 const TX_REVOCATION: u64 = if cfg!(feature="net-stack-lab") {2} else {1};
+#[cfg(not(feature="udp-lab"))]
 type Groupe = (Child, Child, Child, u64, [[u64; 2]; 2]);
+#[cfg(feature="udp-lab")]
+type Groupe = (Child, Child, Child, u64, [[u64; 2]; 2], ([Child;2],[u64;2]));
 static DERNIERE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static DERNIERE_CLE: AtomicU64 = AtomicU64::new(0);
 
@@ -274,6 +305,7 @@ impl EthernetActor {
             Some("reset-deces") => 3,
             Some("reset-revocation") => 6,
             Some("reset-incertain") => 4,
+            Some("udp-data") if cfg!(feature="udp-lab") => 2,
             Some("reseau-data") if cfg!(feature="net-stack-lab") => 2,
             Some("reseau-revocation") if cfg!(feature="net-stack-lab") => 6,
             Some("ipv4-data") if cfg!(feature="ipv4-icmp-lab") => 2,
@@ -341,7 +373,7 @@ impl EthernetActor {
         let acteur = Self { groupe: Some(groupe), generation, case, base };
         #[cfg(gestionnaire_dynamique)]
         {
-            let (d,s,c,_,_)=acteur.groupe.as_ref()?;
+            let (d,s,c,..)=acteur.groupe.as_ref()?;
             if !controle.confirmer(d.0, #[cfg(gestionnaire_reprise)] generation, #[cfg(gestionnaire_reprise)] acteur.groupe.as_ref()?.3){return None}
             let boot=crate::boot_id::current()?;
             with(|k|{
@@ -366,12 +398,12 @@ impl EthernetActor {
 
     #[cfg(feature = "net-q35-duo")]
     pub(crate) fn owner(&self) -> u64 {
-        let (pilote, _, _, _, _) = self.groupe.as_ref().unwrap();
+        let (pilote, ..) = self.groupe.as_ref().unwrap();
         pilote.0.number
     }
     #[cfg(feature = "net-q35-duo")]
     pub(in crate::sched::process) fn audit(&self, verifier: impl Fn(Pid) -> bool) -> bool {
-        let (d, s, c, _, _) = self.groupe.as_ref().unwrap();
+        let (d, s, c, ..) = self.groupe.as_ref().unwrap();
         [d.0, s.0, c.0].into_iter().all(verifier)
     }
     #[cfg(feature = "net-q35-duo")]
@@ -390,10 +422,14 @@ impl EthernetActor {
 
 impl Drop for EthernetActor {
     fn drop(&mut self) {
-        let Some((d, s, c, _, _)) = self.groupe.take() else {
+        let Some(group) = self.groupe.take() else {
             return;
         };
-        for child in [c, s, d] {
+        let (d,s,c,..)=group;
+        let children=[c,s,d].into_iter();
+        #[cfg(feature="udp-lab")]
+        let children=children.chain(group.5.0);
+        for child in children {
             with(|k| {
                 if k.processes.get(child.0).outcome.is_none() {
                     stop_process(k, child.0, Outcome::Exit(125), hal::timer::counter());
@@ -452,7 +488,14 @@ pub(crate) fn ethernet_actor(
     #[cfg(feature = "gestionnaire-4f")]
     super::dynamique::intervalle("trafic");
     let (base, case, generation) = (acteur.base, acteur.case, acteur.generation);
-    let (driver, service, client, hw, [front, backend]) = acteur.groupe.take().unwrap();
+    let group=acteur.groupe.take().unwrap();
+    #[cfg(feature="udp-lab")]
+    let (apps, revoke_keys)=group.5;
+    #[cfg(feature="udp-lab")]
+    let mut withdrawn = false;
+    #[cfg(feature="udp-lab")]
+    let mut received_family = 0;
+    let (driver, service, client, hw, [front, backend], ..) = group;
     let (pid, sp, cp) = (driver.0, service.0, client.0);
     let mut frame = [0u8; 1526];
     let mut sequence = 0u64;
@@ -468,6 +511,11 @@ pub(crate) fn ethernet_actor(
     FIRST.store(0, Relaxed);
     LAST.store(0, Relaxed);
     CLIENT_PID.store(cp.number, Relaxed);
+    #[cfg(feature="udp-lab")]
+    for (i, app) in apps.iter().enumerate() {
+        ACTEURS[i + 3].store(app.0.number, Relaxed);
+        for count in &IPC[i + 3] { count.store(0, Relaxed); }
+    }
     let free_open = heap::audit(false).free_pages;
     measure("eth3_ouvert");
     let profil = crate::sched::profile::ACTIVE.swap(true, Relaxed);
@@ -486,6 +534,11 @@ pub(crate) fn ethernet_actor(
     let mut avant_revocation = TX_REVOCATION as usize;
     let mut peak = free_open;
     loop {
+        #[cfg(feature="udp-lab")]
+        if !withdrawn {
+            udp_witness::relay_received_family(&apps, &mut received_family);
+            withdrawn = udp_witness::withdraw_when_ready(&apps, revoke_keys);
+        }
         let request = with(|s| s.ipc.lab_pop(pid, hw));
         if with(|k| {
             if k.processes.get(cp).outcome.is_some() {
@@ -533,10 +586,19 @@ pub(crate) fn ethernet_actor(
             hal::log(format_args!("E3B transport_client={selection:?}"));
         }
         #[cfg(feature="net-stack-lab")]
-        if op>=32 && !memoire_service_lue && let Some([slots,bytes,requests,pending,state])=with(|k|{
-                let space=k.processes.get(cp).space.as_ref()?;
-                heap::with_pages(|m| Ok(core::array::from_fn(|i|space.read_data(m,73+i)))).ok()
-            }){memoire_service_lue=true;hal::log(format_args!("RESEAU mem voisins={slots}/{bytes} requetes={requests}/{pending} etat={state}"));}
+        if op >= 32 && !memoire_service_lue && let Some(words) = with(|k| {
+            let space=k.processes.get(cp).space.as_ref()?;
+            heap::with_pages(|m| Ok(core::array::from_fn::<_,5,_>(|i|space.read_data(m,73+i)))).ok()
+        }) {
+            memoire_service_lue=true;
+            #[cfg(feature="udp-lab")]
+            hal::log(format_args!("UDP memoire_sessions={}",words[0]));
+            #[cfg(not(feature="udp-lab"))]
+            {
+                let [slots,bytes,requests,pending,state]=words;
+                hal::log(format_args!("RESEAU mem voisins={slots}/{bytes} requetes={requests}/{pending} etat={state}"));
+            }
+        }
         #[cfg(feature = "ipv4-icmp-lab")]
         if op == 4 {
             let protocol = if cfg!(feature="net-stack-lab") {"RESEAU"} else {"IPV4"};
@@ -544,6 +606,9 @@ pub(crate) fn ethernet_actor(
                 let space = k.processes.get(cp).space.as_ref()?;
                 heap::with_pages(|m| Ok(core::array::from_fn(|i| space.read_data(m, 65 + i)))).ok()
             }) {
+                #[cfg(feature="udp-lab")]
+                hal::log(format_args!("UDP reception invalides={invalid} quota={unmatched} livres={matched} hors_socket={answers}"));
+                #[cfg(not(feature="udp-lab"))]
                 hal::log(format_args!("{protocol} decode invalides={invalid} sans_demande={unmatched} correspondances={matched} reponses={answers}"));
             }
             if let Some([free, rx, returned, complete]) = with(|k| {
@@ -679,6 +744,10 @@ pub(crate) fn ethernet_actor(
             }
         }
     });
+    #[cfg(feature="udp-lab")]
+    let apps_ok = udp_witness::collect(apps);
+    #[cfg(not(feature="udp-lab"))]
+    let apps_ok=true;
     let outcomes = [driver.join(), service.join(), client.join()];
     #[cfg(feature = "net-q35-duo")]
     if case == 3 && outcomes == [Outcome::Exit(9), Outcome::Exit(0), Outcome::Exit(0)]
@@ -692,6 +761,8 @@ pub(crate) fn ethernet_actor(
     for p in &ACTEURS {
         p.store(0, Relaxed);
     }
+    #[cfg(feature="udp-lab")]
+    hal::log(format_args!("UDP IPC A={:?} B={:?}",ipc[3],ipc[4]));
     let taux = crate::sched::profile::temps_bsp();
     let periodes: [u64; 3] = core::array::from_fn(|i| taux[i] - cpu[i]);
     hal::log(format_args!(
@@ -729,7 +800,7 @@ pub(crate) fn ethernet_actor(
     let compte_port=super::dynamique::reprise::port_collecte(#[cfg(feature="net-q35-duo")] [pid, sp, cp]);
     #[cfg(not(gestionnaire_reprise))]
     let compte_port=base==fin || stockage_partage;
-    status.is_ok()
+    apps_ok && status.is_ok()
         && rt.is_ok()
         && outcomes.iter().all(|r| *r == Outcome::Exit(0))
         && (count > 0 || case == 7)

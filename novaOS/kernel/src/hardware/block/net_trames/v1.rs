@@ -12,7 +12,14 @@ mod ipv4;
 #[path = "../../../../../user/ethernet/net_wire.rs"]
 mod net_wire;
 
+#[cfg(feature="udp-lab")]
+#[allow(dead_code)]
+#[path="../../../../../user/ethernet/udp_wire.rs"]
+mod udp_wire;
+
 fn tx_autorise(trame: &[u8]) -> bool {
+    #[cfg(feature="udp-lab")]
+    if udp_wire::decode(&net_wire::LAB,trame,ipv4::Direction::Tx).is_some() { return true; }
     #[cfg(feature="net-stack-lab")]
     { net_wire::decode(&net_wire::LAB,trame,ipv4::Direction::Tx).is_some() }
     #[cfg(all(feature="ipv4-icmp-lab",not(feature="net-stack-lab")))]
