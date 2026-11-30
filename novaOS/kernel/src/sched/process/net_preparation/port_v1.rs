@@ -271,6 +271,8 @@ impl EthernetActor {
             Some("reset-deces") => 3,
             Some("reset-revocation") => 6,
             Some("reset-incertain") => 4,
+            Some("ipv4-data") if cfg!(feature="ipv4-icmp-lab") => 2,
+            Some("ipv4-revocation") if cfg!(feature="ipv4-icmp-lab") => 6,
             Some("data") => 2,
             Some("veille") => 7,
             Some("court" | "cycles-256-court" | "cycles-court" | "preuve-absente" | "recu-vtd-absent" | "recu-vtd-differe") => 8,
@@ -521,6 +523,21 @@ pub(crate) fn ethernet_actor(
                     .and_then(|space| heap::with_pages(|m| Ok(space.read_data(m, 64))).ok())
             });
             hal::log(format_args!("E3B transport_client={selection:?}"));
+        }
+        #[cfg(feature = "ipv4-icmp-lab")]
+        if op == 4 {
+            if let Some([invalid, unmatched, matched, answers]) = with(|k| {
+                let space = k.processes.get(cp).space.as_ref()?;
+                heap::with_pages(|m| Ok(core::array::from_fn(|i| space.read_data(m, 65 + i)))).ok()
+            }) {
+                hal::log(format_args!("IPV4 decode invalides={invalid} sans_demande={unmatched} correspondances={matched} reponses={answers}"));
+            }
+            if let Some([free, rx, returned, complete]) = with(|k| {
+                let space = k.processes.get(sp).space.as_ref()?;
+                heap::with_pages(|m| Ok(core::array::from_fn(|i| space.read_data(m, 69 + i)))).ok()
+            }) {
+                hal::log(format_args!("IPV4 fermeture credits={free} rx={rx} rendus={returned} tx_complets={complete}"));
+            }
         }
         last = ticks();
         calls += 1;

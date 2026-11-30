@@ -42,6 +42,13 @@ fn main() {
     println!("cargo::rerun-if-env-changed=NOVAOS_ETH3B_DETAIL");
     println!("cargo::rerun-if-changed=../tests/ethernet_v1");
     let port = env::var_os("CARGO_FEATURE_ETHERNET_V1_PORT").is_some();
+    let ipv4 = env::var_os("CARGO_FEATURE_IPV4_ICMP_LAB").is_some();
+    if ipv4 {
+        assert!(matches!(env::var("NOVAOS_ETH3_CASE").as_deref(), Ok("ipv4" | "ipv4-data" | "ipv4-revocation")));
+        let arch = if target == "x86_64-unknown-none" { "CARGO_FEATURE_NET_Q35_LAB" } else { "CARGO_FEATURE_NET_ARM_LAB" };
+        assert!(env::var_os(arch).is_some(), "profil VirtIO-net de laboratoire requis");
+    }
+    println!("cargo::rerun-if-changed=../user/ethernet");
     let net = env::var_os("CARGO_FEATURE_NET_ETHERNET_LAB").is_some();
     let nvme_lab = target == "x86_64-unknown-none" && env::var_os("CARGO_FEATURE_NVME_LAB").is_some();
     if env::var_os("CARGO_FEATURE_INPUT_6D_LAB").is_some() {
@@ -141,6 +148,9 @@ fn main() {
         if port && matches!(name,"ethernet_client"|"net_preparation")
             && matches!(env::var("NOVAOS_ETH3_CASE").as_deref(),Ok("segment-interrompu"|"recu-collecte"|"rattrapage")) {
             rust.arg("--cfg").arg("ethernet_3b_incidents");
+        }
+        if ipv4 && matches!(name, "ethernet_client" | "ethernet_port" | "net_preparation") {
+            rust.args(["--cfg", "ethernet_ipv4"]);
         }
         if port && name=="net_preparation" { rust.args(["--cfg","ethernet_v1_port"]); }
         if name == "net_preparation" && net { rust.args(["--cfg","net_ethernet_lab"]); }

@@ -2,6 +2,18 @@
 //! le tour complet, tandis que seuls les 16 bits bas franchissent la frontière DMA.
 use super::*;
 
+#[cfg(feature = "ipv4-icmp-lab")]
+#[allow(dead_code)]
+#[path = "../../../../../user/ethernet/ipv4.rs"]
+mod ipv4;
+
+fn tx_autorise(trame: &[u8]) -> bool {
+    #[cfg(feature = "ipv4-icmp-lab")]
+    { ipv4::decode(trame, ipv4::Direction::Tx).is_some() }
+    #[cfg(not(feature = "ipv4-icmp-lab"))]
+    { trame[12..14] == [0x88, 0xb5] }
+}
+
 #[derive(Default)]
 pub(super) struct Flux {
     tailles: [u32; 8],
@@ -37,7 +49,7 @@ impl Port<'_> {
                     || copie[..12] != [0; 12]
                     || copie[12..18] != [2, 0x4e, 0x56, 0, 0, 1]
                     || copie[18..24] != [0x52, 0x54, 0, 0x12, 0x34, 0x56]
-                    || copie[24..26] != [0x88, 0xb5]
+                    || !tx_autorise(&copie[12..len])
                 {
                     return Err(abi::BAD_ARGUMENT);
                 }
