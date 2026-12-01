@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT
 //! Observation CPU uniquement. Aucun pointeur de table, droit de DMA ou reçu
-//! de purge n'est dérivé de ces quatre registres.
+//! de purge n'est dérivé des observations. Les adresses programmées restent privées.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Capacites {
     pub version: u32,
     pub cap: u64,
     pub ecap: u64,
     pub gsts: u32,
+    pub racine: bool,
+    pub file: Option<bool>,
+    pub interruptions: Option<bool>,
 }
 
 /// Une aperture DRHD déclarée doit aussi correspondre exactement à un unique
@@ -70,10 +73,20 @@ pub(crate) unsafe fn lire(base: usize) -> Option<Capacites> {
     {
         return None;
     }
+    // RTADDR, IQA et IRTA sont des registres de configuration lisibles.
+    // Les pointeurs restent opaques, leur contenu en RAM n’est jamais consulté.
+    let pointeurs = || (r64(0x20), (ecap & 2 != 0).then(|| r64(0x90)),
+                         (ecap & 8 != 0).then(|| r64(0xb8)));
+    let (rt, iq, ir) = pointeurs();
+    if rt == u64::MAX || iq == Some(u64::MAX) || ir == Some(u64::MAX)
+        || (rt, iq, ir) != pointeurs() || gsts != r32(0x1c) {return None;}
     Some(Capacites {
         version,
         cap,
         ecap,
         gsts,
+        racine: rt & !4095 != 0,
+        file: iq.map(|v| v & !4095 != 0),
+        interruptions: ir.map(|v| v & !4095 != 0),
     })
 }

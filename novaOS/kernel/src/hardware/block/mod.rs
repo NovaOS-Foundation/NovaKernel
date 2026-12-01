@@ -17,6 +17,8 @@ mod pci;
 #[cfg(all(target_arch = "aarch64", feature = "dma-sequentiel"))]
 pub(crate) mod qualification;
 mod queue;
+#[cfg(all(target_arch="x86_64",feature="vtd-natif-q35"))]
+pub(crate) mod temoin_vtd;
 pub(crate) use lease::publication_unique;
 pub(crate) use lease::wire;
 pub(crate) use lease::{

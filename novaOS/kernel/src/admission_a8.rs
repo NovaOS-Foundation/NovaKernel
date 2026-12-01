@@ -217,6 +217,9 @@ fn bilan(inv: Capture, tsc_hz: u64, ecrire: &mut impl FnMut(&str)) -> Result<(),
             Some(r) => {
                 ecrire(&format!("DRHD {base:x} v{:x} TES {} IRES {}", r.version, r.gsts >> 31, (r.gsts >> 25) & 1));
                 ecrire(&format!("CAP {:016x} ECAP {:016x}", r.cap, r.ecap));
+                let present = |v| match v { Some(true) => "1", Some(false) => "0", None => "n/a" };
+                ecrire(&format!("Ressources programmees RT {} IQ {} IR {} | propriete inconnue",
+                    u8::from(r.racine), present(r.file), present(r.interruptions)));
             }
         }
     }
@@ -280,6 +283,24 @@ fn bilan(inv: Capture, tsc_hz: u64, ecrire: &mut impl FnMut(&str)) -> Result<(),
             pilotes += 1;
         }
     }
+    for f in &inv.fonctions {
+        let rid = u16::from_be_bytes([f.bus,f.devfn]);
+        let Some(o) = f.pcie else { continue; };
+        let etiquette = if f.pont.is_some() {"pont"} else if f.est_stockage() {"stockage"}
+            else if f.classe_pci() >> 8 == 0x0c03 {"USB"} else {"reseau"};
+        match o.etat {
+            0 => ecrire(&format!("Heritage {etiquette} {:04x}:{rid:04x} PCIe indetermine",f.segment)),
+            1 => ecrire(&format!("Heritage {etiquette} {:04x}:{rid:04x} BME {} PCIe non declare",f.segment,(o.commande>>2)&1)),
+            _ => {
+                let acs = o.acs.map_or_else(|| "absent".into(),|(cap,ctl)|format!("{cap:04x}/{ctl:04x}"));
+                ecrire(&format!("Heritage {etiquette} {:04x}:{rid:04x} BME {} PCIe {:x} ACS {acs}",f.segment,(o.commande>>2)&1,o.type_port));
+                if f.pont.is_some() || f.classe_pci()>>16==2 || o.disponibles!=0 {
+                    ecrire(&format!("RID {rid:04x} ATS PRI PASID cap/actif {:x}/{:x} (bits 1/2/4)",o.disponibles,o.actifs));
+                }
+            }
+        }
+    }
+    ecrire("Remise absente : alias, PHY et DMA en vol non prouves");
     for (present, typ, nom) in [(inv.ioapic, 1, "IOAPIC"), (inv.hpet, 2, "HPET")] {
         if present {
             let etat = match observer(0, 0, typ, &digests)? {

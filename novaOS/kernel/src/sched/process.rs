@@ -285,11 +285,15 @@ fn publish_image_numerote(
     let root = space.id();
     // Le masque IRQ reste en place de la réservation des slots à la publication
     // du couple PID/TCB. Le nouveau thread ne peut observer une racine par défaut.
+    let cpus = crate::smp::ONLINE.load(Ordering::Acquire);
+    // Le courtier 82574 purge l'IRR/ISR sur le CPU destinataire de son MSI.
+    #[cfg(all(target_arch="x86_64",feature="vtd-natif-q35"))]
+    let cpus = if titulaire.is_some() && crate::boot::scenario().starts_with(b"vtd-natif-") { 1 } else { cpus };
     if let Err(e) = create(
         slot,
         enter,
         Priority::Normal,
-        crate::smp::ONLINE.load(Ordering::Acquire),
+        cpus,
     ) {
         heap::with_pages(|m| {
             space.release(m);
@@ -547,7 +551,7 @@ pub(crate) fn executer_pilote_vtd(
     cfg[..8].copy_from_slice(b"NVTD8257");
     cfg[8..16].copy_from_slice(&key.to_le_bytes());
     cfg[16..32].copy_from_slice(&crate::boot_id::current().ok_or("epoque")?);
-    cfg[32..].copy_from_slice(&u64::from(crate::boot::scenario()==b"vtd-natif-piloteperdu").to_le_bytes());
+    cfg[32..].copy_from_slice(&u64::from(matches!(crate::boot::scenario(),b"vtd-natif-piloteperdu"|b"vtd-natif-multi-piloteperdu")).to_le_bytes());
     let espace=heap::with_pages(|m| UserSpace::new(m,include_bytes!(concat!(env!("OUT_DIR"),"/82574-natif.elf")),&cfg,None))
         .map_err(|_|"espace Ring 3")?;
     let child={

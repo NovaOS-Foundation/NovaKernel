@@ -293,6 +293,11 @@ macro_rules! irq_entry {
     };
 }
 extern "C" fn disk_irq() {
+    #[cfg(feature="vtd-natif-q35")]
+    if crate::hardware::block::temoin_vtd::interruption() {
+        super::lapic::eoi_stockage_natif();
+        return;
+    }
     crate::hardware::block::interrupt();
     crate::hardware::block::eoi();
 }

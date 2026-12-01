@@ -13,7 +13,10 @@ use topologie5i::{Dmar, Function, Rid, validate_bridges};
 mod permissions;
 pub use permissions::*;
 mod pcie;
-pub use pcie::CapacitesEndpoint;
+mod ponts;
+mod groupes;
+pub use ponts::PontIsole;
+pub use pcie::{CapacitesEndpoint, configuration_pci_conventionnelle};
 
 /// Limite de travail du résolveur de démarrage (inventaire, affectations et
 /// bitsets RMRR), ajustable par le noyau selon la mémoire disponible.
@@ -212,14 +215,28 @@ impl<'a> Inventaire<'a> {
 
     pub fn decouvrir_avec_budget(tables: &[&[u8]], fs: &'a [Fonction], budget: usize) -> Resultat<Self> {
         let inv = Self::resoudre(tables, fs, false, &mut Position::Entete, budget)?;
-        for (i, f) in fs.iter().enumerate() {
+        inv.valider_titulaires()?;
+        Ok(inv)
+    }
+
+    /// Conserve les collisions IRQ/PCI dans l'inventaire. Leur portée est
+    /// vérifiée pour tous les SID du groupe lors de la demande d'admission.
+    pub fn decouvrir_groupes(tables: &[&[u8]], fs: &'a [Fonction]) -> Resultat<Self> {
+        let inv = Self::resoudre(tables, fs, true, &mut Position::Entete, BUDGET_DEFAUT)?;
+        inv.valider_titulaires()?;
+        Ok(inv)
+    }
+
+    fn valider_titulaires(&self) -> Resultat<()> {
+        for (i, f) in self.fonctions.iter().enumerate() {
             let owner = f.titulaire.ok_or(Refus::Alias)?;
-            let j = inv.index(owner).map_err(|_| Refus::Alias)?;
-            if fs[j].titulaire != Some(owner) || inv.affectation[i] != inv.affectation[j] {
+            let j = self.index(owner).map_err(|_| Refus::Alias)?;
+            if owner.segment != f.adresse.segment || self.fonctions[j].titulaire != Some(owner)
+                || self.affectation[i] != self.affectation[j] {
                 return Err(Refus::Alias);
             }
         }
-        Ok(inv)
+        Ok(())
     }
 
     fn resoudre(tables: &[&[u8]], fs: &'a [Fonction], passif: bool, pos: &mut Position, budget: usize) -> Resultat<Self> {
@@ -363,6 +380,9 @@ impl<'a> Inventaire<'a> {
     }
     pub fn unite(&self, id: Adresse) -> Resultat<u64> {
         Ok(self.affectation[self.index(id)?])
+    }
+    pub fn classe(&self, id: Adresse) -> Resultat<u32> {
+        Ok(self.fonctions[self.index(id)?].classe)
     }
     pub fn nombre_unites(&self) -> usize {
         self.unites.len()

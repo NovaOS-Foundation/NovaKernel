@@ -39,6 +39,7 @@ enum Etat {
     Incertain,
 }
 struct Port {
+    index_irq: usize,
     token: Token,
     bar: Region,
     rid: u16,
@@ -103,7 +104,7 @@ fn phy(r: Region, reg: u8) -> Result<u16> {
     Ok(lecture_mdic(r, reg)? as u16)
 }
 pub(crate) fn signaler(isr: bool) {
-    if isr && ATTENDUE.load(Ordering::Acquire) {
+    if isr && crate::smp::index() == 0 && ATTENDUE.load(Ordering::Acquire) {
         IRQ.fetch_add(1, Ordering::AcqRel);
     } else {
         INCIDENT.store(true, Ordering::Release);
@@ -173,12 +174,14 @@ pub(super) fn installer(
         exige((u32::from(phy(bar, 2)?) << 16 | u32::from(phy(bar, 3)?)) == 0x01410cb1)?;
     }
     natif::preparer(token, &[3, 3, 1, 2], 0x1000)?;
-    natif::router(
+    let index_irq = natif::router(
         token,
+        natif::VECTEUR,
         Some(u32::try_from(crate::smp::hardware(0)).map_err(|_| Error::Geometry)?),
     )?;
     let cle = crate::boot_id::nouveau_handle().ok_or(Error::Denied)?;
     *slot = Some(Port {
+        index_irq,
         token,
         bar,
         rid,
@@ -255,7 +258,7 @@ impl Port {
             cfg(self.rid, 4, 2, u32::from(self.commande) | 0x400)?;
             self.masquer()?;
             let _ = self.bar.r32(0xc0);
-            let adr = 0xfee00010 | ((natif::INDEX_IRQ as u32) << 5);
+            let adr = 0xfee00010 | ((self.index_irq as u32) << 5);
             if let Some(x) = self.msix {
                 cfg(self.rid, x.cap + 2, 2, u32::from(x.origine) | 0xc000)?;
                 for (o, v) in [(0, adr), (4, 0), (8, 0)] {
@@ -311,6 +314,10 @@ impl Port {
             self.bar.w32(0x3818, 1);
             Ok(())
         })?;
+        if super::banc_q35::multi() {
+            crate::hardware::block::temoin_vtd::progression("NIC active")?;
+            super::banc_q35::etape_multi(3);
+        }
         self.etat = Etat::Actif;
         Ok(())
     }
@@ -372,7 +379,7 @@ impl Port {
         Ok(())
     }
     fn fermer(&mut self) -> Result<()> {
-        exige(self.etat == Etat::Termine)?;
+        exige(self.etat == Etat::Termine && crate::smp::index() == 0)?;
         self.etat = Etat::Incertain;
         self.couper()?;
         for b in [0x2800, 0x3800] {
@@ -385,8 +392,12 @@ impl Port {
                 exige(x.pba.r64(i * 8) == 0)?;
             }
         }
-        natif::router(self.token, None)?;
+        natif::router(self.token, natif::VECTEUR, None)?;
         wait(crate::arch::vecteur_vide).map_err(|_| Error::Quarantined)?;
+        if super::banc_q35::multi() {
+            crate::hardware::block::temoin_vtd::progression("retrait NIC en cours")?;
+            super::banc_q35::etape_multi(4);
+        }
         ATTENDUE.store(false, Ordering::Release);
         exige(!INCIDENT.load(Ordering::Acquire))?;
         natif::confirme_drainage(self.token, Drainage(()))?;
@@ -418,7 +429,7 @@ pub(super) fn verifier_irq_hors_session() -> Result<()> {
     AUTORISE.store(0, Ordering::Release);
     p.masquer()?;
     let _ = p.bar.r32(0xc0);
-    let adr = 0xfee00010 | ((natif::INDEX_IRQ as u32) << 5);
+    let adr = 0xfee00010 | ((p.index_irq as u32) << 5);
     cfg(p.rid, p.msi + 4, 4, adr)?;
     let off = if p.controle & 128 != 0 {
         cfg(p.rid, p.msi + 8, 4, 0)?;
@@ -500,7 +511,13 @@ pub(super) fn terminer() -> bool {
         return false;
     };
     if p.etat == Etat::Retire {
-        return !INCIDENT.load(Ordering::Acquire);
+        if INCIDENT.load(Ordering::Acquire) {
+            return false;
+        }
+        PROPRIETAIRE.store(0, Ordering::Release);
+        CLE.store(0, Ordering::Release);
+        *slot = None;
+        return true;
     }
     let coupe = p.couper().is_ok();
     ATTENDUE.store(false, Ordering::Release);

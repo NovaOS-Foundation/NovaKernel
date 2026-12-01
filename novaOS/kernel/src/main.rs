@@ -142,6 +142,8 @@ fn main_thread() {
     });
     #[cfg(all(target_arch = "x86_64", feature = "live-admission-a8"))]
     let admission = (boot::scenario() == b"smp-test").then(admission_a8::capturer);
+    #[cfg(all(target_arch="x86_64",feature="vtd-natif-q35"))]
+    let remise_vtd=boot::scenario().starts_with(b"vtd-natif-").then(hardware::physical_dma::banc_q35::capturer_dmar);
     smp_stage!(Launch);
     crate::smp::launch();
     smp_stage!(Online);
@@ -164,8 +166,8 @@ fn main_thread() {
         core::hint::spin_loop();
     }
     #[cfg(all(target_arch = "x86_64", feature = "vtd-natif-q35"))]
-    if boot::scenario().starts_with(b"vtd-natif-") {
-        let resultat = hardware::physical_dma::banc_q35::executer();
+    if let Some(remise) = remise_vtd {
+        let resultat = remise.and_then(hardware::physical_dma::banc_q35::executer);
         log(format_args!("VTDM terminal {resultat:?}"));
         hardware::physical_dma::banc_q35::nova_vtd_arret_observable();
         hal::cpu::park_local();

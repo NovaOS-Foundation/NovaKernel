@@ -69,6 +69,28 @@ impl CapacitesEndpoint {
     }
 }
 
+/// Fonction type 0 dont la plateforme a établi le bus PCI conventionnel.
+pub fn configuration_pci_conventionnelle(mut lire: impl FnMut(usize) -> u8) -> bool {
+    if lire(0x0e) & 127 != 0 || lire(6) & 16 == 0 {
+        return false;
+    }
+    let mut p = usize::from(lire(0x34));
+    let mut vus = 0u64;
+    while p != 0 {
+        if !(0x40..=0xfc).contains(&p) || p % 4 != 0 || vus & (1 << (p / 4)) != 0 {
+            return false;
+        }
+        vus |= 1 << (p / 4);
+        // Power management, MSI, vendor-specific, MSI-X. Un contrôleur PCI-X
+        // ou PCIe, une capacité inconnue, une liste tronquée restent refusés.
+        if !matches!(lire(p), 1 | 5 | 9 | 0x11) {
+            return false;
+        }
+        p = usize::from(lire(p + 1));
+    }
+    vus != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

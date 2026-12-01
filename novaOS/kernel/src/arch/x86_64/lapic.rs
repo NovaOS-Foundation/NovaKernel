@@ -45,9 +45,9 @@ pub fn prepare() {
     let base = read_msr(0x1b);
     assert_ne!(base & (1 << 11), 0, "LAPIC inactif");
     let x2 = base & (1 << 10) != 0;
-    #[cfg(feature = "live-smp-6b")]
+    #[cfg(any(feature = "live-smp-6b",feature="vtd-natif-q35"))]
     assert_eq!(x2, crate::boot::processors().unwrap().flags().contains(limine::mp::ResponseFlags::X2APIC), "mode APIC incohérent");
-    #[cfg(not(feature = "live-smp-6b"))]
+    #[cfg(not(any(feature = "live-smp-6b",feature="vtd-natif-q35")))]
     assert!(!x2, "xAPIC attendu");
     X2.store(x2, Ordering::Release);
     if !x2 {
@@ -182,7 +182,7 @@ pub fn stop_budget() -> u64 {
 
 #[cfg(feature="vtd-natif-q35")]
 pub(crate) fn mode_irq_ethernet() -> Option<bool> {
-    if crate::smp::count()!=1 || core::arch::x86_64::__cpuid(1).edx&(1<<9)==0 {return None;}
+    if crate::smp::index()!=0 || core::arch::x86_64::__cpuid(1).edx&(1<<9)==0 {return None;}
     let base=read_msr(0x1b);
     crate::hal::log(format_args!("VTDM APIC base={base:x} attendu={}",smp::hardware(0)));
     if base&0x900!=0x900 || base&!0xfff!=0xfee00000 {return None;}
@@ -201,7 +201,11 @@ pub(crate) fn mode_irq_ethernet() -> Option<bool> {
 }
 #[cfg(feature="vtd-natif-q35")]
 pub(crate) fn vecteur_vide() -> bool {
-    let v=u32::from(crate::hardware::physical_dma::VECTEUR_ETHERNET);
+    vecteur_local_vide(crate::hardware::physical_dma::VECTEUR_ETHERNET)
+}
+#[cfg(feature="vtd-natif-q35")]
+pub(crate) fn vecteur_local_vide(v:u8) -> bool {
+    let v=u32::from(v);
     let o=(v as usize/32)*16;
     (read(0x100+o)|read(0x200+o)) & (1<<(v%32)) == 0
 }
@@ -212,3 +216,6 @@ pub(super) extern "C" fn ethernet() {
     crate::hardware::physical_dma::signaler_ethernet(isr & (1<<(v%32))!=0);
     write(0xb0,0);
 }
+
+#[cfg(feature="vtd-natif-q35")]
+pub(crate) fn eoi_stockage_natif() { write(0xb0,0); }

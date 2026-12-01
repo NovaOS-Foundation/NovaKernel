@@ -696,3 +696,6 @@ fn rmrr_et_drhd_au_dela_du_premier_mot() {
     for i in 0..=130 { assert_eq!(masque.contient(i), i == 129); }
     assert_eq!(Inventaire::decouvrir_avec_budget(&[&t], &fs, 1).err(), Some(Refus::Limite));
 }
+
+#[path = "tests_groupes.rs"]
+mod groupes;

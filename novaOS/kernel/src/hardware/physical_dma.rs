@@ -8,6 +8,8 @@ pub(crate) mod natif;
 #[path = "physical_dma/banc_q35.rs"]
 pub(crate) mod banc_q35;
 #[cfg(all(target_os="none",target_arch="x86_64",feature="vtd-natif-q35"))]
+mod contention_q35;
+#[cfg(all(target_os="none",target_arch="x86_64",feature="vtd-natif-q35"))]
 mod port_82574;
 #[path = "physical_dma/interruptions.rs"]
 pub(crate) mod interruptions;
