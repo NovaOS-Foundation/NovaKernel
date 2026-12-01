@@ -62,6 +62,16 @@ pub enum Refus {
 
 type Resultat<T> = Result<T, Refus>;
 
+/// Localisation dans les octets ACPI ou dans l'inventaire PCI remis par le firmware.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Position {
+    #[default]
+    Entete,
+    Inventaire,
+    Pci(Adresse),
+    Structure { offset: usize, genre: u16, portee: Option<u8> },
+}
+
 fn ajouter<T>(v: &mut Vec<T>, x: T) -> Resultat<()> {
     v.try_reserve(1).map_err(|_| Refus::Limite)?;
     v.push(x);
@@ -76,12 +86,14 @@ pub struct Inventaire<'a> {
     bits: u8,
 }
 
-fn valider_fonctions(fs: &[Fonction]) -> Resultat<()> {
+fn valider_fonctions(fs: &[Fonction], position: &mut Position) -> Resultat<()> {
+    *position = Position::Inventaire;
     if fs.is_empty() || fs.len() > MAX_FONCTIONS {
         return Err(Refus::Limite);
     }
     let mut ponts = Vec::new();
     for (i, f) in fs.iter().enumerate() {
+        *position = Position::Pci(f.adresse);
         let id = f.adresse.pci();
         if fs[..i].iter().any(|x| x.adresse == f.adresse)
             || f.classe > 0xffffff
@@ -102,8 +114,10 @@ fn valider_fonctions(fs: &[Fonction]) -> Resultat<()> {
             },
         )?;
     }
+    *position = Position::Inventaire;
     validate_bridges(&ponts).map_err(|_| Refus::Ambigu)?;
     for f in fs {
+        *position = Position::Pci(f.adresse);
         let bus = f.adresse.pci().bus;
         let parent = fs
             .iter()
@@ -159,7 +173,7 @@ impl<'a> Inventaire<'a> {
     /// Une table DMAR ACPI et l'inventaire PCI complet déclaré par l'appelant.
     /// Le succès décrit la couverture de ces données et ne concède aucun droit.
     pub fn decouvrir(tables: &[&[u8]], fs: &'a [Fonction]) -> Resultat<Self> {
-        let inv = Self::resoudre(tables, fs)?;
+        let inv = Self::resoudre(tables, fs, false, &mut Position::Entete)?;
         for (i, f) in fs.iter().enumerate() {
             let owner = f.titulaire.ok_or(Refus::Alias)?;
             let j = inv.index(owner).map_err(|_| Refus::Alias)?;
@@ -170,7 +184,8 @@ impl<'a> Inventaire<'a> {
         Ok(inv)
     }
 
-    fn resoudre(tables: &[&[u8]], fs: &'a [Fonction]) -> Resultat<Self> {
+    fn resoudre(tables: &[&[u8]], fs: &'a [Fonction], passif: bool, pos: &mut Position) -> Resultat<Self> {
+        *pos = Position::Entete;
         let [t] = tables else {
             return Err(Refus::Table);
         };
@@ -185,9 +200,14 @@ impl<'a> Inventaire<'a> {
         {
             return Err(Refus::Table);
         }
-        valider_fonctions(fs)?;
-        let d = Dmar::parse(t).map_err(|_| Refus::Table)?;
+        valider_fonctions(fs, pos)?;
+        let mut incomplet = None;
+        let d = Dmar::parcourir(t, passif, |offset, genre, portee, inconnu| {
+            *pos = Position::Structure { offset, genre, portee };
+            if inconnu { incomplet.get_or_insert(*pos); }
+        }).map_err(|_| Refus::Table)?;
         if d.incomplete {
+            if let Some(p) = incomplet { *pos = p; }
             return Err(Refus::Portee);
         }
         let mut inv = Self {
@@ -199,16 +219,19 @@ impl<'a> Inventaire<'a> {
         };
         let mut defauts = Vec::new();
         let mut speciaux = Vec::new();
-        let mut offset = 48;
         for r in d.records {
-            let len = u16::from_le_bytes([t[offset + 2], t[offset + 3]]) as usize;
+            let offset = r.offset;
+            *pos = Position::Structure { offset, genre: r.kind, portee: None };
             if (r.kind == 1 && t[offset + 4..offset + 6] != [0; 2]) || !inv.adressable(r.end) {
                 return Err(Refus::Table);
             }
-            offset += len;
             let mut masque = 0u64;
             let mut scopes = r.scopes;
             while !scopes.is_empty() {
+                *pos = Position::Structure {
+                    offset: offset + if r.kind == 1 { 24 } else { 16 } + r.scopes.len() - scopes.len(),
+                    genre: r.kind, portee: Some(scopes[0]),
+                };
                 let (sc, rest) = scopes.split_at(scopes[1] as usize);
                 scopes = rest;
                 if (matches!(sc[0], 1 | 2) && (sc[4] != 0 || r.all))
@@ -255,6 +278,7 @@ impl<'a> Inventaire<'a> {
             }
         }
         for (i, f) in fs.iter().enumerate() {
+            *pos = Position::Pci(f.adresse);
             if inv.affectation[i] == 0 {
                 inv.affectation[i] = defauts
                     .iter()
@@ -288,10 +312,49 @@ impl<'a> Inventaire<'a> {
 pub struct CouvertureDeclaree {
     pub unites: Vec<u64>,
     pub affectations: Vec<u64>,
+    /// RID couverts par chaque RMRR, dans l'ordre de l'inventaire.
+    pub reservations: Vec<(u64, Plage)>,
+}
+
+/// Comptage des déclarations même si la résolution des portées PCI échoue.
+/// L'appelant a vérifié la somme de contrôle ACPI. N'accorde aucun accès MMIO.
+pub struct Declarations {
+    /// Segment, base déclarée et indicateur INCLUDE_PCI_ALL.
+    pub drhd: Vec<(u16, u64, bool)>,
+    pub rmrr: usize,
+    pub autres: usize,
+}
+
+pub fn structures(table: &[u8]) -> Option<Declarations> {
+    if table.len() > 16384 || table.get(..4)? != b"DMAR"
+        || u32::from_le_bytes(table.get(4..8)?.try_into().ok()?) as usize != table.len() { return None; }
+    let mut tail = table.get(48..)?;
+    let mut declarations = Declarations { drhd: Vec::new(), rmrr: 0, autres: 0 };
+    while !tail.is_empty() {
+        let head = tail.get(..4)?;
+        let len = usize::from(u16::from_le_bytes([head[2],head[3]]));
+        match u16::from_le_bytes([head[0],head[1]]) {
+            0 if len >= 16 => {
+                let r = tail.get(..len)?;
+                ajouter(&mut declarations.drhd, (u16::from_le_bytes([r[6],r[7]]),
+                    u64::from_le_bytes(r[8..16].try_into().ok()?), r[4]&1 != 0)).ok()?;
+            }
+            1 if len >= 24 => declarations.rmrr += 1,
+            0 | 1 => return None,
+            _ if len >= 4 => declarations.autres += 1,
+            _ => return None,
+        }
+        tail = tail.get(len..)?;
+    }
+    Some(declarations)
 }
 
 pub fn decrire(table: &[u8], fs: &[Fonction]) -> Resultat<CouvertureDeclaree> {
-    let inv = Inventaire::resoudre(&[table], fs)?;
+    decrire_localise(table, fs, &mut Position::Entete)
+}
+
+pub fn decrire_localise(table: &[u8], fs: &[Fonction], pos: &mut Position) -> Resultat<CouvertureDeclaree> {
+    let inv = Inventaire::resoudre(&[table], fs, true, pos)?;
     let mut affectations = Vec::new();
     affectations
         .try_reserve_exact(fs.len())
@@ -300,6 +363,7 @@ pub fn decrire(table: &[u8], fs: &[Fonction]) -> Resultat<CouvertureDeclaree> {
     Ok(CouvertureDeclaree {
         unites: inv.unites,
         affectations,
+        reservations: inv.reservations,
     })
 }
 

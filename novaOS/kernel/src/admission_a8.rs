@@ -49,6 +49,9 @@ pub(super) struct Capture {
     fonctions: Vec<rapport::Fonction>,
     ram: u64,
     unites: Option<novaos_vtd_multi::CouvertureDeclaree>,
+    refus: Option<(novaos_vtd_multi::Refus, novaos_vtd_multi::Position)>,
+    structures: Option<novaos_vtd_multi::Declarations>,
+    registres: Vec<(u64, Option<physical_dma::lecture::Capacites>)>,
     dmar_vue: bool,
     ioapic: bool,
     hpet: bool,
@@ -86,6 +89,8 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
         .collect();
     let mut unites = None;
     let mut dmar_vue = false;
+    let mut refus = None;
+    let mut structures = None;
     let mut ioapic = false;
     let infos = acpi::discover_with(
         boot::rsdp_physical().ok_or("RSDP")?,
@@ -96,7 +101,12 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
                     return Err(acpi::Error::Format);
                 }
                 dmar_vue = true;
-                unites = novaos_vtd_multi::decrire(t, &fs).ok();
+                structures = novaos_vtd_multi::structures(t);
+                let mut pos = novaos_vtd_multi::Position::Entete;
+                match novaos_vtd_multi::decrire_localise(t, &fs, &mut pos) {
+                    Ok(c) => unites = Some(c),
+                    Err(e) => refus = Some((e, pos)),
+                }
             }
             if sig == *b"APIC" {
                 let mut r = t.get(44..).ok_or(acpi::Error::Length)?;
@@ -113,6 +123,16 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
         },
     )
     .map_err(|_| "inventaire ACPI invalide")?;
+    let mut registres = Vec::new();
+    if let Some(c) = &unites {
+        let carte = boot::carte_mmio_a8();
+        registres.try_reserve_exact(c.unites.len()).map_err(|_| "memoire DRHD")?;
+        for &page in &c.unites {
+            let r = carte.as_ref().and_then(|(map, stride)|
+                firmware::observer_drhd(page, c, map, *stride, &infos.ecam));
+            registres.push((page, r));
+        }
+    }
     let fin = crate::sched::ticks();
     Ok(Capture {
         secure: inv.secure,
@@ -120,6 +140,9 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
         fonctions: inv.fonctions,
         ram: mem,
         unites,
+        refus,
+        structures,
+        registres,
         dmar_vue,
         ioapic,
         hpet: infos.tables.contains(b"HPET"),
@@ -163,6 +186,33 @@ fn bilan(inv: Capture, tsc_hz: u64, ecrire: &mut impl FnMut(&str)) -> Result<(),
         None if inv.dmar_vue => "VT-d : attribution indeterminee".into(),
         None => "VT-d : DMAR absente".into(),
     });
+    if let Some(d) = &inv.structures {
+        ecrire(&format!("DMAR declarations : DRHD {} | RMRR {} | autres {}",d.drhd.len(),d.rmrr,d.autres));
+        if inv.refus.is_some() {
+            for (segment,base,defaut) in &d.drhd {
+                ecrire(&format!("DRHD declaree seg {segment:04x} base {base:x} defaut {}",u8::from(*defaut)));
+            }
+        }
+    }
+    if let Some((raison,pos)) = inv.refus {
+        use novaos_vtd_multi::Position::*;
+        let detail = match pos {
+            Pci(a) => format!("PCI {:04x} RID {:04x}", a.segment, a.rid),
+            Structure {offset, genre, portee} => format!("offset {offset:#x} type {genre:#x} scope {portee:?}"),
+            Entete => "entete".into(),
+            Inventaire => "inventaire PCI".into(),
+        };
+        ecrire(&format!("VT-d refus {raison:?} | {detail}"));
+    }
+    for (base, etat) in &inv.registres {
+        match etat {
+            None => ecrire(&format!("DRHD {base:x} | registres non etablis")),
+            Some(r) => {
+                ecrire(&format!("DRHD {base:x} v{:x} TES {} IRES {}", r.version, r.gsts >> 31, (r.gsts >> 25) & 1));
+                ecrire(&format!("CAP {:016x} ECAP {:016x}", r.cap, r.ecap));
+            }
+        }
+    }
     // Les mêmes tranches .rodata sont ensuite chargées sans réouverture du média.
     use sha2::{Digest, Sha256};
     let mut digests = [0; 8];
@@ -194,6 +244,12 @@ fn bilan(inv: Capture, tsc_hz: u64, ecrire: &mut impl FnMut(&str)) -> Result<(),
         );
         ecrire(&etiquette);
         if let Some(elf) = image {
+            if let Some([cmd,bar,irq]) = f.config_eth {
+                let irq = if irq & 128 != 0 {
+                    format!("MSI {}/{} MSI-X {}/{}",irq&1,(irq>>1)&1,(irq>>2)&1,(irq>>3)&1)
+                } else { "liste IRQ indeterminee".into() };
+                ecrire(&format!("PCI BME {} BAR0 attr {:02x} | {irq}", (cmd>>2)&1,bar));
+            } else { ecrire("PCI commande, BAR0 et IRQ indetermines"); }
             if let Some(c) = &inv.unites {
                 let unite = c.affectations[i];
                 let partage = inv
@@ -206,6 +262,10 @@ fn bilan(inv: Capture, tsc_hz: u64, ecrire: &mut impl FnMut(&str)) -> Result<(),
                 } else {
                     "VT-d : aucun stockage recense sur cette unite candidate"
                 });
+                let usb = inv.fonctions.iter().zip(&c.affectations)
+                    .any(|(s,u)| s.classe_pci() >> 8 == 0x0c03 && *u == unite);
+                let rmrr = c.reservations.iter().filter(|(mask,_)| mask & (1u64 << i) != 0).count();
+                ecrire(&format!("RID {:04x} DRHD {unite:x} RMRR {rmrr} USB partage {}", u16::from_be_bytes([f.bus,f.devfn]),u8::from(usb)));
             }
             if !nova_a8_identifier_pilote(elf, f.ident, f.classe) {
                 return Err("identification du pilote Ring 3 refusee");

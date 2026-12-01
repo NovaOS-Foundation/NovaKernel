@@ -168,3 +168,28 @@ pub(crate) fn copier_remise(pa: u64, out: &mut [u8]) -> bool {
     pa.checked_add(out.len() as u64).is_some()
         && copy_firmware(pa, out, |t| t == EntryType::BOOTLOADER_RECLAIMABLE)
 }
+
+#[cfg(all(target_arch = "x86_64", feature = "live-admission-a8"))]
+pub(crate) fn observer_drhd(
+    page: u64, couverture: &novaos_vtd_multi::CouvertureDeclaree,
+    map: &[u8], stride: usize, ecam: &[crate::hardware::acpi::Ecam],
+) -> Option<crate::hardware::physical_dma::lecture::Capacites> {
+    use crate::hardware::physical_dma::lecture;
+    let end = page.checked_add(PAGE)?;
+    if !couverture.unites.contains(&page) || !lecture::page_mmio_efi(map, stride, page)
+        || couverture.reservations.iter().any(|(_, r)| {
+            r.debut.checked_add(r.octets).is_none_or(|fin| page < fin && r.debut < end)
+        })
+        || ecam.iter().any(|e| {
+            let start = e.base.checked_add(u64::from(e.first_bus) << 20);
+            let limit = e.base.checked_add((u64::from(e.last_bus) + 1) << 20);
+            !matches!((start, limit), (Some(s), Some(l)) if end <= s || page >= l)
+        }) { return None; }
+    crate::heap::with_pages(|m| {
+        if !page_authorized(m, page, |t| t == EntryType::RESERVED) { return Err(Error::Reserved); }
+        read_page(m, page, paging::device_cache()?, |va| {
+            // La DRHD, la réservation EFI individuelle et la carte Limine concordent.
+            unsafe { lecture::lire(va) }
+        })
+    }).ok().flatten()
+}

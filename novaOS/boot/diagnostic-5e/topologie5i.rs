@@ -34,6 +34,7 @@ pub(crate) struct Dmar<'a> {
     pub(crate) incomplete: bool,
 }
 pub(crate) struct Record<'a> {
+    pub(crate) offset: usize,
     pub(crate) segment: u16,
     pub(crate) kind: u16,
     pub(crate) start: u64,
@@ -45,12 +46,23 @@ pub(crate) struct Record<'a> {
 // La copie ACPI survit au visiteur grâce au tampon borné de main.
 impl<'a> Dmar<'a> {
     pub(crate) fn parse(table: &'a [u8]) -> Result<Self, u64> {
+        Self::parcourir(table, false, |_, _, _, _| {})
+    }
+
+    pub(crate) fn parcourir(
+        table: &'a [u8],
+        affinite_passive: bool,
+        mut visiter: impl FnMut(usize, u16, Option<u8>, bool),
+    ) -> Result<Self, u64> {
         let mut result = Self::default();
         let mut scopes_count = 0;
         let mut tail = table.get(48..).ok_or(REFUS)?;
         while !tail.is_empty() {
+            let offset = table.len() - tail.len();
+            visiter(offset, u16::MAX, None, false);
             let head = tail.get(..4).ok_or(REFUS)?;
             let kind = u16::from_le_bytes([head[0], head[1]]);
+            visiter(offset, kind, None, false);
             let len = usize::from(u16::from_le_bytes([head[2], head[3]]));
             if len < 4 || len > tail.len() {
                 return Err(REFUS);
@@ -60,7 +72,15 @@ impl<'a> Dmar<'a> {
             let min = match kind {
                 0 => 16,
                 1 => 24,
+                // RHSA décrit la proximité NUMA. Seule la vue descriptive
+                // peut franchir cet enregistrement, sans ouvrir de domaine.
+                3 if affinite_passive && row.len() == 20 && row[4..8] == [0; 4] => {
+                    let base = u64::from_le_bytes(row[8..16].try_into().unwrap());
+                    if base == 0 || base & 4095 != 0 { return Err(REFUS); }
+                    continue;
+                }
                 _ => {
+                    visiter(offset, kind, None, true);
                     result.incomplete = true;
                     continue;
                 }
@@ -91,6 +111,8 @@ impl<'a> Dmar<'a> {
             }
             let mut sc = scopes;
             while !sc.is_empty() {
+                let pos = offset + len - sc.len();
+                visiter(pos, kind, Some(sc[0]), false);
                 let n = *sc.get(1).ok_or(REFUS)? as usize;
                 if n < 8 || n > sc.len() || n % 2 != 0 || n > 38 || scopes_count == MAX_SCOPES {
                     return Err(REFUS);
@@ -99,6 +121,7 @@ impl<'a> Dmar<'a> {
                     return Err(REFUS);
                 }
                 if !matches!(sc[0], 1..=4) || sc[2..4] != [0, 0] {
+                    visiter(pos, kind, Some(sc[0]), true);
                     result.incomplete = true;
                 }
                 scopes_count += 1;
@@ -106,6 +129,7 @@ impl<'a> Dmar<'a> {
             }
             result.records.try_reserve(1).map_err(|_| REFUS)?;
             result.records.push(Record {
+                offset,
                 segment: seg,
                 kind,
                 start: addr,
@@ -285,6 +309,7 @@ mod tests {
         let rid = id(8, 10, 2, 5);
         let scope = [1, 8, 0, 0, 0, 10, 2, 5];
         let record = |kind, start, all| Record {
+            offset: 48,
             kind,
             start,
             all,

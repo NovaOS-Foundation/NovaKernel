@@ -5,6 +5,12 @@
 
 #[path = "physical_dma/interruptions.rs"]
 pub(crate) mod interruptions;
+#[cfg(any(test, all(target_arch = "x86_64", feature = "live-admission-a8")))]
+#[path = "physical_dma/iec.rs"]
+pub(crate) mod iec;
+#[cfg(any(test, all(target_arch = "x86_64", feature = "live-admission-a8")))]
+#[path = "physical_dma/lecture.rs"]
+pub(crate) mod lecture;
 #[path = "physical_dma/tables.rs"]
 pub(crate) mod tables;
 
@@ -78,6 +84,7 @@ pub(crate) struct AttributionVtd<'a> {
     pub titulaire: Token,
     pub rid: u16,
     pub did: u16,
+    pub mode_irq: interruptions::ModeDestination,
     pub interruptions: interruptions::TableIrq<'a>,
 }
 pub(crate) fn verifier_preparation_vtd(
@@ -93,11 +100,12 @@ pub(crate) fn verifier_preparation_vtd(
         titulaire,
         rid,
         did,
+        mode_irq,
         interruptions,
     } = attribution;
     if titulaire != token
         || r.gsts != interruptions.gsts
-        || !interruptions.verifier(r.bits_physiques)
+        || !interruptions.verifier_mode(r.bits_physiques, mode_irq)
         || !interruptions.routes.iter().any(|route| route.rid == rid)
         || interruptions
             .routes

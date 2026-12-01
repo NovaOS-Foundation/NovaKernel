@@ -69,8 +69,24 @@ request!(DTB: limine::request::DeviceTreeBlobRequest = limine::request::DeviceTr
 request!(EFI_TYPE: limine::request::FirmwareTypeRequest = limine::request::FirmwareTypeRequest::new());
 #[cfg(target_arch = "aarch64")]
 request!(EFI_SYSTEM: limine::request::EfiSystemTableRequest = limine::request::EfiSystemTableRequest::new());
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", feature = "live-admission-a8")))]
 request!(EFI_MAP: limine::request::EfiMemoryMapRequest = limine::request::EfiMemoryMapRequest::new());
+
+#[cfg(all(target_arch = "x86_64", feature = "live-admission-a8"))]
+pub(crate) fn carte_mmio_a8() -> Option<(alloc::vec::Vec<u8>, usize)> {
+    let info = memory().ok()?;
+    let map = EFI_MAP.get_response()?;
+    let size = usize::try_from(map.memmap_size()).ok()?;
+    let stride = usize::try_from(map.desc_size()).ok()?;
+    if BASE.loaded_revision() != Some(3) || map.desc_version() != 1 ||
+        !(40..=256).contains(&stride) || !(stride..=64 * 1024).contains(&size)
+        || stride % 8 != 0 || size % stride != 0 { return None; }
+    let pa = (map.memmap() as u64).checked_sub(info.offset)?;
+    let mut copy = alloc::vec::Vec::new();
+    copy.try_reserve_exact(size).ok()?;
+    copy.resize(size, 0);
+    crate::memory::firmware::copier_remise(pa, &mut copy).then_some((copy, stride))
+}
 
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn efi_tables() -> Option<(u64, &'static limine::response::EfiMemoryMapResponse)> {

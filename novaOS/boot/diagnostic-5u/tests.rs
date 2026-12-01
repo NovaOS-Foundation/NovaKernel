@@ -564,3 +564,51 @@ fn couverture_declaree_sans_autorite_sur_les_alias() {
     ));
     assert!(decrire(&table(&[defaut(), defaut()]), &fs).is_err());
 }
+
+#[test]
+fn affinite_numa_intercalee_ne_confere_pas_de_bail() {
+    let mut rhsa = vec![3, 0, 20, 0, 0, 0, 0, 0];
+    rhsa.extend(U2.to_le_bytes());
+    rhsa.extend(7u32.to_le_bytes());
+    let t = table(&[explicite(), rhsa.clone(), defaut()]);
+    let f = fonctions();
+    let descriptor = structures(&t).unwrap();
+    assert_eq!(descriptor.drhd, [(9, U1, false), (9, U2, true)]);
+    assert_eq!(descriptor.autres, 1);
+    assert_eq!(decrire(&t, &f).unwrap().affectations[3], U2);
+    assert_eq!(refus(&t, &f), Refus::Portee);
+    let offset = 48 + explicite().len() + rhsa.len();
+    let unknown = [9, 0, 4, 0].to_vec();
+    let mut pos = Position::Entete;
+    let t = table(&[explicite(), rhsa.clone(), unknown, defaut()]);
+    assert_eq!(
+        decrire_localise(&t, &f, &mut pos).err(),
+        Some(Refus::Portee)
+    );
+    assert_eq!(
+        pos,
+        Position::Structure {
+            offset,
+            genre: 9,
+            portee: None
+        }
+    );
+    let bad = record(0, 0, 9, U2, None, &scope(5, 0, &[[2, 0]]));
+    let t = table(&[explicite(), rhsa, bad]);
+    assert_eq!(
+        decrire_localise(&t, &f, &mut pos).err(),
+        Some(Refus::Portee)
+    );
+    assert_eq!(
+        pos,
+        Position::Structure {
+            offset: offset + 16,
+            genre: 0,
+            portee: Some(5)
+        }
+    );
+    let mut duplicate = f.clone();
+    duplicate.push(f[0]);
+    assert!(decrire_localise(&table(&[defaut()]), &duplicate, &mut pos).is_err());
+    assert_eq!(pos, Position::Pci(PONT));
+}

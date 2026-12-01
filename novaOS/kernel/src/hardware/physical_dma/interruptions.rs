@@ -10,6 +10,11 @@ pub(crate) struct Route {
     pub destination: u32,
     pub vecteur: u8,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModeDestination {
+    Apic8,
+    Apic32,
+}
 
 pub(crate) struct TableIrq<'a> {
     pub gsts: u32,
@@ -21,11 +26,15 @@ pub(crate) struct TableIrq<'a> {
 
 impl TableIrq<'_> {
     pub fn verifier(&self, largeur: u8) -> bool {
-        // Profil étendu, destination physique, livraison fixe, SID exact, sans
-        // livraison compatible, sans posted interrupt. Un autre mode reste fermé.
+        self.verifier_mode(largeur, ModeDestination::Apic32)
+    }
+
+    pub fn verifier_mode(&self, largeur: u8, mode: ModeDestination) -> bool {
+        let etendu = mode == ModeDestination::Apic32;
+        // Le superviseur fournit le mode attendu indépendamment de l'IRTA.
         if !(32..=52).contains(&largeur)
             || self.gsts & 0x0380_0000 != 0x0300_0000
-            || self.irta & 0xff0 != 0x800
+            || self.irta & 0xff0 != if etendu { 0x800 } else { 0 }
             || self.cadre == 0
             || self.irta & !4095 != self.cadre
         {
@@ -45,6 +54,7 @@ impl TableIrq<'_> {
             if usize::from(r.index) >= entrees
                 || r.vecteur < 32
                 || r.destination == u32::MAX
+                || (!etendu && r.destination >= 0xff)
                 || self.routes[..i].iter().any(|a| {
                     a.index == r.index || (a.destination, a.vecteur) == (r.destination, r.vecteur)
                 })
@@ -58,7 +68,8 @@ impl TableIrq<'_> {
             let attendu = self.routes.iter().find(|r| usize::from(r.index) == i);
             let mots = attendu.map_or((0, 0), |r| {
                 (
-                    (u64::from(r.destination) << 32) | (u64::from(r.vecteur) << 16) | 1,
+                    (u64::from(r.destination) << if etendu { 32 } else { 40 })
+                        | (u64::from(r.vecteur) << 16) | 1,
                     (1u64 << 18) | u64::from(r.rid),
                 )
             });

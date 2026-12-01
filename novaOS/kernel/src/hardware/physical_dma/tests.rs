@@ -107,6 +107,7 @@ impl Unit for Model {
             token,
             pages,
             AttributionVtd {
+                mode_irq: interruptions::ModeDestination::Apic32,
                 titulaire,
                 rid: 7,
                 did: 1,
@@ -343,4 +344,117 @@ fn recus_hors_instance_ou_hors_etape_conservent_tous_les_cadres() {
     d.unit.reponse = None;
     d.retire().unwrap();
     assert_eq!(d.unit.pins, 0);
+}
+
+#[test]
+fn drhd_exige_une_page_mmio_uc_unique_et_lisible() {
+    use super::lecture::page_mmio_efi;
+    let mut descriptor = [0u8; 48];
+    descriptor[..4].copy_from_slice(&11u32.to_le_bytes());
+    descriptor[8..16].copy_from_slice(&0xfed90000u64.to_le_bytes());
+    descriptor[24..32].copy_from_slice(&1u64.to_le_bytes());
+    descriptor[32..40].copy_from_slice(&1u64.to_le_bytes());
+    let ok = |d: &[u8]| page_mmio_efi(d, 48, 0xfed90000);
+    assert!(ok(&descriptor));
+    assert!(!ok(&descriptor.repeat(2)));
+    assert!(!ok(&descriptor[..47]));
+    for (offset, value) in [(0, 7u64), (24, 2), (24, u64::MAX), (32, 0x2001), (32, 8)] {
+        let mut d = descriptor;
+        d[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        assert!(!ok(&d));
+    }
+}
+
+#[test]
+fn routes_exigent_mode_source_vecteur_et_destination_exacts() {
+    use super::interruptions::{ModeDestination, Route, TableIrq};
+    for (mode, shift) in [(ModeDestination::Apic8, 40), (ModeDestination::Apic32, 32)] {
+        let mut image = [0u8; 32];
+        let route = Route {
+            index: 1,
+            rid: 0x28,
+            destination: 0x32,
+            vecteur: 0x54,
+        };
+        image[16..24].copy_from_slice(&((0x32u64 << shift) | (0x54 << 16) | 1).to_le_bytes());
+        image[24..32].copy_from_slice(&(0x40028u64).to_le_bytes());
+        let check = |bytes: &[u8], routes: &[Route], m| {
+            TableIrq {
+                gsts: 0x03000000,
+                irta: 0x1000
+                    | if mode == ModeDestination::Apic32 {
+                        2048
+                    } else {
+                        0
+                    },
+                cadre: 0x1000,
+                octets: bytes,
+                routes,
+            }
+            .verifier_mode(48, m)
+        };
+        assert!(check(&image, &[route], mode));
+        assert!(!check(&image, &[route, route], mode));
+        assert!(!check(&image, &[Route { rid: 0x29, ..route }], mode));
+        assert!(!check(
+            &image,
+            &[Route {
+                destination: 0x100,
+                ..route
+            }],
+            mode
+        ));
+        assert!(!check(
+            &image,
+            &[Route {
+                vecteur: 0x55,
+                ..route
+            }],
+            mode
+        ));
+        image[24 + 2] ^= 4;
+        assert!(!check(&image, &[route], mode));
+    }
+}
+
+#[test]
+fn purge_iec_refuse_les_changements_et_attend_la_completion_effective() {
+    use super::iec::{File, invalider};
+    #[repr(align(4096))]
+    struct PageTest([u64; 512]);
+    let mut regs = PageTest([0; 512]);
+    let mut queue = PageTest([0; 512]);
+    let mut statut = 7u32;
+    regs.0[3] = 0x07000000u64 << 32;
+    regs.0[0x90 / 8] = 0x201000;
+    regs.0[0xb8 / 8] = 0x200003;
+    let mut f = File {
+        registres: regs.0.as_mut_ptr() as usize,
+        queue_va: queue.0.as_mut_ptr() as usize,
+        queue_pa: 0x201000,
+        irta: 0x200003,
+        wait_va: (&mut statut as *mut u32) as usize,
+        wait_pa: 0x202000,
+    };
+    let tenter = |f: &File, n| unsafe { invalider(f, 5, n, || true) };
+    assert!(!tenter(&f, 0));
+    f.wait_pa = 0x200010;
+    assert!(!tenter(&f, 1));
+    f.wait_pa = 0x202000;
+    regs.0[0x80 / 8] = 16;
+    assert!(!tenter(&f, 1));
+    regs.0[0x80 / 8] = 0;
+    regs.0[0x30 / 8] = 2u64 << 32;
+    assert!(!tenter(&f, 1));
+    regs.0[0x30 / 8] = 0;
+    assert_eq!(queue.0[..4], [0; 4]);
+    assert_eq!(statut, 7);
+    assert!(!tenter(&f, 9));
+    assert_eq!(statut, 0);
+    assert_eq!(regs.0[0x88 / 8], 32);
+    assert_eq!(
+        queue.0[..4],
+        [5u64 << 32 | 0x14, 0, 9u64 << 32 | 0x25, 0x202000]
+    );
+    assert!(!tenter(&f, 10));
 }
