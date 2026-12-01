@@ -170,10 +170,10 @@ impl Inventaire<'_> {
                 return Err(Refus::Permission);
             }
         }
-        for &(masque, zone) in &self.reservations {
+        for (masque, zone) in &self.reservations {
             // Vérifier chaque titulaire concerné, y compris via ses alias.
             for (i, f) in self.fonctions.iter().enumerate() {
-                if masque & (1u64 << i) == 0 {
+                if !masque.contient(i) {
                     continue;
                 }
                 let mut couvert = false;
@@ -181,7 +181,7 @@ impl Inventaire<'_> {
                     let t = b.traduction;
                     if Some(b.titulaire) == f.titulaire
                         && t.iova == t.ram.debut
-                        && t.ram.contient(zone)?
+                        && t.ram.contient(*zone)?
                     {
                         couvert = true;
                         break;

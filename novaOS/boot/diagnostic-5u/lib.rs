@@ -12,8 +12,37 @@ use topologie5i::{Dmar, Function, Rid, validate_bridges};
 
 mod permissions;
 pub use permissions::*;
+mod pcie;
+pub use pcie::CapacitesEndpoint;
 
-const MAX_FONCTIONS: usize = 64;
+/// Limite de travail du résolveur de démarrage (inventaire, affectations et
+/// bitsets RMRR), ajustable par le noyau selon la mémoire disponible.
+pub const BUDGET_DEFAUT: usize = 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Ensemble(Vec<u64>);
+
+impl Ensemble {
+    fn vide(fonctions: usize) -> Resultat<Self> {
+        let n = fonctions.div_ceil(64);
+        let mut mots = Vec::new();
+        mots.try_reserve_exact(n).map_err(|_| Refus::Limite)?;
+        mots.resize(n, 0);
+        Ok(Self(mots))
+    }
+
+    pub fn contient(&self, index: usize) -> bool {
+        self.0.get(index / 64).is_some_and(|mot| mot & (1u64 << (index % 64)) != 0)
+    }
+
+    fn ajouter(&mut self, index: usize) -> Resultat<()> {
+        let mot = self.0.get_mut(index / 64).ok_or(Refus::Portee)?;
+        let bit = 1u64 << (index % 64);
+        if *mot & bit != 0 { return Err(Refus::Ambigu); }
+        *mot |= bit;
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Adresse {
@@ -81,15 +110,16 @@ fn ajouter<T>(v: &mut Vec<T>, x: T) -> Resultat<()> {
 pub struct Inventaire<'a> {
     fonctions: &'a [Fonction],
     unites: Vec<u64>,
-    affectation: [u64; MAX_FONCTIONS],
-    reservations: Vec<(u64, Plage)>,
+    affectation: Vec<u64>,
+    reservations: Vec<(Ensemble, Plage)>,
     bits: u8,
+    drapeaux: u8,
     sources_irq: Vec<SourceInterruption>,
 }
 
 fn valider_fonctions(fs: &[Fonction], position: &mut Position) -> Resultat<()> {
     *position = Position::Inventaire;
-    if fs.is_empty() || fs.len() > MAX_FONCTIONS {
+    if fs.is_empty() {
         return Err(Refus::Limite);
     }
     let mut ponts = Vec::new();
@@ -135,11 +165,11 @@ fn valider_fonctions(fs: &[Fonction], position: &mut Position) -> Resultat<()> {
 
 // Les bornes du chemin PCI sont déjà validées par le décodeur 5I.
 enum Cible {
-    Dma(u64),
+    Dma,
     Interruption(Adresse, bool),
 }
 
-fn portee(sc: &[u8], segment: u16, fs: &[Fonction]) -> Resultat<Cible> {
+fn portee(sc: &[u8], segment: u16, fs: &[Fonction], masque: &mut Ensemble) -> Resultat<Cible> {
     let mut bus = sc[5];
     let mut chemin = sc[6..].chunks_exact(2).peekable();
     while let Some(df) = chemin.next() {
@@ -156,14 +186,16 @@ fn portee(sc: &[u8], segment: u16, fs: &[Fonction]) -> Resultat<Cible> {
             bus = fs[i].pont.ok_or(Refus::Portee)?.0;
         } else {
             return match (sc[0], fs[i].pont) {
-                (1, None) => Ok(Cible::Dma(1u64 << i)),
-                (2, Some((s, e))) => Ok(Cible::Dma(fs.iter().enumerate().fold(1u64 << i, |mask, (j, f)| {
-                    if f.adresse.segment == segment && (s..=e).contains(&f.adresse.pci().bus) {
-                        mask | (1u64 << j)
-                    } else {
-                        mask
+                (1, None) => { masque.ajouter(i)?; Ok(Cible::Dma) }
+                (2, Some((s, e))) => {
+                    masque.ajouter(i)?;
+                    for (j, f) in fs.iter().enumerate() {
+                        if f.adresse.segment == segment && (s..=e).contains(&f.adresse.pci().bus) {
+                            masque.ajouter(j)?;
+                        }
                     }
-                }))),
+                    Ok(Cible::Dma)
+                }
                 _ => Err(Refus::Portee),
             };
         }
@@ -175,7 +207,11 @@ impl<'a> Inventaire<'a> {
     /// Une table DMAR ACPI et l'inventaire PCI complet déclaré par l'appelant.
     /// Le succès décrit la couverture de ces données et ne concède aucun droit.
     pub fn decouvrir(tables: &[&[u8]], fs: &'a [Fonction]) -> Resultat<Self> {
-        let inv = Self::resoudre(tables, fs, false, &mut Position::Entete)?;
+        Self::decouvrir_avec_budget(tables, fs, BUDGET_DEFAUT)
+    }
+
+    pub fn decouvrir_avec_budget(tables: &[&[u8]], fs: &'a [Fonction], budget: usize) -> Resultat<Self> {
+        let inv = Self::resoudre(tables, fs, false, &mut Position::Entete, budget)?;
         for (i, f) in fs.iter().enumerate() {
             let owner = f.titulaire.ok_or(Refus::Alias)?;
             let j = inv.index(owner).map_err(|_| Refus::Alias)?;
@@ -186,7 +222,7 @@ impl<'a> Inventaire<'a> {
         Ok(inv)
     }
 
-    fn resoudre(tables: &[&[u8]], fs: &'a [Fonction], passif: bool, pos: &mut Position) -> Resultat<Self> {
+    fn resoudre(tables: &[&[u8]], fs: &'a [Fonction], passif: bool, pos: &mut Position, budget: usize) -> Resultat<Self> {
         *pos = Position::Entete;
         let [t] = tables else {
             return Err(Refus::Table);
@@ -194,7 +230,7 @@ impl<'a> Inventaire<'a> {
         if !(48..=16384).contains(&t.len())
             || &t[..4] != b"DMAR"
             || u32::from_le_bytes(t[4..8].try_into().unwrap()) as usize != t.len()
-            || !(t[8] == 1 || (passif && t[8] == 2))
+            || !matches!(t[8], 1 | 2)
             || !(31..=63).contains(&t[36])
             || t[37] & !7 != 0
             || t[38..48] != [0; 10]
@@ -202,9 +238,14 @@ impl<'a> Inventaire<'a> {
         {
             return Err(Refus::Table);
         }
+        // Les enregistrements et les portées du décodeur ont leurs propres
+        // bornes. Réserver le budget proportionnel avant la validation PCI.
+        let octets_fixes = fs.len().checked_mul(core::mem::size_of::<Function>() + 8)
+            .ok_or(Refus::Limite)?;
+        let budget_masques = budget.checked_sub(octets_fixes).ok_or(Refus::Limite)?;
         valider_fonctions(fs, pos)?;
         let mut incomplet = None;
-        let d = Dmar::parcourir(t, passif, |offset, genre, portee, inconnu| {
+        let d = Dmar::parcourir(t, true, |offset, genre, portee, inconnu| {
             *pos = Position::Structure { offset, genre, portee };
             if inconnu { incomplet.get_or_insert(*pos); }
         }).map_err(|_| Refus::Table)?;
@@ -212,12 +253,19 @@ impl<'a> Inventaire<'a> {
             if let Some(p) = incomplet { *pos = p; }
             return Err(Refus::Portee);
         }
+        let masques = d.records.iter().filter(|r| r.kind == 1).count() + 1;
+        if fs.len().div_ceil(64).checked_mul(8).and_then(|n| n.checked_mul(masques))
+            .is_none_or(|n| n > budget_masques) { return Err(Refus::Limite); }
+        let mut affectation = Vec::new();
+        affectation.try_reserve_exact(fs.len()).map_err(|_| Refus::Limite)?;
+        affectation.resize(fs.len(), 0);
         let mut inv = Self {
             fonctions: fs,
-            affectation: [0; MAX_FONCTIONS],
+            affectation,
             unites: Vec::new(),
             reservations: Vec::new(),
             bits: t[36] + 1,
+            drapeaux: t[37],
             sources_irq: Vec::new(),
         };
         let mut defauts = Vec::new();
@@ -227,7 +275,7 @@ impl<'a> Inventaire<'a> {
             if (r.kind == 1 && t[offset + 4..offset + 6] != [0; 2]) || !inv.adressable(r.end) {
                 return Err(Refus::Table);
             }
-            let mut masque = 0u64;
+            let mut masque = Ensemble::vide(fs.len())?;
             let mut scopes = r.scopes;
             while !scopes.is_empty() {
                 *pos = Position::Structure {
@@ -241,10 +289,10 @@ impl<'a> Inventaire<'a> {
                 {
                     return Err(Refus::Portee);
                 }
-                let m = match portee(sc, r.segment, fs)? {
-                    Cible::Dma(m) => m,
+                match portee(sc, r.segment, fs, &mut masque)? {
+                    Cible::Dma => (),
                     Cible::Interruption(adresse, pci_visible) => {
-                        if (!passif && pci_visible) || inv.sources_irq.iter().any(|s|
+                        if inv.sources_irq.iter().any(|s|
                             s.adresse == adresse || (s.type_portee, s.numero) == (sc[0], sc[4])) {
                             return Err(Refus::Ambigu);
                         }
@@ -253,11 +301,7 @@ impl<'a> Inventaire<'a> {
                         })?;
                         continue;
                     }
-                };
-                if masque & m != 0 {
-                    return Err(Refus::Ambigu);
                 }
-                masque |= m;
             }
             if r.kind == 1 {
                 let plage = Plage {
@@ -281,7 +325,7 @@ impl<'a> Inventaire<'a> {
                         return Err(Refus::Portee);
                     }
                     for (i, u) in inv.affectation[..fs.len()].iter_mut().enumerate() {
-                        if masque & (1u64 << i) != 0 {
+                        if masque.contient(i) {
                             if *u != 0 {
                                 return Err(Refus::Ambigu);
                             }
@@ -301,6 +345,10 @@ impl<'a> Inventaire<'a> {
                     .1;
             }
         }
+        // Un même RID peut être routé vers deux DRHD distinctes. Sur une même
+        // unité, la comparaison du SID ne peut distinguer les deux émetteurs.
+        if !passif && inv.sources_irq.iter().any(|irq| irq.pci_visible
+            && inv.unite(irq.adresse) == Ok(irq.unite)) { return Err(Refus::Ambigu); }
         Ok(inv)
     }
 
@@ -318,6 +366,41 @@ impl<'a> Inventaire<'a> {
     }
     pub fn nombre_unites(&self) -> usize {
         self.unites.len()
+    }
+
+    /// Éligibilité topologique au backend à racine neuve. L'appelant reste
+    /// responsable des preuves dynamiques de propriété et de drainage.
+    pub fn unite_froide_singleton(&self, source: Adresse, x2apic: bool) -> Resultat<(u64, u8)> {
+        if self.drapeaux & 1 == 0 || (x2apic && self.drapeaux & 2 != 0) {
+            return Err(Refus::Unite);
+        }
+        let i = self.index(source)?;
+        let unite = self.affectation[i];
+        if self.fonctions[i].classe != 0x020000 || self.fonctions[i].titulaire != Some(source) {
+            return Err(Refus::Role);
+        }
+        for (j, f) in self.fonctions.iter().enumerate() {
+            if self.affectation[j] == unite {
+                if f.titulaire != Some(f.adresse) {
+                    return Err(Refus::Alias);
+                }
+                if f.pont.is_some() {
+                    // Aucune preuve ACS de confinement entre pairs dans cette remise.
+                    return Err(Refus::Portee);
+                }
+                if self.reservations.iter().any(|(m, _)| m.contient(j)) {
+                    return Err(Refus::Reservation);
+                }
+            }
+            if f.adresse.segment == source.segment && f.pont.is_some_and(|(s, e)|
+                (s..=e).contains(&source.pci().bus)) {
+                return Err(Refus::Portee);
+            }
+        }
+        if self.sources_irq.iter().any(|s| s.adresse == source && s.unite == unite) {
+            return Err(Refus::Ambigu);
+        }
+        Ok((unite, self.bits))
     }
 }
 
@@ -338,7 +421,7 @@ pub struct CouvertureDeclaree {
     pub affectations: Vec<u64>,
     pub sources_irq: Vec<SourceInterruption>,
     /// RID couverts par chaque RMRR, dans l'ordre de l'inventaire.
-    pub reservations: Vec<(u64, Plage)>,
+    pub reservations: Vec<(Ensemble, Plage)>,
 }
 
 /// Comptage des déclarations même si la résolution des portées PCI échoue.
@@ -379,16 +462,11 @@ pub fn decrire(table: &[u8], fs: &[Fonction]) -> Resultat<CouvertureDeclaree> {
 }
 
 pub fn decrire_localise(table: &[u8], fs: &[Fonction], pos: &mut Position) -> Resultat<CouvertureDeclaree> {
-    let inv = Inventaire::resoudre(&[table], fs, true, pos)?;
-    let mut affectations = Vec::new();
-    affectations
-        .try_reserve_exact(fs.len())
-        .map_err(|_| Refus::Limite)?;
-    affectations.extend_from_slice(&inv.affectation[..fs.len()]);
+    let inv = Inventaire::resoudre(&[table], fs, true, pos, BUDGET_DEFAUT)?;
     Ok(CouvertureDeclaree {
         unites: inv.unites,
         sources_irq: inv.sources_irq,
-        affectations,
+        affectations: inv.affectation,
         reservations: inv.reservations,
     })
 }

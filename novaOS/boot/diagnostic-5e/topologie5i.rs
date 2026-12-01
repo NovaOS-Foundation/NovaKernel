@@ -51,11 +51,12 @@ impl<'a> Dmar<'a> {
 
     pub(crate) fn parcourir(
         table: &'a [u8],
-        affinite_passive: bool,
+        lire_affinite: bool,
         mut visiter: impl FnMut(usize, u16, Option<u8>, bool),
     ) -> Result<Self, u64> {
         let mut result = Self::default();
         let mut scopes_count = 0;
+        let mut affinites = Vec::new();
         let mut tail = table.get(48..).ok_or(REFUS)?;
         while !tail.is_empty() {
             let offset = table.len() - tail.len();
@@ -72,11 +73,14 @@ impl<'a> Dmar<'a> {
             let min = match kind {
                 0 => 16,
                 1 => 24,
-                // RHSA décrit la proximité NUMA. Seule la vue descriptive
-                // peut franchir cet enregistrement, sans ouvrir de domaine.
-                3 if affinite_passive && row.len() == 20 && row[4..8] == [0; 4] => {
+                // RHSA ne définit ni domaine ni permission. Résoudre sa base
+                // après le dernier DRHD, même lorsque celui-ci suit le RHSA.
+                3 if lire_affinite && row.len() == 20 && row[4..8] == [0; 4] => {
                     let base = u64::from_le_bytes(row[8..16].try_into().unwrap());
-                    if base == 0 || base & 4095 != 0 { return Err(REFUS); }
+                    if base == 0 || base & 4095 != 0 || affinites.contains(&base) ||
+                        affinites.len() >= 32 { return Err(REFUS); }
+                    affinites.try_reserve(1).map_err(|_| REFUS)?;
+                    affinites.push(base);
                     continue;
                 }
                 _ => {
@@ -137,6 +141,9 @@ impl<'a> Dmar<'a> {
                 all,
                 scopes,
             });
+        }
+        if affinites.iter().any(|base| !result.records.iter().any(|r| r.kind == 0 && r.start == *base)) {
+            return Err(REFUS);
         }
         Ok(result)
     }

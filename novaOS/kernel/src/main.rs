@@ -163,6 +163,13 @@ fn main_thread() {
         }
         core::hint::spin_loop();
     }
+    #[cfg(all(target_arch = "x86_64", feature = "vtd-natif-q35"))]
+    if boot::scenario().starts_with(b"vtd-natif-") {
+        let resultat = hardware::physical_dma::banc_q35::executer();
+        log(format_args!("VTDM terminal {resultat:?}"));
+        hardware::physical_dma::banc_q35::nova_vtd_arret_observable();
+        hal::cpu::park_local();
+    }
     // L'observation en Ring 3 attend des tâches de l'ordonnanceur. Le LAPIC
     // doit être calibré et tous les CPU en ligne avant la première demande.
     // Garder les pages de remise Limine réservées jusqu'à l'arrêt du profil.

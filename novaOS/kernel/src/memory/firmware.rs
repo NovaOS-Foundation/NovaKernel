@@ -138,6 +138,16 @@ pub(crate) fn copy_loader_blob(address: usize, out: &mut [u8]) -> Result<()> {
     })
 }
 
+/// Sur le banc fixe uniquement, MCFG et DRHD ont une adresse attestée par la
+/// machine. Limine peut aussi décrire cette page entière comme réservée.
+#[cfg(all(target_arch = "x86_64", feature = "vtd-natif-q35"))]
+pub(crate) fn page_reservee_q35(page: u64) -> bool {
+    crate::heap::with_pages(|m| {
+        if page_authorized(m, page, |t| t == EntryType::RESERVED) { Ok(()) }
+        else { Err(Error::Reserved) }
+    }).is_ok()
+}
+
 /// Le laboratoire exige une aperture MMIO hors de toutes les régions de mémoire
 /// déclarées par Limine, y compris les entrées RESERVED et les réservations UEFI.
 #[cfg(feature = "materiel-lab")]

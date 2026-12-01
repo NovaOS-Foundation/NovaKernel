@@ -189,6 +189,8 @@ pub(super) fn install() {
     }
     #[cfg(feature = "nsh-novafs-6f1")]
     {table.0[crate::hardware::block::shared::HID_VECTOR as usize]=Gate::new(shared_hid_entry as *const () as usize, cs);}
+    #[cfg(feature="vtd-natif-q35")]
+    { table.0[crate::hardware::physical_dma::VECTEUR_ETHERNET as usize]=Gate::new(ethernet_native_entry as *const () as usize,cs); }
     table.0[0x51] = Gate::new(disk_entry as *const () as usize, cs);
     table.0[0xff] = Gate::new(spurious_master as *const () as usize, cs);
     table.0[0x27] = Gate::new(spurious_master as *const () as usize, cs);
@@ -482,3 +484,6 @@ irq_entry!(local_tick_entry, super::lapic::tick);
 irq_entry!(local_ipi_entry, super::lapic::ipi);
 
 irq_entry!(wake_entry, super::lapic::wake);
+
+#[cfg(feature="vtd-natif-q35")]
+irq_entry!(ethernet_native_entry, super::lapic::ethernet);

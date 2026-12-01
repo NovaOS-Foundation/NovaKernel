@@ -179,3 +179,36 @@ pub fn stop_ipi() {
 pub fn stop_budget() -> u64 {
     (TIMEOUT_CYCLES.load(Ordering::Acquire) / 5).max(1)
 }
+
+#[cfg(feature="vtd-natif-q35")]
+pub(crate) fn mode_irq_ethernet() -> Option<bool> {
+    if crate::smp::count()!=1 || core::arch::x86_64::__cpuid(1).edx&(1<<9)==0 {return None;}
+    let base=read_msr(0x1b);
+    crate::hal::log(format_args!("VTDM APIC base={base:x} attendu={}",smp::hardware(0)));
+    if base&0x900!=0x900 || base&!0xfff!=0xfee00000 {return None;}
+    let x2=base & (1<<10)!=0;
+    if x2 && core::arch::x86_64::__cpuid(1).ecx & (1<<21)==0 {return None;}
+    if !x2 {crate::memory::map_io(base&!0xfff,BASE as u64).ok()?;}
+    X2.store(x2,Ordering::Release);
+    let id=read(0x20);
+    if (if x2 {id} else {id>>24}) as usize!=smp::hardware(0) {return None;}
+    let svr=read(0xf0);
+    crate::hal::log(format_args!("VTDM APIC id={id:x} SVR={svr:x}"));
+    // L'IDT du noyau a déjà installé sa porte parasite à 0xff.
+    let voulu=svr|0x1ff;
+    if svr!=voulu {write(0xf0,voulu);}
+    (read(0xf0)==voulu).then_some(x2)
+}
+#[cfg(feature="vtd-natif-q35")]
+pub(crate) fn vecteur_vide() -> bool {
+    let v=u32::from(crate::hardware::physical_dma::VECTEUR_ETHERNET);
+    let o=(v as usize/32)*16;
+    (read(0x100+o)|read(0x200+o)) & (1<<(v%32)) == 0
+}
+#[cfg(feature="vtd-natif-q35")]
+pub(super) extern "C" fn ethernet() {
+    let v=u32::from(crate::hardware::physical_dma::VECTEUR_ETHERNET);
+    let isr=read(0x100+(v as usize/32)*16);
+    crate::hardware::physical_dma::signaler_ethernet(isr & (1<<(v%32))!=0);
+    write(0xb0,0);
+}

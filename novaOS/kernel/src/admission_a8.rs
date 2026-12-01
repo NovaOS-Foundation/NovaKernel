@@ -271,7 +271,7 @@ fn bilan(inv: Capture, tsc_hz: u64, ecrire: &mut impl FnMut(&str)) -> Result<(),
                 });
                 let usb = inv.fonctions.iter().zip(&c.affectations)
                     .any(|(s,u)| s.classe_pci() >> 8 == 0x0c03 && *u == unite);
-                let rmrr = c.reservations.iter().filter(|(mask,_)| mask & (1u64 << i) != 0).count();
+                let rmrr = c.reservations.iter().filter(|(mask,_)| mask.contient(i)).count();
                 ecrire(&format!("RID {:04x} DRHD {unite:x} RMRR {rmrr} USB partage {}", u16::from_be_bytes([f.bus,f.devfn]),u8::from(usb)));
             }
             if !nova_a8_identifier_pilote(elf, f.ident, f.classe) {

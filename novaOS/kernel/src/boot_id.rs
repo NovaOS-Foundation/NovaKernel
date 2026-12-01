@@ -58,6 +58,12 @@ pub(crate) fn current() -> Option<[u8; 16]> {
     EPOCH.get()
 }
 
+#[cfg(all(target_arch = "x86_64", feature = "vtd-natif-q35"))]
+pub(crate) fn nouveau_handle() -> Option<u64> {
+    let ([handle, _], _) = source()?;
+    (handle != 0).then_some(handle)
+}
+
 #[cfg(not(test))]
 pub(crate) fn init() {
     let sample = source();

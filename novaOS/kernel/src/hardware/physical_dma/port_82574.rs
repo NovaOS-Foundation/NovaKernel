@@ -1,0 +1,515 @@
+// SPDX-License-Identifier: MIT
+//! Courtier du seul 82574L remis à froid par le profil Q35. Il copie les
+//! descripteurs du pilote avant validation. Aucun pointeur utilisateur en DMA.
+use super::{Error, Result, Token, natif};
+use crate::hardware::{
+    block::io::{Region, barrier, wait},
+    pci_ports,
+};
+use crate::sched::sync::Mutex;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+const LOCAL: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
+const PAIR: [u8; 6] = [2, 0x4e, 0x56, 0, 0, 1];
+static PORT: Mutex<Option<Port>> = Mutex::new(None);
+static AUTORISE: AtomicU64 = AtomicU64::new(0);
+static PROPRIETAIRE: AtomicU64 = AtomicU64::new(0);
+static CLE: AtomicU64 = AtomicU64::new(0);
+static ATTENDUE: AtomicBool = AtomicBool::new(false);
+static INCIDENT: AtomicBool = AtomicBool::new(false);
+static IRQ: AtomicU64 = AtomicU64::new(0);
+
+/// Seul le courtier construit ce reçu : DD de chaque descripteur offert,
+/// têtes et queues égales, source masquée, BME fermé, aucune requête pendante.
+pub(super) struct Drainage(());
+#[derive(Clone, Copy)]
+struct Msix {
+    cap: usize,
+    origine: u16,
+    table: Region,
+    pba: Region,
+    n: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Etat {
+    Ferme,
+    Actif,
+    Termine,
+    Retire,
+    Incertain,
+}
+struct Port {
+    token: Token,
+    bar: Region,
+    rid: u16,
+    msi: usize,
+    pcie: usize,
+    controle: u16,
+    commande: u16,
+    msix: Option<Msix>,
+    etat: Etat,
+    negocie: bool,
+    irq_initial: u64,
+}
+fn exige(ok: bool) -> Result<()> {
+    if ok { Ok(()) } else { Err(Error::Denied) }
+}
+fn pci(rid: u16, off: usize, n: usize) -> u32 {
+    pci_ports::port(rid, off, n, None)
+}
+fn cfg(rid: u16, off: usize, n: usize, v: u32) -> Result<()> {
+    pci_ports::port(rid, off, n, Some(v));
+    exige(pci(rid, off, n) == v)
+}
+fn capacites(rid: u16) -> Result<(usize, usize, usize)> {
+    let mut visites = 0u64;
+    let mut pos = pci(rid, 0x34, 1) as usize;
+    let (mut msi, mut pcie, mut msix) = (None, None, None);
+    while pos != 0 {
+        exige((64..=252).contains(&pos) && pos % 4 == 0)?;
+        let bit = 1u64 << (pos / 4);
+        exige(visites & bit == 0)?;
+        visites |= bit;
+        match pci(rid, pos, 1) {
+            5 => {
+                exige(msi.replace(pos).is_none() && pos <= 240)?;
+            }
+            0x10 => {
+                exige(pcie.replace(pos).is_none() && pos <= 244)?;
+            }
+            0x11 => exige(
+                msix.replace(pos).is_none() && pos <= 244 && pci(rid, pos + 2, 2) & 0x8000 == 0,
+            )?,
+            _ => (),
+        }
+        pos = pci(rid, pos + 1, 1) as usize;
+    }
+    Ok((
+        msi.ok_or(Error::Denied)?,
+        pcie.ok_or(Error::Denied)?,
+        msix.ok_or(Error::Denied)?,
+    ))
+}
+fn lecture_mdic(r: Region, reg: u8) -> Result<u32> {
+    let cmd = (2 << 26) | (1 << 21) | (u32::from(reg) << 16);
+    r.w32(0x20, cmd);
+    wait(|| r.r32(0x20) & (1 << 28) != 0).map_err(|_| Error::Quarantined)?;
+    let v = r.r32(0x20);
+    exige(v & 0x0fff0000 == cmd && v & (1 << 30) == 0)?;
+    Ok(v)
+}
+
+fn phy(r: Region, reg: u8) -> Result<u16> {
+    Ok(lecture_mdic(r, reg)? as u16)
+}
+pub(crate) fn signaler(isr: bool) {
+    if isr && ATTENDUE.load(Ordering::Acquire) {
+        IRQ.fetch_add(1, Ordering::AcqRel);
+    } else {
+        INCIDENT.store(true, Ordering::Release);
+    }
+}
+pub(crate) fn titulaire(pid: u64, cle: u64) -> bool {
+    pid != 0 && AUTORISE.load(Ordering::Acquire) == pid && CLE.load(Ordering::Acquire) == cle
+}
+pub(crate) fn reconnait(pid: u64, cle: u64) -> bool {
+    pid != 0 && PROPRIETAIRE.load(Ordering::Acquire) == pid && CLE.load(Ordering::Acquire) == cle
+}
+pub(crate) fn deces(pid: u64) {
+    if pid != 0 {
+        let _ = AUTORISE.compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Relaxed);
+    }
+}
+pub(super) fn installer(
+    token: Token,
+    bar: Region,
+    rid: u16,
+    aperture_msix: Option<(Region, usize)>,
+) -> Result<u64> {
+    let mut slot = PORT.lock();
+    exige(slot.is_none() && !INCIDENT.load(Ordering::Acquire) && crate::arch::vecteur_vide())?;
+    let (msi, pcie, mx) = capacites(rid)?;
+    let msix = if let Some((aperture, indice)) = aperture_msix {
+        let t = pci(rid, mx + 4, 4);
+        let p = pci(rid, mx + 8, 4);
+        let origine = pci(rid, mx + 2, 2) as u16;
+        let n = 1 + usize::from(origine & 2047);
+        let to = (t & !7) as usize;
+        let po = (p & !7) as usize;
+        exige(
+            (t & 7) as usize == indice
+                && (p & 7) as usize == indice
+                && origine & 0x8000 == 0
+                && (to + n * 16 <= po || po + n.div_ceil(64) * 8 <= to),
+        )?;
+        let table = aperture.sub(to, n * 16).map_err(|_| Error::Geometry)?;
+        let pba = aperture
+            .sub(po, n.div_ceil(64) * 8)
+            .map_err(|_| Error::Geometry)?;
+        for i in 0..n.div_ceil(64) {
+            exige(pba.r64(i * 8) == 0)?;
+        }
+        Some(Msix {
+            cap: mx,
+            origine,
+            table,
+            pba,
+            n,
+        })
+    } else {
+        None
+    };
+    let controle = pci(rid, msi + 2, 2) as u16;
+    let commande = pci(rid, 4, 2) as u16;
+    exige(
+        controle & 0x71 == 0
+            && commande & 6 == 2
+            && pci(rid, pcie + 10, 2) & 32 == 0
+            && pci(rid, 0, 4) == 0x10d38086
+            && bar.r32(0x5400) == 0x12005452
+            && bar.r32(0x5404) == 0x80005634,
+    )?;
+    for _ in 0..2 {
+        exige((u32::from(phy(bar, 2)?) << 16 | u32::from(phy(bar, 3)?)) == 0x01410cb1)?;
+    }
+    natif::preparer(token, &[3, 3, 1, 2], 0x1000)?;
+    natif::router(
+        token,
+        Some(u32::try_from(crate::smp::hardware(0)).map_err(|_| Error::Geometry)?),
+    )?;
+    let cle = crate::boot_id::nouveau_handle().ok_or(Error::Denied)?;
+    *slot = Some(Port {
+        token,
+        bar,
+        rid,
+        msi,
+        pcie,
+        controle,
+        commande,
+        msix,
+        etat: Etat::Ferme,
+        negocie: false,
+        irq_initial: IRQ.load(Ordering::Acquire),
+    });
+    CLE.store(cle, Ordering::Relaxed);
+    PROPRIETAIRE.store(token.owner, Ordering::Release);
+    AUTORISE.store(token.owner, Ordering::Release);
+    Ok(cle)
+}
+impl Port {
+    fn masquer(&self) -> Result<()> {
+        self.bar.w32(0xd8, u32::MAX);
+        let _ = self.bar.r32(8);
+        if let Some(x) = self.msix {
+            for i in 0..x.n {
+                x.table.w32(i * 16 + 12, 1);
+                exige(x.table.r32(i * 16 + 12) & 1 == 1)?;
+            }
+            cfg(self.rid, x.cap + 2, 2, u32::from(x.origine) | 0x4000)?;
+        }
+        cfg(self.rid, self.msi + 2, 2, u32::from(self.controle))?;
+        exige(self.bar.r32(0xd0) == 0)
+    }
+    fn couper(&self) -> Result<()> {
+        let masque = self.masquer();
+        for off in [0x100, 0x400] {
+            self.bar.w32(off, self.bar.r32(off) & !2);
+        }
+        let _ = self.bar.r32(8);
+        cfg(self.rid, 4, 2, u32::from(self.commande) | 0x400)?;
+        masque?;
+        exige(self.bar.r32(0x100) & 2 == 0 && self.bar.r32(0x400) & 2 == 0)
+    }
+    fn soumettre(&mut self, w: &[u8; 128]) -> Result<()> {
+        let tx = &w[8..24];
+        let rx = &w[24..40];
+        let frame = &w[40..100];
+        exige(
+            self.etat == Etat::Ferme
+                && self.negocie
+                && w[1..8] == [0; 7]
+                && w[100..] == [0; 28]
+                && tx[..8] == 0x3000u64.to_le_bytes()
+                && tx[8..] == [60, 0, 0, 11, 0, 0, 0, 0]
+                && rx[..8] == 0x4000u64.to_le_bytes()
+                && rx[8..] == [0; 8]
+                && frame[..6] == PAIR
+                && frame[6..12] == LOCAL
+                && &frame[12..18] == b"\x88\xb5NVT1"
+                && frame[18..34] == self.token.demarrage
+                && frame[34..] == [0; 26],
+        )?;
+        let _ = phy(self.bar, 1)?;
+        let bmsr = phy(self.bar, 1)?;
+        let statut = self.bar.r32(8);
+        crate::hal::log(format_args!("VTDM lien BMSR={bmsr:x} STATUS={statut:x}"));
+        exige(bmsr & 0x24 == 0x24 && statut & 2 != 0 && !INCIDENT.load(Ordering::Acquire))?;
+        self.etat = Etat::Incertain;
+        natif::avec_buffers(self.token, true, |pages, ligne| {
+            pages[0].mem.put(0, tx);
+            pages[1].mem.put(0, rx);
+            pages[2].mem.put(0, frame);
+            for f in pages {
+                natif::publier(f, ligne);
+            }
+            cfg(self.rid, 4, 2, u32::from(self.commande) | 0x400)?;
+            self.masquer()?;
+            let _ = self.bar.r32(0xc0);
+            let adr = 0xfee00010 | ((natif::INDEX_IRQ as u32) << 5);
+            if let Some(x) = self.msix {
+                cfg(self.rid, x.cap + 2, 2, u32::from(x.origine) | 0xc000)?;
+                for (o, v) in [(0, adr), (4, 0), (8, 0)] {
+                    x.table.w32(o, v);
+                    exige(x.table.r32(o) == v)?;
+                }
+                self.bar.w32(0xe4, 0x80080808);
+                exige(self.bar.r32(0xe4) == 0x80080808)?;
+            } else {
+                cfg(self.rid, self.msi + 4, 4, adr)?;
+                let off = if self.controle & 128 != 0 {
+                    cfg(self.rid, self.msi + 8, 4, 0)?;
+                    12
+                } else {
+                    8
+                };
+                cfg(self.rid, self.msi + off, 2, 0)?;
+            }
+            for (base, adresse) in [(0x3800, 0x1000), (0x2800, 0x2000)] {
+                for (o, v) in [(0, adresse), (4, 0), (8, 128), (16, 0), (24, 0)] {
+                    self.bar.w32(base + o, v);
+                    exige(self.bar.r32(base + o) == v)?;
+                }
+            }
+            // RX étendu, FCS supprimé, filtrage unicast de l'adresse RAL/RAH.
+            self.bar.w32(
+                0x5008,
+                self.bar.r32(0x5008) | if self.msix.is_some() { 0x9000 } else { 0x8000 },
+            );
+            ATTENDUE.store(true, Ordering::Release);
+            let causes = if let Some(x) = self.msix {
+                x.table.w32(12, 0);
+                exige(x.table.r32(12) & 1 == 0)?;
+                cfg(
+                    self.rid,
+                    x.cap + 2,
+                    2,
+                    (u32::from(x.origine) & !0x4000) | 0x8000,
+                )?;
+                0x0050_0000
+            } else {
+                cfg(self.rid, self.msi + 2, 2, u32::from(self.controle) | 1)?;
+                0x81
+            };
+            self.bar.w32(0xd0, causes);
+            exige(self.bar.r32(0xd0) & causes == causes)?;
+            cfg(self.rid, 4, 2, u32::from(self.commande) | 0x404)?;
+            self.bar.w32(0x100, 0x04000002);
+            self.bar.w32(0x400, 0x400fa);
+            let _ = self.bar.r32(8);
+            barrier();
+            self.bar.w32(0x2818, 1);
+            self.bar.w32(0x3818, 1);
+            Ok(())
+        })?;
+        self.etat = Etat::Actif;
+        Ok(())
+    }
+    fn recevoir(&mut self, w: &mut [u8; 128]) -> Result<()> {
+        exige(self.etat == Etat::Actif)?;
+        self.etat = Etat::Incertain;
+        natif::avec_buffers(self.token, false, |pages, ligne| {
+            wait(|| {
+                IRQ.load(Ordering::Acquire) > self.irq_initial || INCIDENT.load(Ordering::Acquire)
+            })
+            .map_err(|_| Error::Quarantined)?;
+            wait(|| {
+                // Les tampons n'ont plus aucune écriture CPU après soumission.
+                if ligne != 0 {
+                    for i in [0, 1] {
+                        unsafe {
+                            core::arch::x86_64::_mm_clflush(pages[i].mem.base() as *const u8);
+                        }
+                    }
+                    barrier();
+                }
+                (pages[0].mem.r8(12) & 1) != 0 && (pages[1].mem.r32(8) & 3) == 3
+            })
+            .map_err(|_| Error::Quarantined)?;
+            for f in pages {
+                natif::publier(f, ligne);
+            }
+            exige(
+                !INCIDENT.load(Ordering::Acquire)
+                    && self.bar.r32(0x3810) == 1
+                    && self.bar.r32(0x2810) == 1
+                    && pages[1].mem.r16(12) == 60,
+            )?;
+            w.fill(0);
+            pages[0].mem.bytes(0, &mut w[8..24]);
+            pages[1].mem.bytes(0, &mut w[24..40]);
+            pages[3].mem.bytes(0, &mut w[40..100]);
+            exige(
+                w[40..46] == LOCAL
+                    && w[46..52] == PAIR
+                    && &w[52..58] == b"\x88\xb5NVR1"
+                    && w[58..74] == self.token.demarrage,
+            )?;
+            let cause = self.bar.r32(0xc0);
+            if let Some(x) = self.msix {
+                // Une notification MSI-X peut acquitter automatiquement sa cause.
+                // L'ISR et les deux DD constituent des preuves indépendantes.
+                exige((0..x.n.div_ceil(64)).all(|i| x.pba.r64(i * 8) == 0))?;
+            } else {
+                exige(cause & 0x81 != 0)?;
+            }
+            crate::hal::log(format_args!(
+                "VTDM 82574 DD TX/RX=1/1 octets=60/60 IRQ={} ICR={cause:x}",
+                IRQ.load(Ordering::Acquire) - self.irq_initial
+            ));
+            Ok(())
+        })?;
+        self.etat = Etat::Termine;
+        Ok(())
+    }
+    fn fermer(&mut self) -> Result<()> {
+        exige(self.etat == Etat::Termine)?;
+        self.etat = Etat::Incertain;
+        self.couper()?;
+        for b in [0x2800, 0x3800] {
+            exige(self.bar.r32(b + 16) == 1 && self.bar.r32(b + 24) == 1)?;
+        }
+        wait(|| pci(self.rid, self.pcie + 10, 2) & 32 == 0).map_err(|_| Error::Quarantined)?;
+        let _ = self.bar.r32(0xc0);
+        if let Some(x) = self.msix {
+            for i in 0..x.n.div_ceil(64) {
+                exige(x.pba.r64(i * 8) == 0)?;
+            }
+        }
+        natif::router(self.token, None)?;
+        wait(crate::arch::vecteur_vide).map_err(|_| Error::Quarantined)?;
+        ATTENDUE.store(false, Ordering::Release);
+        exige(!INCIDENT.load(Ordering::Acquire))?;
+        natif::confirme_drainage(self.token, Drainage(()))?;
+        natif::retirer_ferme(self.token)?;
+        self.etat = Etat::Retire;
+        AUTORISE.store(0, Ordering::Release);
+        // Une pénurie du témoin CPU ne peut annuler le retrait matériel achevé.
+        if super::banc_q35::qualifier_reemploi() {
+            Ok(())
+        } else {
+            Err(Error::Exhausted)
+        }
+    }
+}
+/// Stimulus fixe réservé au banc, avant publication du processus. Les deux
+/// moteurs DMA restent arrêtés. Le changement de lien synthétique emprunte
+/// la même source MSI et le même remappeur que le trafic normal.
+pub(super) fn verifier_irq_hors_session() -> Result<()> {
+    let slot = PORT.lock();
+    let p = slot.as_ref().ok_or(Error::Denied)?;
+    exige(
+        p.etat == Etat::Ferme
+            && p.msix.is_none()
+            && !ATTENDUE.load(Ordering::Acquire)
+            && !INCIDENT.load(Ordering::Acquire)
+            && p.bar.r32(0x100) & 2 == 0
+            && p.bar.r32(0x400) & 2 == 0,
+    )?;
+    AUTORISE.store(0, Ordering::Release);
+    p.masquer()?;
+    let _ = p.bar.r32(0xc0);
+    let adr = 0xfee00010 | ((natif::INDEX_IRQ as u32) << 5);
+    cfg(p.rid, p.msi + 4, 4, adr)?;
+    let off = if p.controle & 128 != 0 {
+        cfg(p.rid, p.msi + 8, 4, 0)?;
+        12
+    } else {
+        8
+    };
+    cfg(p.rid, p.msi + off, 2, 0)?;
+    cfg(p.rid, p.msi + 2, 2, u32::from(p.controle) | 1)?;
+    cfg(p.rid, 4, 2, u32::from(p.commande) | 0x404)?;
+    p.bar.w32(0xd0, 4);
+    p.bar.w32(0xc8, 4);
+    wait(|| INCIDENT.load(Ordering::Acquire)).map_err(|_| Error::Quarantined)?;
+    p.couper()?;
+    exige(p.bar.r32(0xc0) & 4 != 0 && IRQ.load(Ordering::Acquire) == p.irq_initial)?;
+    crate::hal::log(format_args!(
+        "VTDM IRQ hors session vecteur=56 cause=LSC notifications=0"
+    ));
+    Ok(())
+}
+pub(crate) fn commande(pid: u64, cle: u64, w: &mut [u8; 128]) -> Result<()> {
+    let mut slot = PORT.lock();
+    let p = slot.as_mut().ok_or(Error::Denied)?;
+    exige(titulaire(pid, cle))?;
+    let op = w[0];
+    let resultat = match op {
+        1 if p.etat == Etat::Ferme => {
+            w.fill(0);
+            w[1] = pci(p.rid, 8, 1) as u8;
+            for (o, v) in [
+                (4, pci(p.rid, 0, 4)),
+                (8, pci(p.rid, 8, 4) >> 8),
+                (12, p.bar.r32(0x5400)),
+                (16, p.bar.r32(0x5404)),
+            ] {
+                w[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            w[20..26].copy_from_slice(&PAIR);
+            for (i, reg) in [0, 4, 9].into_iter().enumerate() {
+                w[32 + i * 4..36 + i * 4].copy_from_slice(&lecture_mdic(p.bar, reg)?.to_le_bytes());
+            }
+            Ok(())
+        }
+        5 if p.etat == Etat::Ferme && !p.negocie => {
+            let bmcr = phy(p.bar, 0)?;
+            let cmd = u32::from_le_bytes(w[4..8].try_into().unwrap());
+            exige(
+                bmcr & 0xecbf == 0
+                    && bmcr & 0x1000 != 0
+                    && cmd == 0x04200000 | u32::from(bmcr | 0x1200),
+            )?;
+            p.bar.w32(0x20, cmd);
+            wait(|| p.bar.r32(0x20) & (1 << 28) != 0).map_err(|_| Error::Quarantined)?;
+            exige(p.bar.r32(0x20) & 0x4fff_ffff == cmd)?;
+            wait(|| phy(p.bar, 1).is_ok_and(|v| v & 0x24 == 0x24))
+                .map_err(|_| Error::Quarantined)?;
+            w.fill(0);
+            for off in [4, 8] {
+                w[off..off + 4].copy_from_slice(&lecture_mdic(p.bar, 1)?.to_le_bytes());
+            }
+            w[12..16].copy_from_slice(&p.bar.r32(8).to_le_bytes());
+            p.negocie = true;
+            Ok(())
+        }
+        2 => p.soumettre(w),
+        3 => p.recevoir(w),
+        4 => p.fermer(),
+        _ => Err(Error::Denied),
+    };
+    crate::hal::log(format_args!(
+        "VTDM port pid={pid} op={op} resultat={resultat:?}"
+    ));
+    resultat
+}
+pub(super) fn terminer() -> bool {
+    let mut slot = PORT.lock();
+    AUTORISE.store(0, Ordering::Release);
+    let Some(p) = slot.as_mut() else {
+        return false;
+    };
+    if p.etat == Etat::Retire {
+        return !INCIDENT.load(Ordering::Acquire);
+    }
+    let coupe = p.couper().is_ok();
+    ATTENDUE.store(false, Ordering::Release);
+    natif::quarantaine(p.token);
+    let purge = coupe
+        && natif::couper_irq_quarantaine(p.token).is_ok()
+        && wait(crate::arch::vecteur_vide).is_ok();
+    crate::hal::log(format_args!(
+        "VTDM quarantaine masque={coupe} IEC={purge} restitution=0"
+    ));
+    false
+}

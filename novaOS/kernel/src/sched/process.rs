@@ -242,15 +242,15 @@ fn publish_image(
     app: u64,
     member: Option<Instance>,
 ) -> Result<Child, Error> {
-    publish_image_numerote(space, wait_on, app, member, #[cfg(all(feature="gestionnaire-4f", feature="net-q35-duo"))] None)
+    publish_image_numerote(space, wait_on, app, member, #[cfg(any(all(feature="gestionnaire-4f", feature="net-q35-duo"),feature="vtd-natif-q35"))] None)
 }
 
 // Numéro consommé sous le verrou de la table. Ce jeton privé et non copiable
 // lie le bail du NIC à la future publication. Son abandon laisse un numéro libre
 // de tout processus, sans permettre sa réutilisation.
-#[cfg(all(feature="gestionnaire-4f", feature="net-q35-duo"))]
+#[cfg(any(all(feature="gestionnaire-4f", feature="net-q35-duo"),feature="vtd-natif-q35"))]
 struct NumeroReserve(u64);
-#[cfg(all(feature="gestionnaire-4f", feature="net-q35-duo"))]
+#[cfg(any(all(feature="gestionnaire-4f", feature="net-q35-duo"),feature="vtd-natif-q35"))]
 impl NumeroReserve {
     fn reserver() -> Option<Self> {
         with(|s| {
@@ -263,7 +263,7 @@ impl NumeroReserve {
 
 fn publish_image_numerote(
     space: UserSpace, wait_on: Option<Child>, app: u64, member: Option<Instance>,
-    #[cfg(all(feature="gestionnaire-4f", feature="net-q35-duo"))] titulaire: Option<NumeroReserve>,
+    #[cfg(any(all(feature="gestionnaire-4f", feature="net-q35-duo"),feature="vtd-natif-q35"))] titulaire: Option<NumeroReserve>,
 ) -> Result<Child, Error> {
     reap();
     let Some((slot, proc_slot)) = with(|s| {
@@ -304,9 +304,9 @@ fn publish_image_numerote(
         right
     });
     Ok(with(|s| {
-        #[cfg(all(feature="gestionnaire-4f", feature="net-q35-duo"))]
+        #[cfg(any(all(feature="gestionnaire-4f", feature="net-q35-duo"),feature="vtd-natif-q35"))]
         let reserve = titulaire.map(|n| n.0);
-        #[cfg(not(all(feature="gestionnaire-4f", feature="net-q35-duo")))]
+        #[cfg(not(any(all(feature="gestionnaire-4f", feature="net-q35-duo"),feature="vtd-natif-q35")))]
         let reserve: Option<u64> = None;
         let number = reserve.unwrap_or_else(|| {
             s.processes.serial = s.processes.serial.checked_add(1)
@@ -403,6 +403,8 @@ pub(crate) fn finish(result: Outcome, pc: u64, level: &'static str) -> ! {
 // Seuls les processus d’une même incarnation sont concernés. La garde empêche
 // toute admission entre l’arrêt du principal et le retrait des droits.
 fn stop_process(s: &mut Core, pid: Pid, result: Outcome, entered: u64) {
+    #[cfg(all(target_arch="x86_64",feature="vtd-natif-q35"))]
+    crate::hardware::physical_dma::deces_ethernet(pid.number);
     let p = s.processes.get(pid);
     let key = p.instance;
     if p.principal {
@@ -532,6 +534,27 @@ pub(crate) fn device_manager(inventory: &[u8]) -> bool {
             false
         }
     }
+}
+
+/// Le processus publié consomme le numéro déjà attribué à sa capacité.
+#[cfg(all(target_arch="x86_64", feature="vtd-natif-q35"))]
+pub(crate) fn executer_pilote_vtd(
+    installer: impl FnOnce(u64)->core::result::Result<u64,&'static str>
+) -> core::result::Result<u64,&'static str> {
+    let numero=NumeroReserve::reserver().ok_or("numero de processus")?;
+    let key=installer(numero.0)?;
+    let mut cfg=[0u8;40];
+    cfg[..8].copy_from_slice(b"NVTD8257");
+    cfg[8..16].copy_from_slice(&key.to_le_bytes());
+    cfg[16..32].copy_from_slice(&crate::boot_id::current().ok_or("epoque")?);
+    cfg[32..].copy_from_slice(&u64::from(crate::boot::scenario()==b"vtd-natif-piloteperdu").to_le_bytes());
+    let espace=heap::with_pages(|m| UserSpace::new(m,include_bytes!(concat!(env!("OUT_DIR"),"/82574-natif.elf")),&cfg,None))
+        .map_err(|_|"espace Ring 3")?;
+    let child={
+        let _g=Guard::new();
+        publish_image_numerote(espace,None,iw::SYSTEM,None,Some(numero)).map_err(|_|"publication Ring 3")?
+    };
+    match child.join() { Outcome::Exit(v)=>Ok(v), Outcome::Fault(_)=>Err("faute Ring 3") }
 }
 
 /// Exécute une image utilisateur du profil passif, sans création d'un handle matériel.

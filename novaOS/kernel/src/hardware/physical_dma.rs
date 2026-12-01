@@ -1,8 +1,14 @@
-//! Contrat interne préparatoire pour un backend physique Intel VT-d, AMD-Vi ou Arm SMMU.
-//! Aucun backend physique n'est enregistré. La table persistante appartient au superviseur.
-//! Les futurs appels devront être sérialisés, y compris retrait et mort du propriétaire.
-//! Les domaines VirtIO et Q35 qualifiés ont leur propre chemin dans block/ownership.rs.
+//! Domaines DMA privés du noyau. Le fournisseur VT-d ne peut délivrer un bail
+//! que sur une unité dont la racine et les cadres sont sous sa garde.
 
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+#[path = "physical_dma/natif.rs"]
+pub(crate) mod natif;
+#[cfg(all(target_os = "none", target_arch = "x86_64", feature = "vtd-natif-q35"))]
+#[path = "physical_dma/banc_q35.rs"]
+pub(crate) mod banc_q35;
+#[cfg(all(target_os="none",target_arch="x86_64",feature="vtd-natif-q35"))]
+mod port_82574;
 #[path = "physical_dma/interruptions.rs"]
 pub(crate) mod interruptions;
 #[cfg(any(test, all(target_arch = "x86_64", feature = "live-admission-a8")))]
@@ -16,7 +22,7 @@ pub(crate) mod tables;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Group {
-    pub unit: u32,
+    pub unit: u64,
     /// Identifie tout le groupe d'isolation, alias et fonctions inséparables inclus.
     pub group: u32,
 }
@@ -47,10 +53,12 @@ pub(crate) enum Error {
 
 type Result<T> = core::result::Result<T, Error>;
 
-/// Chemin de production de la phase 2. Une identité PCI, DMAR, IVRS ou IORT ne
-/// fournit pas l'attestation nécessaire à la création d'un domaine physique.
-pub(crate) fn physical_domain(_group: Group, _owner: u64) -> Result<Token> {
-    Err(Error::Denied)
+/// Réserve un domaine fermé. La création du bail ne démasque aucune source.
+pub(crate) fn physical_domain(group: Group, owner: u64) -> Result<Token> {
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    { natif::ouvrir(group, owner) }
+    #[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
+    { let _ = (group, owner); Err(Error::Denied) }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -334,3 +342,8 @@ mod tests;
 pub(crate) fn motif_physique() -> &'static str {
     "Activation refusee : domaine, IRQ, PHY et drainage non prouves"
 }
+
+#[cfg(all(target_os="none",target_arch="x86_64",feature="vtd-natif-q35"))]
+pub(crate) use port_82574::{signaler as signaler_ethernet, deces as deces_ethernet, titulaire as titulaire_ethernet, reconnait as reconnait_ethernet, commande as commande_ethernet};
+#[cfg(all(target_os="none",target_arch="x86_64",feature="vtd-natif-q35"))]
+pub(crate) const VECTEUR_ETHERNET:u8=natif::VECTEUR;

@@ -19,6 +19,32 @@ const U1: u64 = 0x120000;
 const U2: u64 = 0x340000;
 const Z: u64 = 0x800000;
 
+#[test]
+fn remise_froide_isole_le_seul_demandeur_sur_son_unite() {
+    let fs=fonctions();
+    let avec_ir=|lignes:&[Vec<u8>]| {let mut t=table(lignes);t[37]=1;checksum(&mut t);t};
+    let propre=avec_ir(&[explicite(),defaut()]);
+    let inv=Inventaire::decouvrir(&[&propre], &fs).unwrap();
+    assert_eq!(inv.unite_froide_singleton(NIC, true),Ok((U2,48)));
+    assert_eq!(inv.unite_froide_singleton(SATA, false),Err(Refus::Role));
+    let avec_rmrr=avec_ir(&[explicite(),defaut(),record(1,0,9,Z,Some(Z+4095),&scope(1,0,&[[12,0]]))]);
+    let inv=Inventaire::decouvrir(&[&avec_rmrr], &fs).unwrap();
+    assert_eq!(inv.unite_froide_singleton(NIC, false),Err(Refus::Reservation));
+    let commune=avec_ir(&[defaut()]);
+    let inv=Inventaire::decouvrir(&[&commune], &fs).unwrap();
+    assert!(inv.unite_froide_singleton(NIC, false).is_err());
+    let mut fs=vec![pci(NIC,0x020000),pci(ALIAS,0xff0000)];
+    fs[1].titulaire=Some(NIC);
+    let inv=Inventaire::decouvrir(&[&commune], &fs).unwrap();
+    assert_eq!(inv.unite_froide_singleton(NIC, false),Err(Refus::Alias));
+    for (flags,x2) in [(0,false),(0,true),(3,true)] {
+        let mut t=propre.clone();t[37]=flags;checksum(&mut t);
+        let fs=fonctions();
+        let inv=Inventaire::decouvrir(&[&t],&fs).unwrap();
+        assert_eq!(inv.unite_froide_singleton(NIC,x2),Err(Refus::Unite));
+    }
+}
+
 fn pci(a: Adresse, classe: u32) -> Fonction {
     Fonction {
         adresse: a,
@@ -322,7 +348,7 @@ fn limites_entete_tables_et_structures_inconnues() {
     assert_eq!(refus(&b, &f), Refus::Portee);
     let b = vec![0; 16385];
     assert_eq!(refus(&b, &f), Refus::Table);
-    assert_eq!(refus(&t, &vec![f[0]; 65]), Refus::Limite);
+    assert_eq!(refus(&t, &vec![f[0]; 65]), Refus::Portee);
 }
 #[test]
 fn rmrr_appliquee_a_un_alias_et_a_son_titulaire() {
@@ -578,7 +604,9 @@ fn portee_irq_et_fonction_pci_peuvent_partager_un_rid_declaratif() {
     assert_eq!(c.sources_irq, [SourceInterruption {
         adresse: NIC, pci_visible: true, type_portee: 4, numero: 0, unite: U1,
     }]);
-    assert_eq!(refus(&t, &f), Refus::Ambigu);
+    assert!(Inventaire::decouvrir(&[&t], &f).is_ok());
+    let meme_unite = table(&[record(0, 1, 9, U2, None, &source)]);
+    assert_eq!(refus(&meme_unite, &f), Refus::Ambigu);
     scopes.extend(source);
     let doublon = table(&[record(0, 0, 9, U1, None, &scopes), defaut()]);
     assert_eq!(decrire(&doublon, &f).err(), Some(Refus::Ambigu));
@@ -591,7 +619,7 @@ fn revision_deux_decrit_seulement_les_structures_connues() {
     t[8] = 2;
     checksum(&mut t);
     assert_eq!(decrire(&t, &f).unwrap().affectations[3], U2);
-    assert_eq!(refus(&t, &f), Refus::Table);
+    assert!(Inventaire::decouvrir(&[&t], &f).is_ok());
     t[9] ^= 1;
     assert!(decrire(&t, &f).is_err());
     t[8] = 3;
@@ -614,7 +642,12 @@ fn affinite_numa_intercalee_ne_confere_pas_de_bail() {
     assert_eq!(descriptor.drhd, [(9, U1, false), (9, U2, true)]);
     assert_eq!(descriptor.autres, 1);
     assert_eq!(decrire(&t, &f).unwrap().affectations[3], U2);
-    assert_eq!(refus(&t, &f), Refus::Portee);
+    assert!(Inventaire::decouvrir(&[&t], &f).is_ok());
+    let duplicate = table(&[explicite(), rhsa.clone(), rhsa.clone(), defaut()]);
+    assert!(Inventaire::decouvrir(&[&duplicate], &f).is_err());
+    let mut orpheline = rhsa.clone();
+    orpheline[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+    assert!(Inventaire::decouvrir(&[&table(&[explicite(), orpheline, defaut()])], &f).is_err());
     let offset = 48 + explicite().len() + rhsa.len();
     let unknown = [9, 0, 4, 0].to_vec();
     let mut pos = Position::Entete;
@@ -649,4 +682,17 @@ fn affinite_numa_intercalee_ne_confere_pas_de_bail() {
     duplicate.push(f[0]);
     assert!(decrire_localise(&table(&[defaut()]), &duplicate, &mut pos).is_err());
     assert_eq!(pos, Position::Pci(PONT));
+}
+
+#[test]
+fn rmrr_et_drhd_au_dela_du_premier_mot() {
+    let fs: Vec<_> = (0..130).map(|rid| pci(Adresse {segment: 9, rid}, 0xff0000)).collect();
+    let derniere = scope(1, 0, &[[16, 1]]);
+    let t = table(&[record(0, 0, 9, U1, None, &derniere),
+        record(1, 0, 9, Z, Some(Z + 4095), &derniere), defaut()]);
+    let inv = Inventaire::decouvrir(&[&t], &fs).unwrap();
+    assert_eq!(inv.unite(fs[129].adresse), Ok(U1));
+    let masque = &inv.reservations[0].0;
+    for i in 0..=130 { assert_eq!(masque.contient(i), i == 129); }
+    assert_eq!(Inventaire::decouvrir_avec_budget(&[&t], &fs, 1).err(), Some(Refus::Limite));
 }
