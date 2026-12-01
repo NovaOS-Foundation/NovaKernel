@@ -106,10 +106,6 @@ fn main_thread() {
     #[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
     live_video::jalon(live_video::ORDONNANCEUR);
     smp_stage!(Bsp);
-    #[cfg(all(target_arch = "x86_64", feature = "live-admission-a8"))]
-    if boot::scenario() == b"smp-test" {
-        admission_a8::executer();
-    }
     boot_id::init();
     // Le diagnostic capture les tables tant que le chargeur les possède, sur le BSP seul.
     #[cfg(all(target_arch = "x86_64", feature = "net-q35-lab"))]
@@ -144,6 +140,8 @@ fn main_thread() {
         };
         (mode, admission)
     });
+    #[cfg(all(target_arch = "x86_64", feature = "live-admission-a8"))]
+    let admission = (boot::scenario() == b"smp-test").then(admission_a8::capturer);
     smp_stage!(Launch);
     crate::smp::launch();
     smp_stage!(Online);
@@ -164,6 +162,13 @@ fn main_thread() {
             smp::shutdown("amorcage", format_args!("secondaire sans acquittement"));
         }
         core::hint::spin_loop();
+    }
+    // L'observation en Ring 3 attend des tâches de l'ordonnanceur. Le LAPIC
+    // doit être calibré et tous les CPU en ligne avant la première demande.
+    // Garder les pages de remise Limine réservées jusqu'à l'arrêt du profil.
+    #[cfg(all(target_arch = "x86_64", feature = "live-admission-a8"))]
+    if let Some(capture) = admission {
+        admission_a8::executer(capture);
     }
     smp_stage!(Handoff);
     let (args, screen) = boot::handoff();

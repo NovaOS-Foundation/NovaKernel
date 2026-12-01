@@ -2,7 +2,7 @@
 //! Profil passif. Les cadres du chargeur restent réservés jusqu'à l'arrêt.
 use crate::{
     boot,
-    console::Console,
+    console::Rapport,
     hal,
     hardware::{acpi, physical_dma},
     memory::firmware,
@@ -43,25 +43,27 @@ fn observer(ident: u32, classe: u32, typ: u64, digests: &[u64; 8]) -> Result<u64
     }
     Ok(code & 0xff)
 }
-fn bilan(ecrire: &mut impl FnMut(&str)) -> Result<(), &'static str> {
+pub(super) struct Capture {
+    secure: bool,
+    modele: alloc::string::String,
+    fonctions: Vec<rapport::Fonction>,
+    ram: u64,
+    unites: Option<novaos_vtd_multi::CouvertureDeclaree>,
+    dmar_vue: bool,
+    ioapic: bool,
+    hpet: bool,
+    ticks_avant_apic: u64,
+    ticks_capture: u64,
+    cycles_capture: u64,
+}
+
+// Le mappeur firmware temporaire est exclusivement utilisable sur le BSP.
+// Aucune référence aux pages Limine/ACPI ne traverse cette frontière.
+pub(super) fn capturer() -> Result<Capture, &'static str> {
+    let debut = hal::timer::counter();
+    let ticks = crate::sched::ticks();
     let page = boot::inventaire_a8().ok_or("remise chargeur inaccessible")?;
     let inv = rapport::lire(&page)?;
-    ecrire(if inv.secure {
-        "Secure Boot actif | origine USB UEFI | profil STANDARD"
-    } else {
-        "Secure Boot inactif | origine USB UEFI | confiance reduite"
-    });
-    ecrire(&format!(
-        "Modele SMBIOS : {}",
-        inv.modele.unwrap_or("indetermine")
-    ));
-    let (nom, sig) = cpu();
-    let nom = core::str::from_utf8(&nom)
-        .ok()
-        .map(|s| s.trim_matches([' ', '\0']))
-        .filter(|s| !s.is_empty() && s.bytes().all(|c| (32..=126).contains(&c)))
-        .unwrap_or("inconnu");
-    ecrire(&format!("CPU {nom} [{sig:08x}]"));
     use limine::memory_map::EntryType;
     let mem = boot::memory()?
         .entries
@@ -69,10 +71,6 @@ fn bilan(ecrire: &mut impl FnMut(&str)) -> Result<(), &'static str> {
         .filter(|e| e.entry_type == EntryType::USABLE)
         .try_fold(0u64, |a, e| a.checked_add(e.length))
         .ok_or("taille RAM")?;
-    ecrire(&format!(
-        "RAM utilisable (carte Limine) : {} Mio",
-        mem >> 20
-    ));
     let fs: Vec<_> = inv
         .fonctions
         .iter()
@@ -82,7 +80,7 @@ fn bilan(ecrire: &mut impl FnMut(&str)) -> Result<(), &'static str> {
                 rid: u16::from_be_bytes([f.bus, f.devfn]),
             },
             titulaire: None,
-            classe: f.classe >> 8,
+            classe: f.classe_pci(),
             pont: f.pont,
         })
         .collect();
@@ -115,12 +113,54 @@ fn bilan(ecrire: &mut impl FnMut(&str)) -> Result<(), &'static str> {
         },
     )
     .map_err(|_| "inventaire ACPI invalide")?;
-    ecrire(&match &unites {
+    let fin = crate::sched::ticks();
+    Ok(Capture {
+        secure: inv.secure,
+        modele: inv.modele.unwrap_or("indetermine").into(),
+        fonctions: inv.fonctions,
+        ram: mem,
+        unites,
+        dmar_vue,
+        ioapic,
+        hpet: infos.tables.contains(b"HPET"),
+        ticks_avant_apic: fin,
+        ticks_capture: fin.wrapping_sub(ticks),
+        cycles_capture: hal::timer::counter().wrapping_sub(debut),
+    })
+}
+
+fn bilan(inv: Capture, tsc_hz: u64, ecrire: &mut impl FnMut(&str)) -> Result<(), &'static str> {
+    let mem = inv.ram;
+    let duree = (u128::from(inv.cycles_capture) * 1_000_000)
+        .checked_div(u128::from(tsc_hz))
+        .ok_or("frequence TSC indisponible")?;
+    ecrire(&format!(
+        "Avant APIC : ticks {} | capture {} ticks en {duree} us",
+        inv.ticks_avant_apic, inv.ticks_capture
+    ));
+    ecrire(if inv.secure {
+        "Secure Boot actif | origine USB UEFI | profil STANDARD"
+    } else {
+        "Secure Boot inactif | origine USB UEFI | confiance reduite"
+    });
+    ecrire(&format!("Modele SMBIOS : {}", inv.modele));
+    let (nom, sig) = cpu();
+    let nom = core::str::from_utf8(&nom)
+        .ok()
+        .map(|s| s.trim_matches([' ', '\0']))
+        .filter(|s| !s.is_empty() && s.bytes().all(|c| (32..=126).contains(&c)))
+        .unwrap_or("inconnu");
+    ecrire(&format!("CPU {nom} [{sig:08x}]"));
+    ecrire(&format!(
+        "RAM utilisable (carte Limine) : {} Mio",
+        mem >> 20
+    ));
+    ecrire(&match &inv.unites {
         Some(c) => format!(
             "VT-d : {} DRHD declares | droits effectifs inconnus",
             c.unites.len()
         ),
-        None if dmar_vue => "VT-d : attribution indeterminee".into(),
+        None if inv.dmar_vue => "VT-d : attribution indeterminee".into(),
         None => "VT-d : DMAR absente".into(),
     });
     // Les mêmes tranches .rodata sont ensuite chargées sans réouverture du média.
@@ -154,12 +194,13 @@ fn bilan(ecrire: &mut impl FnMut(&str)) -> Result<(), &'static str> {
         );
         ecrire(&etiquette);
         if let Some(elf) = image {
-            if let Some(c) = &unites {
+            if let Some(c) = &inv.unites {
                 let unite = c.affectations[i];
-                let partage = fs
+                let partage = inv
+                    .fonctions
                     .iter()
                     .zip(&c.affectations)
-                    .any(|(s, u)| s.classe >> 16 == 1 && *u == unite);
+                    .any(|(s, u)| s.est_stockage() && *u == unite);
                 ecrire(if partage {
                     "VT-d : unite candidate partagee avec le stockage"
                 } else {
@@ -172,10 +213,7 @@ fn bilan(ecrire: &mut impl FnMut(&str)) -> Result<(), &'static str> {
             pilotes += 1;
         }
     }
-    for (present, typ, nom) in [
-        (ioapic, 1, "IOAPIC"),
-        (infos.tables.contains(b"HPET"), 2, "HPET"),
-    ] {
+    for (present, typ, nom) in [(inv.ioapic, 1, "IOAPIC"), (inv.hpet, 2, "HPET")] {
         if present {
             let etat = match observer(0, 0, typ, &digests)? {
                 plan::AUCUN => "aucun",
@@ -191,7 +229,7 @@ fn bilan(ecrire: &mut impl FnMut(&str)) -> Result<(), &'static str> {
     ));
     ecrire(&format!(
         "{} | CPU {sig:08x} | {} Mio | Secure Boot {}",
-        inv.modele.unwrap_or("Modele indetermine"),
+        inv.modele,
         mem >> 20,
         if inv.secure { "actif" } else { "inactif" }
     ));
@@ -211,24 +249,62 @@ fn nova_a8_identifier_pilote(elf: &'static [u8], ident: u32, classe: u32) -> boo
     process::observer_pci(elf, &[plan::REQUETE, ident.into(), classe.into(), 0]) == Some(0)
 }
 
-pub(super) fn executer() -> ! {
-    let mut console = crate::live_video::prendre_surface().and_then(|s| Console::new(s, 0).ok());
-    let visible = console.is_some();
-    let mut dire = |s: &str| {
-        hal::log(format_args!("A8 {s}"));
-        if let Some(c) = &mut console {
-            c.rapport(s);
-        }
+fn afficher(console: &mut Option<Rapport>, texte: &str) {
+    hal::log(format_args!("A8 {texte}"));
+    if let Some(c) = console {
+        c.line(texte);
+    }
+}
+
+pub(super) fn executer(capture: Result<Capture, &'static str>) -> ! {
+    use core::sync::atomic::Ordering;
+    let online = crate::smp::ONLINE.load(Ordering::Acquire);
+    let cpu = crate::smp::count();
+    let cal = crate::arch::releve_journal();
+    let mut console = crate::live_video::prendre_surface().and_then(Rapport::new);
+    let minuterie = match cal[0] {
+        1 => "xAPIC",
+        2 => "x2APIC",
+        _ => "inconnu",
     };
-    let resultat = if visible {
-        bilan(&mut dire)
+    afficher(
+        &mut console,
+        &format!(
+            "CPU en ligne {online:04x} / {cpu} | {minuterie} etape {} erreur {} IRQ {}",
+            cal[3], cal[4], cal[15]
+        ),
+    );
+    let pret = online == (1u64 << cpu) - 1 && cal[3] == 5 && cal[4] == 0 && cal[15] >= 2;
+    if !pret {
+        afficher(
+            &mut console,
+            "REFUS horloge ou CPU avant Ring 3 | arret local",
+        );
+        crate::smp::shutdown("admission", format_args!("condition Ring 3 absente"));
+    }
+    let mut resultat = if console.is_some() {
+        capture.and_then(|inv| bilan(inv, cal[11], &mut |s| afficher(&mut console, s)))
     } else {
         Err("framebuffer indisponible")
     };
-    match resultat {
-        Ok(()) => dire("VERDICT PASSIF OK | arret local | A8 ferme"),
-        Err(m) => dire(&format!("REFUS {m} | arret local")),
+    crate::smp_stage!(Park);
+    crate::smp::request_park();
+    let debut = hal::timer::counter();
+    while crate::smp::ONLINE.load(Ordering::Acquire) != 1 {
+        if hal::timer::counter().wrapping_sub(debut) >= crate::arch::stop_budget() {
+            afficher(&mut console, "REFUS arret secondaire sans acquittement");
+            crate::smp::shutdown("admission", format_args!("stationnement incomplet"));
+        }
+        crate::sched::yield_now();
     }
+    let ok = "VERDICT PASSIF OK | arret local | A8 ferme";
+    if resultat.is_ok() && !console.as_ref().is_some_and(|c| c.fits(ok)) {
+        resultat = Err("rapport trop grand pour la surface");
+    }
+    crate::smp_stage!(Complete);
+    let terminal = resultat.err().map(|m| format!("REFUS {m} | arret local"));
+    let texte = terminal.as_deref().unwrap_or(ok);
+    afficher(&mut console, texte);
     nova_a8_terminal()
 }
 #[inline(never)]

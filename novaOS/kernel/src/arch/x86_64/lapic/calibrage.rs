@@ -38,7 +38,7 @@ static NOVA6B1_IRQ: AtomicU64 = AtomicU64::new(0);
 static LOCAL: AtomicBool = AtomicBool::new(false);
 static TSC_HZ: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(feature = "live-logs-6c-qemu")]
+#[cfg(any(feature = "live-logs-6c-qemu", feature = "live-admission-a8"))]
 pub(crate) fn releve_journal() -> [u64; 18] {
     core::array::from_fn(|i| NOVA6B1_CAL[i].load(Ordering::Acquire))
 }

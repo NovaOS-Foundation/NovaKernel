@@ -2,7 +2,7 @@ pub(crate) mod context;
 mod interrupts;
 pub(crate) mod keyboard;
 mod lapic;
-#[cfg(feature = "live-logs-6c-qemu")]
+#[cfg(any(feature = "live-logs-6c-qemu", feature = "live-admission-a8"))]
 pub(crate) use lapic::releve_journal;
 #[cfg(feature = "live-apic-6b1")]
 pub(crate) use lapic::prepare as prepare_boot_timer;

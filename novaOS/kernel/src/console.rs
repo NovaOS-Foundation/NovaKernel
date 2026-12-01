@@ -5,6 +5,79 @@ const PROMPT: &str = "nova> ";
 const CELL: usize = 16;
 const ROW: usize = 20;
 
+/// Rapport passif sans clavier. Un seul propriétaire du framebuffer. Toutes
+/// les lignes sont retenues pour pouvoir recomposer l'écran en petits glyphes.
+#[cfg(feature = "live-admission-a8")]
+pub(crate) struct Rapport {
+    screen: Screen,
+    lines: alloc::vec::Vec<alloc::string::String>,
+    scale: usize,
+    row: usize,
+    paper: u32,
+    ink: u32,
+}
+
+#[cfg(feature = "live-admission-a8")]
+impl Rapport {
+    pub(crate) fn new(mut screen: Screen) -> Option<Self> {
+        if screen.width < 24 || screen.height < 18 { return None; }
+        let paper = screen.rgb(16, 24, 39);
+        let ink = screen.rgb(232, 241, 251);
+        screen.fill(0, 0, screen.width, screen.height, paper);
+        let scale = if screen.width >= 48 && screen.height >= 36 { 2 } else { 1 };
+        Some(Self { screen, lines: alloc::vec::Vec::new(), scale, row: 0, paper, ink })
+    }
+
+    fn dimensions(&self) -> (usize, usize) {
+        (self.screen.width / (8 * self.scale) - 2,
+         (self.screen.height - 8 * self.scale) / (10 * self.scale))
+    }
+
+    fn draw_line(&mut self, index: usize) {
+        let (cols, rows) = self.dimensions();
+        let s = self.scale;
+        for slice in self.lines[index].as_bytes().chunks(cols) {
+            if self.row == rows {
+                self.screen.scroll_up(8*s, 8*s + rows*10*s, 10*s);
+                self.row -= 1;
+            }
+            let y = 8*s + self.row*10*s;
+            self.screen.fill(0, y, self.screen.width, 10*s, self.paper);
+            for (col, &ch) in slice.iter().enumerate() {
+                for (j, bits) in glyph(char::from(ch)).into_iter().enumerate() {
+                    for i in 0..8 {
+                        if bits & (1 << i) != 0 {
+                            self.screen.fill((8*(col+1)+i)*s, y+j*s, s, s, self.ink);
+                        }
+                    }
+                }
+            }
+            self.row += 1;
+        }
+    }
+
+    pub(crate) fn fits(&self, last: &str) -> bool {
+        let cols = self.screen.width / 8 - 2;
+        let rows = (self.screen.height - 8) / 10;
+        self.lines.iter().map(|s| s.len().div_ceil(cols)).chain(
+            core::iter::once(last.len().div_ceil(cols))).try_fold(
+                0usize, usize::checked_add).is_some_and(|total| total <= rows)
+    }
+
+    pub(crate) fn line(&mut self, text: &str) {
+        self.lines.push(text.into());
+        let (cols, rows) = self.dimensions();
+        if self.scale == 2 && text.len().div_ceil(cols) > rows - self.row {
+            self.scale = 1;
+            self.row = 0;
+            self.screen.fill(0, 0, self.screen.width, self.screen.height, self.paper);
+            for i in 0..self.lines.len() { self.draw_line(i); }
+        } else {
+            self.draw_line(self.lines.len()-1);
+        }
+    }
+}
+
 fn glyph(ch: char) -> [u8; 8] {
     match ch {
         ' '..='~' => BASIC_LEGACY[ch as usize],
@@ -52,17 +125,6 @@ impl Console {
                         .fill(x + 2 * bit, self.y + 2 * row, 2, 2, self.ink);
                 }
             }
-        }
-    }
-
-    #[cfg(feature = "live-admission-a8")]
-    pub(crate) fn rapport(&mut self, texte: &str) {
-        for groupe in texte.as_bytes().chunks(self.columns) {
-            self.screen.fill(0, self.y, self.screen.width, ROW, self.paper);
-            for (i, &b) in groupe.iter().enumerate() {
-                self.draw(i, if b.is_ascii_graphic() { char::from(b) } else { ' ' });
-            }
-            self.newline();
         }
     }
 
