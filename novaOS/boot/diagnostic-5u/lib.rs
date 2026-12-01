@@ -84,6 +84,7 @@ pub struct Inventaire<'a> {
     affectation: [u64; MAX_FONCTIONS],
     reservations: Vec<(u64, Plage)>,
     bits: u8,
+    sources_irq: Vec<SourceInterruption>,
 }
 
 fn valider_fonctions(fs: &[Fonction], position: &mut Position) -> Resultat<()> {
@@ -133,7 +134,12 @@ fn valider_fonctions(fs: &[Fonction], position: &mut Position) -> Resultat<()> {
 }
 
 // Les bornes du chemin PCI sont déjà validées par le décodeur 5I.
-fn portee(sc: &[u8], segment: u16, fs: &[Fonction], speciaux: &mut Vec<Adresse>) -> Resultat<u64> {
+enum Cible {
+    Dma(u64),
+    Interruption(Adresse, bool),
+}
+
+fn portee(sc: &[u8], segment: u16, fs: &[Fonction]) -> Resultat<Cible> {
     let mut bus = sc[5];
     let mut chemin = sc[6..].chunks_exact(2).peekable();
     while let Some(df) = chemin.next() {
@@ -143,25 +149,21 @@ fn portee(sc: &[u8], segment: u16, fs: &[Fonction], speciaux: &mut Vec<Adresse>)
         };
         let index = fs.iter().position(|f| f.adresse == adresse);
         if chemin.peek().is_none() && matches!(sc[0], 3 | 4) {
-            if index.is_some() || speciaux.contains(&adresse) {
-                return Err(Refus::Ambigu);
-            }
-            ajouter(speciaux, adresse)?;
-            return Ok(0);
+            return Ok(Cible::Interruption(adresse, index.is_some()));
         }
         let i = index.ok_or(Refus::Portee)?;
         if chemin.peek().is_some() {
             bus = fs[i].pont.ok_or(Refus::Portee)?.0;
         } else {
             return match (sc[0], fs[i].pont) {
-                (1, None) => Ok(1u64 << i),
-                (2, Some((s, e))) => Ok(fs.iter().enumerate().fold(1u64 << i, |mask, (j, f)| {
+                (1, None) => Ok(Cible::Dma(1u64 << i)),
+                (2, Some((s, e))) => Ok(Cible::Dma(fs.iter().enumerate().fold(1u64 << i, |mask, (j, f)| {
                     if f.adresse.segment == segment && (s..=e).contains(&f.adresse.pci().bus) {
                         mask | (1u64 << j)
                     } else {
                         mask
                     }
-                })),
+                }))),
                 _ => Err(Refus::Portee),
             };
         }
@@ -192,7 +194,7 @@ impl<'a> Inventaire<'a> {
         if !(48..=16384).contains(&t.len())
             || &t[..4] != b"DMAR"
             || u32::from_le_bytes(t[4..8].try_into().unwrap()) as usize != t.len()
-            || t[8] != 1
+            || !(t[8] == 1 || (passif && t[8] == 2))
             || !(31..=63).contains(&t[36])
             || t[37] & !7 != 0
             || t[38..48] != [0; 10]
@@ -216,9 +218,9 @@ impl<'a> Inventaire<'a> {
             unites: Vec::new(),
             reservations: Vec::new(),
             bits: t[36] + 1,
+            sources_irq: Vec::new(),
         };
         let mut defauts = Vec::new();
-        let mut speciaux = Vec::new();
         for r in d.records {
             let offset = r.offset;
             *pos = Position::Structure { offset, genre: r.kind, portee: None };
@@ -239,7 +241,19 @@ impl<'a> Inventaire<'a> {
                 {
                     return Err(Refus::Portee);
                 }
-                let m = portee(sc, r.segment, fs, &mut speciaux)?;
+                let m = match portee(sc, r.segment, fs)? {
+                    Cible::Dma(m) => m,
+                    Cible::Interruption(adresse, pci_visible) => {
+                        if (!passif && pci_visible) || inv.sources_irq.iter().any(|s|
+                            s.adresse == adresse || (s.type_portee, s.numero) == (sc[0], sc[4])) {
+                            return Err(Refus::Ambigu);
+                        }
+                        ajouter(&mut inv.sources_irq, SourceInterruption {
+                            adresse, pci_visible, type_portee: sc[0], numero: sc[4], unite: r.start,
+                        })?;
+                        continue;
+                    }
+                };
                 if masque & m != 0 {
                     return Err(Refus::Ambigu);
                 }
@@ -307,11 +321,22 @@ impl<'a> Inventaire<'a> {
     }
 }
 
+/// Source IOAPIC ou HPET déclarée par DMAR. Ne prouve ni SID exclusif ni routage IRQ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceInterruption {
+    pub adresse: Adresse,
+    pub pci_visible: bool,
+    pub type_portee: u8,
+    pub numero: u8,
+    pub unite: u64,
+}
+
 /// Affectations déclarées par ACPI, dans l’ordre des fonctions fournies.
 /// Ce type ne peut pas être utilisé pour vérifier un bail ou accorder un droit.
 pub struct CouvertureDeclaree {
     pub unites: Vec<u64>,
     pub affectations: Vec<u64>,
+    pub sources_irq: Vec<SourceInterruption>,
     /// RID couverts par chaque RMRR, dans l'ordre de l'inventaire.
     pub reservations: Vec<(u64, Plage)>,
 }
@@ -362,6 +387,7 @@ pub fn decrire_localise(table: &[u8], fs: &[Fonction], pos: &mut Position) -> Re
     affectations.extend_from_slice(&inv.affectation[..fs.len()]);
     Ok(CouvertureDeclaree {
         unites: inv.unites,
+        sources_irq: inv.sources_irq,
         affectations,
         reservations: inv.reservations,
     })

@@ -194,6 +194,13 @@ fn bilan(inv: Capture, tsc_hz: u64, ecrire: &mut impl FnMut(&str)) -> Result<(),
             }
         }
     }
+    if let Some(c) = &inv.unites {
+        for irq in c.sources_irq.iter().filter(|s| s.pci_visible) {
+            let source = if irq.type_portee == 4 { "HPET" } else { "IOAPIC" };
+            ecrire(&format!("VT-d {source} {} RID {:04x}:{:04x} aussi visible en PCI | IRQ non attribuee",
+                irq.numero, irq.adresse.segment, irq.adresse.rid));
+        }
+    }
     if let Some((raison,pos)) = inv.refus {
         use novaos_vtd_multi::Position::*;
         let detail = match pos {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Relecture par le superviseur d'une unité VT-d legacy à quatre niveaux.
+//! Relecture par le superviseur d'une unité VT-d legacy à trois ou quatre niveaux.
 //! L'appelant détient les cadres des tables et un inventaire indépendant des baux.
 //! Les pointeurs du matériel ne sont jamais déréférencés. Un état ATS, PASID,
 //! alias ou format non qualifié doit être refusé par le fournisseur en amont.
@@ -113,18 +113,18 @@ pub(crate) fn verifier(
     feuilles: &[Feuille],
 ) -> Resultat<()> {
     let nd = r.cap & 7;
-    let bits = ((r.cap >> 16) & 63) + 1;
+    let mgaw = ((r.cap >> 16) & 63) + 1;
     if r.version >> 4 != 1
         || r.gsts & 0xc0000000 != 0xc0000000
-        || r.cap & (1 << 10) == 0
+        || r.cap & (3 << 9) == 0
         || nd == 7
         || !(32..=52).contains(&r.bits_physiques)
-        || bits < 48
+        || mgaw < 39
     {
         return Err(Erreur::Mode);
     }
     let cadre_valide =
-        |pa: u64| pa != 0 && pa & 4095 == 0 && pa < (1u64 << bits.min(u64::from(r.bits_physiques)));
+        |pa: u64| pa != 0 && pa & 4095 == 0 && pa < (1u64 << mgaw.min(u64::from(r.bits_physiques)));
     if tables.is_empty() || !cadre_valide(r.racine) {
         return Err(Erreur::Provenance);
     }
@@ -146,7 +146,7 @@ pub(crate) fn verifier(
         if !(1..=3).contains(&f.droits)
             || !cadre_valide(f.cadre)
             || f.iova & 4095 != 0
-            || f.iova >> 48 != 0
+            || f.iova >> mgaw.min(48) != 0
             || tables.iter().any(|t| t.cadre == f.cadre)
             || feuilles[..i]
                 .iter()
@@ -177,7 +177,9 @@ pub(crate) fn verifier(
             if (lo, hi) == (0, 0) {
                 continue;
             }
-            if lo & 4095 != 1 || hi & !0xffff00 != 2 {
+            let aw = (hi & 7) as u32;
+            if lo & 4095 != 1 || hi & !0xffff07 != 0 || !matches!(aw, 1 | 2)
+                || r.cap & (1 << (8 + aw)) == 0 {
                 return Err(Erreur::Mode);
             }
             let rid = (bus * 256 + df) as u16;
@@ -187,7 +189,7 @@ pub(crate) fn verifier(
                 .position(|c| (c.rid, c.did) == (rid, did))
                 .ok_or(Erreur::Contexte)?;
             vus[j] = true;
-            l.traductions(lo & !4095, 3, 0, did)?;
+            l.traductions(lo & !4095, aw + 1, 0, did)?;
         }
     }
     if !vus.iter().all(|v| *v)
@@ -197,4 +199,72 @@ pub(crate) fn verifier(
         return Err(Erreur::Provenance);
     }
     Ok(())
+}
+
+/// Construit en RAM privée le sous-arbre d'un seul domaine legacy. Le registre
+/// de propriété fournit les cadres de tables et de données déjà épinglés.
+/// Aucune entrée de contexte ou de racine active n'est modifiée. Le courtier
+/// doit relire l'unité entière et synchroniser son matériel avant toute ouverture.
+pub(crate) fn construire_traductions(
+    cap: u64,
+    bits_physiques: u8,
+    aw: u8,
+    did: u16,
+    cadres: &[u64],
+    feuilles: &[Feuille],
+) -> Resultat<Vec<u64>> {
+    let nd = cap & 7;
+    let mgaw = ((cap >> 16) & 63) + 1;
+    if nd == 7 || !(32..=52).contains(&bits_physiques) || mgaw < 39
+        || !matches!(aw, 1 | 2) || cap & (1 << (8 + aw)) == 0
+    {
+        return Err(Erreur::Mode);
+    }
+    if u32::from(did) >= 1u32 << (4 + 2 * nd).min(16) {
+        return Err(Erreur::Contexte);
+    }
+    let valide = |pa: u64| pa != 0 && pa & 4095 == 0
+        && pa < (1u64 << mgaw.min(u64::from(bits_physiques)));
+    if cadres.is_empty() || cadres.iter().enumerate().any(|(i, &p)| !valide(p) || cadres[..i].contains(&p)) {
+        return Err(Erreur::Provenance);
+    }
+    let mut mots = Vec::new();
+    let nouvelle_table = |mots: &mut Vec<u64>| -> Resultat<usize> {
+        let index = mots.len() / 512;
+        if index >= cadres.len() {
+            return Err(Erreur::Memoire);
+        }
+        let fin = mots.len().checked_add(512).ok_or(Erreur::Memoire)?;
+        mots.try_reserve(512).map_err(|_| Erreur::Memoire)?;
+        mots.resize(fin, 0);
+        Ok(index)
+    };
+    nouvelle_table(&mut mots)?;
+    let largeur = u64::from(30 + 9 * aw).min(mgaw);
+    for (i, f) in feuilles.iter().enumerate() {
+        if f.did != did || !(1..=3).contains(&f.droits) || !valide(f.cadre)
+            || f.iova & 4095 != 0 || f.iova >> largeur != 0 || cadres.contains(&f.cadre)
+            || feuilles[..i].iter().any(|autre| autre.cadre == f.cadre)
+        {
+            return Err(Erreur::Permission);
+        }
+        let mut table = 0;
+        for niveau in (1..=aw + 1).rev() {
+            let index = table * 512 + ((f.iova >> (12 + 9 * niveau)) & 511) as usize;
+            table = if mots[index] == 0 {
+                let nouvelle = nouvelle_table(&mut mots)?;
+                mots[index] = cadres[nouvelle] | 3;
+                nouvelle
+            } else {
+                let cible = mots[index] & !4095;
+                cadres.iter().position(|&p| p == cible).ok_or(Erreur::Provenance)?
+            };
+        }
+        let index = table * 512 + ((f.iova >> 12) & 511) as usize;
+        if mots[index] != 0 {
+            return Err(Erreur::Permission);
+        }
+        mots[index] = f.cadre | u64::from(f.droits);
+    }
+    Ok(mots)
 }

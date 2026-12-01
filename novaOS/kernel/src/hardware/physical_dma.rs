@@ -84,6 +84,9 @@ pub(crate) struct AttributionVtd<'a> {
     pub titulaire: Token,
     pub rid: u16,
     pub did: u16,
+    /// FSTS de la même unité avant et après le cliché, sous propriété exclusive.
+    /// Une lecture manquante ou une faute en cours interdit une nouvelle admission.
+    pub fsts: Option<(u32, u32)>,
     pub mode_irq: interruptions::ModeDestination,
     pub interruptions: interruptions::TableIrq<'a>,
 }
@@ -100,10 +103,12 @@ pub(crate) fn verifier_preparation_vtd(
         titulaire,
         rid,
         did,
+        fsts,
         mode_irq,
         interruptions,
     } = attribution;
     if titulaire != token
+        || !matches!(fsts, Some((debut, fin)) if debut == fin && fin & !0xff00 == 0)
         || r.gsts != interruptions.gsts
         || !interruptions.verifier_mode(r.bits_physiques, mode_irq)
         || !interruptions.routes.iter().any(|route| route.rid == rid)

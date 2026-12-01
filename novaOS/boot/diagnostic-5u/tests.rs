@@ -566,6 +566,44 @@ fn couverture_declaree_sans_autorite_sur_les_alias() {
 }
 
 #[test]
+fn portee_irq_et_fonction_pci_peuvent_partager_un_rid_declaratif() {
+    let f = fonctions();
+    let source = scope(4, 0, &[[9, 0]]);
+    // Un HPET dans U1 et le NIC homonyme dans l'unité par défaut U2.
+    let mut scopes = scope(2, 0, &[[2, 0]]);
+    scopes.extend(&source);
+    let t = table(&[record(0, 0, 9, U1, None, &scopes), defaut()]);
+    let c = decrire(&t, &f).unwrap();
+    assert_eq!(c.affectations[3], U2);
+    assert_eq!(c.sources_irq, [SourceInterruption {
+        adresse: NIC, pci_visible: true, type_portee: 4, numero: 0, unite: U1,
+    }]);
+    assert_eq!(refus(&t, &f), Refus::Ambigu);
+    scopes.extend(source);
+    let doublon = table(&[record(0, 0, 9, U1, None, &scopes), defaut()]);
+    assert_eq!(decrire(&doublon, &f).err(), Some(Refus::Ambigu));
+}
+
+#[test]
+fn revision_deux_decrit_seulement_les_structures_connues() {
+    let f = fonctions();
+    let mut t = table(&[explicite(), defaut()]);
+    t[8] = 2;
+    checksum(&mut t);
+    assert_eq!(decrire(&t, &f).unwrap().affectations[3], U2);
+    assert_eq!(refus(&t, &f), Refus::Table);
+    t[9] ^= 1;
+    assert!(decrire(&t, &f).is_err());
+    t[8] = 3;
+    checksum(&mut t);
+    assert!(decrire(&t, &f).is_err());
+    let mut inconnu = table(&[explicite(), vec![9, 0, 4, 0], defaut()]);
+    inconnu[8] = 2;
+    checksum(&mut inconnu);
+    assert_eq!(decrire(&inconnu, &f).err(), Some(Refus::Portee));
+}
+
+#[test]
 fn affinite_numa_intercalee_ne_confere_pas_de_bail() {
     let mut rhsa = vec![3, 0, 20, 0, 0, 0, 0, 0];
     rhsa.extend(U2.to_le_bytes());

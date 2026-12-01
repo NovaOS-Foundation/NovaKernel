@@ -3,6 +3,61 @@ use super::*;
 const GROUP: Group = Group { unit: 2, group: 7 };
 const PID: u64 = 9;
 const BOOT: [u8; 16] = [3; 16];
+
+#[test]
+fn deux_contextes_legacy_avec_largeurs_distinctes() {
+    use tables::{Contexte, Erreur, Feuille, Registres, Table, verifier};
+    let mut pages = [[0u8; 4096]; 9];
+    let pa = |i: usize| (1 + i as u64) * 4096;
+    let mut inscrire = |p: usize, i: usize, v: u64| {
+        pages[p][8 * i..8 * i + 8].copy_from_slice(&v.to_le_bytes());
+    };
+    inscrire(0, 0, pa(1) | 1);
+    for (rid, did, aw, first) in [(7, 1, 1, 2), (9, 2, 2, 5)] {
+        inscrire(1, rid * 2, pa(first) | 1);
+        inscrire(1, rid * 2 + 1, did << 8 | aw);
+    }
+    for (p, index) in [(2, 0), (3, 0), (5, 1), (6, 0), (7, 0)] {
+        inscrire(p, index, pa(p + 1) | 3);
+    }
+    inscrire(4, 0, 0x90001);
+    inscrire(8, 0, 0xa0002);
+    let tables: Vec<_> = pages.iter().enumerate().map(|(i, copie)| Table { cadre: pa(i), copie }).collect();
+    let contextes = [Contexte { rid: 7, did: 1 }, Contexte { rid: 9, did: 2 }];
+    let mut feuilles = [Feuille { did: 1, iova: 0, cadre: 0x90000, droits: 1 },
+                        Feuille { did: 2, iova: 1 << 39, cadre: 0xa0000, droits: 2 }];
+    let regs = |cap| Registres { version: 16, cap, gsts: 0xc0000000, racine: pa(0), bits_physiques: 48 };
+    let cap = (47 << 16) | (3 << 9);
+    assert_eq!(verifier(regs(cap), &tables, &contextes, &feuilles), Ok(()));
+    for bit in [9, 10] {
+        assert_eq!(verifier(regs(cap ^ (1 << bit)), &tables, &contextes, &feuilles), Err(Erreur::Mode));
+    }
+    assert_eq!(verifier(regs((38 << 16) | (3 << 9)), &tables, &contextes, &feuilles), Err(Erreur::Permission));
+    feuilles[1].droits = 3;
+    assert_eq!(verifier(regs(cap), &tables, &contextes, &feuilles), Err(Erreur::Permission));
+}
+
+#[test]
+fn plan_prive_39_bits_cadres_discontinus_et_reserve_insuffisante() {
+    use tables::{Erreur, Feuille, construire_traductions};
+    let cap = (38 << 16) | (1 << 9);
+    let cadres = [0x8000, 0x3000, 0xb000];
+    let a = Feuille { iova: 0x4000, did: 2, droits: 1, cadre: 0x12000 };
+    let b = Feuille { iova: 0x5000, droits: 2, cadre: 0x10000, ..a };
+    let construire = |pool: &[u64], feuilles: &[Feuille]| {
+        construire_traductions(cap, 39, 1, 2, pool, feuilles)
+    };
+    let plan = construire(&cadres, &[a, b]).unwrap();
+    assert_eq!(plan.len(), 3 * 512);
+    assert_eq!((plan[0], plan[512], plan[1028], plan[1029]), (0x3003, 0xb003, 0x12001, 0x10002));
+    assert_eq!(plan.iter().filter(|v| **v != 0).count(), 4);
+    assert_eq!(construire(&cadres[..2], &[a]).err(), Some(Erreur::Memoire));
+    assert_eq!(construire(&[0x8000, 0x3000, 0x8000], &[a]).err(), Some(Erreur::Provenance));
+    for faux in [Feuille { did: 1, ..b }, Feuille { iova: a.iova, ..b }, Feuille { cadre: a.cadre, ..b },
+                 Feuille { cadre: cadres[2], ..b }, Feuille { droits: 4, ..b }, Feuille { iova: 1 << 39, ..b }] {
+        assert_eq!(construire(&cadres, &[a, faux]).err(), Some(Erreur::Permission));
+    }
+}
 const PAGE: Page = Page {
     frame: 0x1000,
     iova: 0x8000,
@@ -111,6 +166,14 @@ impl Unit for Model {
                 titulaire,
                 rid: 7,
                 did: 1,
+                fsts: match self.blocked {
+                    Some("faute-absente") => None,
+                    Some("faute-dma") => Some((2, 2)),
+                    Some("debordement-fautes") => Some((1, 1)),
+                    Some("faute-queue") => Some((16, 16)),
+                    Some("faute-effacee") => Some((2, 0)),
+                    _ => Some((0, 0)),
+                },
                 interruptions: interruptions::TableIrq {
                     gsts: 0xc3000000,
                     irta: cadre_irq | 0x800,
@@ -238,6 +301,20 @@ fn droits_sens_quotas_et_proprietaire() {
         ]
     );
     assert_eq!(d.unit.pins, 0);
+}
+
+#[test]
+fn faute_partagee_ou_non_observable_interdit_une_nouvelle_publication() {
+    for cas in ["faute-absente", "faute-dma", "debordement-fautes", "faute-queue", "faute-effacee"] {
+        let mut d = Domain::<_, 1>::new(GROUP, Model::default(), BOOT, 1);
+        let t = d.attach(PID).unwrap();
+        d.map(PID, t, PAGE).unwrap();
+        d.unit.blocked = Some(cas);
+        assert_eq!(d.publish(PID, t), Err(Error::Quarantined));
+        assert!(!d.unit.executing);
+        assert_eq!(d.unit.pins, 1);
+        assert_eq!(d.attach(PID), Err(Error::Busy));
+    }
 }
 
 #[test]
