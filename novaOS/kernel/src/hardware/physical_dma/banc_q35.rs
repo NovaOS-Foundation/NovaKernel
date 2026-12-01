@@ -20,6 +20,12 @@ pub extern "C" fn nova_vtd_racine_observable() {
 
 #[inline(never)]
 #[unsafe(no_mangle)]
+pub extern "C" fn nova_vtd_bme_ferme_observable() {
+    core::hint::black_box(0x5d05u64);
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
 pub extern "C" fn nova_vtd_arret_observable() {
     core::hint::black_box(0x5d02u64);
 }
@@ -78,9 +84,23 @@ pub(super) fn multi() -> bool {
     boot::scenario().starts_with(b"vtd-natif-multi-")
         || boot::scenario().starts_with(b"vtd-natif-x2multi-")
 }
+pub(crate) fn port_ip() -> bool {
+    matches!(boot::scenario(), b"vtd-natif-icmp" | b"vtd-natif-multi-icmp")
+}
 
 fn verifier(ok: bool, e: &'static str) -> Result<(), &'static str> {
     if ok { Ok(()) } else { Err(e) }
+}
+fn observer_registres(r: Region, phase: &str) -> Result<(), &'static str> {
+    // Fenêtre vérifiée de la plateforme Q35. Le même lecteur est employé
+    // dans l'image passive après validation indépendante des cartes EFI/Limine.
+    let c = unsafe { super::lecture::lire(r.base()) }?;
+    let presence = |v: Option<bool>| v.map(u8::from).unwrap_or(2);
+    hal::log(format_args!(
+        "VTDM registres {phase} VER={:x} CAP={:x} ECAP={:x} GSTS={:x} FSTS={:x} RT={} IQ={} IR={}",
+        c.version, c.cap, c.ecap, c.gsts, c.fsts, u8::from(c.racine), presence(c.file), presence(c.interruptions)
+    ));
+    Ok(())
 }
 fn page(pa: u64, slot: usize) -> Result<Region, &'static str> {
     let plage_plateforme = (slot == 601 && pa == 0xe003_8000) || (slot == 605 && pa == 0xfed9_0000);
@@ -272,6 +292,7 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
         matches!(
             cas,
             b"vtd-natif-msi"
+                | b"vtd-natif-icmp"
                 | b"vtd-natif-msix"
                 | b"vtd-natif-x2msi"
                 | b"vtd-natif-x2msix"
@@ -284,6 +305,7 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
                 | b"vtd-natif-irqinattendue"
                 | b"vtd-natif-initpartielle"
                 | b"vtd-natif-multi-msi"
+                | b"vtd-natif-multi-icmp"
                 | b"vtd-natif-multi-msix"
                 | b"vtd-natif-multi-faute"
                 | b"vtd-natif-multi-piloteperdu"
@@ -295,7 +317,7 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
         "profil inconnu",
     )?;
     verifier(
-        (multi() || crate::smp::count() == 1) && crate::smp::index() == 0,
+        ((multi() && !port_ip()) || crate::smp::count() == 1) && crate::smp::index() == 0,
         "profil BSP",
     )?;
     let mut pci = Vec::new();
@@ -427,17 +449,40 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
         "VTDM NIC TCTL={tctl:x} RCTL={rctl:x} IMS={:x}",
         ctl.r32(0xd0)
     ));
-    verifier(
-        tctl & 2 == 0
-            && rctl & 2 == 0
+    let moteurs_fermes = || {
+        ctl.r32(0x400) & 2 == 0
+            && ctl.r32(0x100) & 2 == 0
             && ctl.r32(0xd0) == 0
             && [tx, rx].iter().all(|r| {
                 [0x800, 0x804, 0x808, 0x810, 0x818]
                     .iter()
                     .all(|off| r.r32(*off) == 0)
-            }),
-        "NIC herite actif",
-    )?;
+            })
+    };
+    verifier(moteurs_fermes(), "NIC herite actif")?;
+    let (_, express, _) = super::port_82574::capacites(a.rid).map_err(|_| "capacite PCIe NIC")?;
+    let observer = || super::fermeture::Observation {
+        commande: ecam.r16(4),
+        statut_pcie: ecam.r16(express + 0x0a),
+        moteurs_fermes: moteurs_fermes(),
+        unite_froide: natif::initialement_froide(r),
+    };
+    // La plateforme TCG isolée a remis le NIC à files vierges. Aucune
+    // branche de l'image physique n'a accès à cette autorité de laboratoire.
+    let cycles = || unsafe {
+        core::arch::x86_64::_mm_lfence();
+        core::arch::x86_64::_rdtsc()
+    };
+    let debut = cycles();
+    super::fermeture::fermer_bme(f.command, observer, |c| {
+        pci_ports::port(a.rid, 4, 2, Some(u32::from(c)));
+    })?;
+    if cas == b"vtd-natif-icmp" {
+        let duree = cycles().checked_sub(debut).ok_or("compteur TSC non monotone")?;
+        hal::log(format_args!("VTDM fermeture BME RID={:04x} cycles_tsc={duree}", a.rid));
+        observer_registres(r, "froids")?;
+        nova_vtd_bme_ferme_observable();
+    }
     if let Some((adresse, _, commande, common)) = disque_actif {
         verifier(
             common.r8(20) == 0
@@ -451,11 +496,6 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
             "BME témoin",
         )?;
     }
-    let cfg = |val| pci_ports::port(a.rid, 4, 2, val);
-    if f.bus_master {
-        cfg(Some(u32::from(f.command) & !4));
-    }
-    verifier(cfg(None) == u32::from(f.command) & !4, "fermeture NIC")?;
     hal::log(format_args!(
         "VTDM unite {unite:x} CAP={:x} ECAP={:x} GSTS={:x}",
         r.r64(8),
@@ -673,6 +713,9 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
                     "route ou PHY du pilote"
                 })?;
             etape_multi(2);
+            if cas == b"vtd-natif-icmp" {
+                observer_registres(r, "propres")?;
+            }
             nova_vtd_racine_observable();
             if cas == b"vtd-natif-irqinattendue" {
                 super::port_82574::verifier_irq_hors_session().map_err(|_| "IRQ non attribuee")?;

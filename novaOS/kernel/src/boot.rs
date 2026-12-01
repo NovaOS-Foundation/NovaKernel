@@ -73,19 +73,19 @@ request!(EFI_SYSTEM: limine::request::EfiSystemTableRequest = limine::request::E
 request!(EFI_MAP: limine::request::EfiMemoryMapRequest = limine::request::EfiMemoryMapRequest::new());
 
 #[cfg(all(target_arch = "x86_64", feature = "live-admission-a8"))]
-pub(crate) fn carte_mmio_a8() -> Option<(alloc::vec::Vec<u8>, usize)> {
-    let info = memory().ok()?;
-    let map = EFI_MAP.get_response()?;
-    let size = usize::try_from(map.memmap_size()).ok()?;
-    let stride = usize::try_from(map.desc_size()).ok()?;
+pub(crate) fn carte_mmio_a8() -> Result<(alloc::vec::Vec<u8>, usize), &'static str> {
+    let info = memory()?;
+    let map = EFI_MAP.get_response().ok_or("carte EFI absente")?;
+    let size = usize::try_from(map.memmap_size()).map_err(|_| "taille carte EFI")?;
+    let stride = usize::try_from(map.desc_size()).map_err(|_| "taille carte EFI")?;
     if BASE.loaded_revision() != Some(3) || map.desc_version() != 1 ||
         !(40..=256).contains(&stride) || !(stride..=64 * 1024).contains(&size)
-        || stride % 8 != 0 || size % stride != 0 { return None; }
-    let pa = (map.memmap() as u64).checked_sub(info.offset)?;
+        || stride % 8 != 0 || size % stride != 0 { return Err("format carte EFI"); }
+    let pa = (map.memmap() as u64).checked_sub(info.offset).ok_or("adresse carte EFI")?;
     let mut copy = alloc::vec::Vec::new();
-    copy.try_reserve_exact(size).ok()?;
+    copy.try_reserve_exact(size).map_err(|_| "taille carte EFI")?;
     copy.resize(size, 0);
-    crate::memory::firmware::copier_remise(pa, &mut copy).then_some((copy, stride))
+    crate::memory::firmware::copier_remise(pa, &mut copy).then_some((copy, stride)).ok_or("provenance carte EFI Limine")
 }
 
 #[cfg(target_arch = "aarch64")]

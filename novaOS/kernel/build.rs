@@ -13,7 +13,8 @@ use std::{
 fn main() {
     if env::var_os("CARGO_FEATURE_VTD_NATIF_Q35").is_some() && env::var("TARGET").unwrap()=="x86_64-unknown-none" {
         for chemin in ["../tests/vtd_natif/pilote.py","../user/ethernet-pci","../user/ethernet","../user/storage/runtime.rs",
-                       "../user/gate.rs","../abi","../tests/ethernet_v1","../user/gestionnaire-4d/acteur.ld","../user/killer-e2400/profil.rs"] {
+                       "../user/gate.rs","../abi","../tests/ethernet_v1","../user/gestionnaire-4d/acteur.ld",
+                       "../user/novafs/service.ld","../user/killer-e2400/profil.rs"] {
             println!("cargo::rerun-if-changed={chemin}");
         }
         assert!(Command::new("python3").args(["-B","../tests/vtd_natif/pilote.py"])

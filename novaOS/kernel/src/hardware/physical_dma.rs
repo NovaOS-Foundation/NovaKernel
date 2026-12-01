@@ -7,6 +7,8 @@ pub(crate) mod natif;
 #[cfg(all(target_os = "none", target_arch = "x86_64", feature = "vtd-natif-q35"))]
 #[path = "physical_dma/banc_q35.rs"]
 pub(crate) mod banc_q35;
+#[cfg(any(test, all(target_os = "none", target_arch = "x86_64", feature = "vtd-natif-q35")))]
+mod fermeture;
 #[cfg(all(target_os="none",target_arch="x86_64",feature="vtd-natif-q35"))]
 mod contention_q35;
 #[cfg(all(target_os="none",target_arch="x86_64",feature="vtd-natif-q35"))]
@@ -16,7 +18,7 @@ pub(crate) mod interruptions;
 #[cfg(any(test, all(target_arch = "x86_64", feature = "live-admission-a8")))]
 #[path = "physical_dma/iec.rs"]
 pub(crate) mod iec;
-#[cfg(any(test, all(target_arch = "x86_64", feature = "live-admission-a8")))]
+#[cfg(any(test, all(target_arch = "x86_64", any(feature = "live-admission-a8", feature = "vtd-natif-q35"))))]
 #[path = "physical_dma/lecture.rs"]
 pub(crate) mod lecture;
 #[path = "physical_dma/tables.rs"]

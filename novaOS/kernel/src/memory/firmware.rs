@@ -183,23 +183,36 @@ pub(crate) fn copier_remise(pa: u64, out: &mut [u8]) -> bool {
 pub(crate) fn observer_drhd(
     page: u64, couverture: &novaos_vtd_multi::CouvertureDeclaree,
     map: &[u8], stride: usize, ecam: &[crate::hardware::acpi::Ecam],
-) -> Option<crate::hardware::physical_dma::lecture::Capacites> {
+) -> core::result::Result<crate::hardware::physical_dma::lecture::Capacites, &'static str> {
     use crate::hardware::physical_dma::lecture;
-    let end = page.checked_add(PAGE)?;
-    if !couverture.unites.contains(&page) || !lecture::page_mmio_efi(map, stride, page)
-        || couverture.reservations.iter().any(|(_, r)| {
-            r.debut.checked_add(r.octets).is_none_or(|fin| page < fin && r.debut < end)
-        })
-        || ecam.iter().any(|e| {
-            let start = e.base.checked_add(u64::from(e.first_bus) << 20);
-            let limit = e.base.checked_add((u64::from(e.last_bus) + 1) << 20);
-            !matches!((start, limit), (Some(s), Some(l)) if end <= s || page >= l)
-        }) { return None; }
+    let end = page.checked_add(PAGE).ok_or("fin de page")?;
+    lecture::page_mmio_efi(map, stride, page, &couverture.unites)?;
+    if couverture.reservations.iter().any(|(_, r)| {
+        r.debut.checked_add(r.octets).is_none_or(|fin| page < fin && r.debut < end)
+    }) { return Err("recouvrement RMRR"); }
+    if ecam.iter().any(|e| {
+        let start = e.base.checked_add(u64::from(e.first_bus) << 20);
+        let limit = e.base.checked_add((u64::from(e.last_bus) + 1) << 20);
+        !matches!((start, limit), (Some(s), Some(l)) if s < l && (end <= s || page >= l))
+    }) { return Err("recouvrement MCFG"); }
     crate::heap::with_pages(|m| {
-        if !page_authorized(m, page, |t| t == EntryType::RESERVED) { return Err(Error::Reserved); }
-        read_page(m, page, paging::device_cache()?, |va| {
-            // La DRHD, la réservation EFI individuelle et la carte Limine concordent.
-            unsafe { lecture::lire(va) }
-        })
-    }).ok().flatten()
+        let mut trouve = false;
+        for r in m.frames.regions() {
+            let Some(fin) = r.base.checked_add(r.length) else { return Ok(Err("geometrie Limine")); };
+            if r.length != 0 && r.base < end && page < fin {
+                if trouve || r.entry_type != EntryType::RESERVED || r.base > page || fin < end {
+                    return Ok(Err("reservation Limine contradictoire"));
+                }
+                trouve = true;
+            }
+        }
+        if !trouve { return Ok(Err("absent de la carte Limine")); }
+        let Ok(uc) = paging::device_cache() else { return Ok(Err("UC CPU indisponible")); };
+        let Some(alias) = m.frames.info.offset.checked_add(page) else { return Ok(Err("adresse HHDM")); };
+        // Toute traduction préexistante à cette adresse exige une attribution distincte.
+        if !matches!(m.space.descriptor(&m.frames, alias), Err(Error::Missing)) {
+            return Ok(Err("alias HHDM present ou indetermine"));
+        }
+        read_page(m, page, uc, |va| unsafe { lecture::lire(va) })
+    }).map_err(|_| "mapping temporaire BSP")?
 }

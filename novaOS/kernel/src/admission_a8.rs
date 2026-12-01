@@ -51,7 +51,7 @@ pub(super) struct Capture {
     unites: Option<novaos_vtd_multi::CouvertureDeclaree>,
     refus: Option<(novaos_vtd_multi::Refus, novaos_vtd_multi::Position)>,
     structures: Option<novaos_vtd_multi::Declarations>,
-    registres: Vec<(u64, Option<physical_dma::lecture::Capacites>)>,
+    registres: Vec<(u64, Result<physical_dma::lecture::Capacites, &'static str>)>,
     dmar_vue: bool,
     ioapic: bool,
     hpet: bool,
@@ -128,7 +128,7 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
         let carte = boot::carte_mmio_a8();
         registres.try_reserve_exact(c.unites.len()).map_err(|_| "memoire DRHD")?;
         for &page in &c.unites {
-            let r = carte.as_ref().and_then(|(map, stride)|
+            let r = carte.as_ref().map_err(|e| *e).and_then(|(map, stride)|
                 firmware::observer_drhd(page, c, map, *stride, &infos.ecam));
             registres.push((page, r));
         }
@@ -213,10 +213,11 @@ fn bilan(inv: Capture, tsc_hz: u64, ecrire: &mut impl FnMut(&str)) -> Result<(),
     }
     for (base, etat) in &inv.registres {
         match etat {
-            None => ecrire(&format!("DRHD {base:x} | registres non etablis")),
-            Some(r) => {
+            Err(motif) => ecrire(&format!("DRHD {base:x} | registres non etablis : {motif}")),
+            Ok(r) => {
                 ecrire(&format!("DRHD {base:x} v{:x} TES {} IRES {}", r.version, r.gsts >> 31, (r.gsts >> 25) & 1));
                 ecrire(&format!("CAP {:016x} ECAP {:016x}", r.cap, r.ecap));
+                ecrire(&format!("GSTS {:08x} FSTS {:08x}", r.gsts, r.fsts));
                 let present = |v| match v { Some(true) => "1", Some(false) => "0", None => "n/a" };
                 ecrire(&format!("Ressources programmees RT {} IQ {} IR {} | propriete inconnue",
                     u8::from(r.racine), present(r.file), present(r.interruptions)));
@@ -291,6 +292,11 @@ fn bilan(inv: Capture, tsc_hz: u64, ecrire: &mut impl FnMut(&str)) -> Result<(),
         match o.etat {
             0 => ecrire(&format!("Heritage {etiquette} {:04x}:{rid:04x} PCIe indetermine",f.segment)),
             1 => ecrire(&format!("Heritage {etiquette} {:04x}:{rid:04x} BME {} PCIe non declare",f.segment,(o.commande>>2)&1)),
+            3..=5 => {
+                let motif = match o.etat { 3 => "illisible", 4 => "invalide", _ => "instable" };
+                ecrire(&format!("Heritage {etiquette} {:04x}:{rid:04x} BME {} PCIe {:x} etendu {motif}",
+                    f.segment,(o.commande>>2)&1,o.type_port));
+            }
             _ => {
                 let acs = o.acs.map_or_else(|| "absent".into(),|(cap,ctl)|format!("{cap:04x}/{ctl:04x}"));
                 ecrire(&format!("Heritage {etiquette} {:04x}:{rid:04x} BME {} PCIe {:x} ACS {acs}",f.segment,(o.commande>>2)&1,o.type_port));

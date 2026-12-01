@@ -8,6 +8,27 @@ use crate::hardware::{
 };
 use crate::sched::sync::Mutex;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[allow(dead_code)]
+#[path = "../../../../user/ethernet/ipv4.rs"]
+mod ipv4;
+
+fn trame_admise(frame: &[u8], token: Token, tx: bool) -> bool {
+    if frame.len() != 60 { return false; }
+    let boot = &token.demarrage;
+    if super::banc_q35::port_ip() {
+        let mut correlation = *boot;
+        let haut = u64::from_le_bytes(boot[8..].try_into().unwrap()) ^ token.owner;
+        correlation[8..].copy_from_slice(&haut.to_le_bytes());
+        let (dir, kind) = if tx { (ipv4::Direction::Tx, ipv4::Kind::Request) }
+            else { (ipv4::Direction::Rx, ipv4::Kind::Reply) };
+        return ipv4::decode(frame, dir).is_some_and(|m|
+            m.kind == kind && m.id == 0x4e56 && m.seq == 1 && m.data == correlation);
+    }
+    let (src, dst, tag) = if tx { (LOCAL, PAIR, b"NVT1") } else { (PAIR, LOCAL, b"NVR1") };
+    frame[..6] == dst && frame[6..12] == src && frame[12..14] == [0x88, 0xb5]
+        && &frame[14..18] == tag && &frame[18..34] == boot && frame[34..] == [0; 26]
+}
+
 const LOCAL: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
 const PAIR: [u8; 6] = [2, 0x4e, 0x56, 0, 0, 1];
 static PORT: Mutex<Option<Port>> = Mutex::new(None);
@@ -62,7 +83,7 @@ fn cfg(rid: u16, off: usize, n: usize, v: u32) -> Result<()> {
     pci_ports::port(rid, off, n, Some(v));
     exige(pci(rid, off, n) == v)
 }
-fn capacites(rid: u16) -> Result<(usize, usize, usize)> {
+pub(super) fn capacites(rid: u16) -> Result<(usize, usize, usize)> {
     let mut visites = 0u64;
     let mut pos = pci(rid, 0x34, 1) as usize;
     let (mut msi, mut pcie, mut msix) = (None, None, None);
@@ -236,11 +257,7 @@ impl Port {
                 && tx[8..] == [60, 0, 0, 11, 0, 0, 0, 0]
                 && rx[..8] == 0x4000u64.to_le_bytes()
                 && rx[8..] == [0; 8]
-                && frame[..6] == PAIR
-                && frame[6..12] == LOCAL
-                && &frame[12..18] == b"\x88\xb5NVT1"
-                && frame[18..34] == self.token.demarrage
-                && frame[34..] == [0; 26],
+                && trame_admise(frame, self.token, true),
         )?;
         let _ = phy(self.bar, 1)?;
         let bmsr = phy(self.bar, 1)?;
@@ -355,12 +372,7 @@ impl Port {
             pages[0].mem.bytes(0, &mut w[8..24]);
             pages[1].mem.bytes(0, &mut w[24..40]);
             pages[3].mem.bytes(0, &mut w[40..100]);
-            exige(
-                w[40..46] == LOCAL
-                    && w[46..52] == PAIR
-                    && &w[52..58] == b"\x88\xb5NVR1"
-                    && w[58..74] == self.token.demarrage,
-            )?;
+            exige(trame_admise(&w[40..100], self.token, false))?;
             let cause = self.bar.r32(0xc0);
             if let Some(x) = self.msix {
                 // Une notification MSI-X peut acquitter automatiquement sa cause.

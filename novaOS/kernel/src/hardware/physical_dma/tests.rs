@@ -431,7 +431,7 @@ fn drhd_exige_une_page_mmio_uc_unique_et_lisible() {
     descriptor[8..16].copy_from_slice(&0xfed90000u64.to_le_bytes());
     descriptor[24..32].copy_from_slice(&1u64.to_le_bytes());
     descriptor[32..40].copy_from_slice(&1u64.to_le_bytes());
-    let ok = |d: &[u8]| page_mmio_efi(d, 48, 0xfed90000);
+    let ok = |d: &[u8]| page_mmio_efi(d, 48, 0xfed90000, &[0xfed90000]).is_ok();
     assert!(ok(&descriptor));
     assert!(!ok(&descriptor.repeat(2)));
     assert!(!ok(&descriptor[..47]));

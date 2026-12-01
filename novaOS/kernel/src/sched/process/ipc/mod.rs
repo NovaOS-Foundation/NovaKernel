@@ -22,7 +22,7 @@ mod probes;
 mod traffic;
 #[cfg(feature = "input-6d-lab")]
 pub(crate) mod input;
-#[cfg(feature="ethernet-v1-port")]
+#[cfg(any(feature="ethernet-v1-port", feature="vtd-natif-q35"))]
 pub(super) mod liaison_ethernet;
 mod pipe;
 mod pipe_admission;
@@ -888,7 +888,7 @@ impl Service {
     }
 }
 
-fn retire_unpublished(child: Child) {
+pub(super) fn retire_unpublished(child: Child) {
     with(|s| {
         s.ipc.death(child.0, ticks());
         s.ipc.collect();

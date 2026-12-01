@@ -39,6 +39,7 @@ pub(in crate::sched::process) fn controle(s: &mut Core, client: Pid, manager: Pi
     Ok(([req,rep],[rx,tx]))
 }
 /// Liens IPC ordinaires préalloués par le banc avant la négociation Ethernet.
+#[cfg(feature="ethernet-v1-port")]
 pub(in crate::sched::process) fn remplir(s: &mut Core, ids: [Pid; 3],#[cfg(gestionnaire_dynamique)] par_acteur:usize) -> Res<()> {
     #[cfg(not(gestionnaire_dynamique))]
     let par_acteur=4;

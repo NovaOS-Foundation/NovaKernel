@@ -540,6 +540,9 @@ pub(crate) fn device_manager(inventory: &[u8]) -> bool {
     }
 }
 
+#[cfg(all(target_arch="x86_64", feature="vtd-natif-q35"))]
+mod ethernet_82574;
+
 /// Le processus publié consomme le numéro déjà attribué à sa capacité.
 #[cfg(all(target_arch="x86_64", feature="vtd-natif-q35"))]
 pub(crate) fn executer_pilote_vtd(
@@ -554,10 +557,26 @@ pub(crate) fn executer_pilote_vtd(
     cfg[32..].copy_from_slice(&u64::from(matches!(crate::boot::scenario(),b"vtd-natif-piloteperdu"|b"vtd-natif-multi-piloteperdu")).to_le_bytes());
     let espace=heap::with_pages(|m| UserSpace::new(m,include_bytes!(concat!(env!("OUT_DIR"),"/82574-natif.elf")),&cfg,None))
         .map_err(|_|"espace Ring 3")?;
-    let child={
-        let _g=Guard::new();
-        publish_image_numerote(espace,None,iw::SYSTEM,None,Some(numero)).map_err(|_|"publication Ring 3")?
+    let groupe = {
+        let _g = Guard::new();
+        let pilote = publish_image_numerote(espace,None,iw::SYSTEM,None,Some(numero)).map_err(|_| "publication Ring 3")?;
+        if crate::hardware::physical_dma::banc_q35::port_ip() {
+            match ethernet_82574::connecter(&pilote) {
+                Ok(pair) => (pilote, Some(pair)),
+                Err(e) => { ipc::retire_unpublished(pilote); return Err(e); }
+            }
+        } else { (pilote, None) }
     };
+    let (child, pair) = groupe;
+    if let Some((service, client)) = pair {
+        let rc = client.join();
+        let rs = service.join();
+        hal::log(format_args!("VTDM Ethernet v1 client={rc:?} service={rs:?}"));
+        if rc != Outcome::Exit(0) || rs != Outcome::Exit(0) {
+            let _ = child.join();
+            return Err("dialogue du port Ethernet");
+        }
+    }
     match child.join() { Outcome::Exit(v)=>Ok(v), Outcome::Fault(_)=>Err("faute Ring 3") }
 }
 
