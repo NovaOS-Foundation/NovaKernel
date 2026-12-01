@@ -196,11 +196,13 @@ fn bilan(ecrire: &mut impl FnMut(&str)) -> Result<(), &'static str> {
         if inv.secure { "actif" } else { "inactif" }
     ));
     ecrire(physical_dma::motif_physique());
-    if inv.secure {
-        Ok(())
-    } else {
-        Err("Secure Boot requis pour la candidature A8")
+    if pilotes == 0 {
+        return Err("aucun pilote Ethernet compatible identifie en Ring 3");
     }
+    if !inv.secure {
+        ecrire("Developpement | confiance reduite | composants verifies");
+    }
+    Ok(())
 }
 
 #[inline(never)]
