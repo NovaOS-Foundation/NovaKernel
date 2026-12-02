@@ -1,0 +1,2 @@
+# Conserver à l'octet près la notice amont incluse dans l'image qualifiée.
+qrcodegen-no-heap.txt whitespace=-blank-at-eol

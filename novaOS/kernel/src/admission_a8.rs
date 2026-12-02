@@ -452,7 +452,7 @@ fn afficher(console: &mut Option<Rapport>, texte: &str) {
     }
 }
 
-pub(super) fn executer(capture: Result<Capture, &'static str>) -> ! {
+pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="collecte-pci")] collecte: Option<Vec<u8>>) -> ! {
     use core::sync::atomic::Ordering;
     let online = crate::smp::ONLINE.load(Ordering::Acquire);
     let cpu = crate::smp::count();
@@ -488,6 +488,13 @@ pub(super) fn executer(capture: Result<Capture, &'static str>) -> ! {
     } else {
         Err("framebuffer indisponible")
     };
+    #[cfg(feature="collecte-pci")]
+    if let Some(c) = &mut console {
+        match collecte.as_deref().ok_or("remise de collecte absente").and_then(|data| c.exporter_qr(data, cal[11])) {
+            Ok(()) => afficher(&mut console,"Collecte PCI QR terminee"),
+            Err(e) => resultat=Err(e),
+        }
+    }
     crate::smp_stage!(Park);
     crate::smp::request_park();
     let debut = hal::timer::counter();

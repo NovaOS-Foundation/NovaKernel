@@ -11,6 +11,7 @@ test = false
 bench = false
 
 [features]
+collecte-pci = ["live-admission-a8", "dep:qrcodegen-no-heap"]
 vtd-natif-q35 = ["materiel-lab"]
 vtd-nsh-q35 = ["vtd-natif-q35"]
 live-admission-a8 = ["live-apic-6b1"]
@@ -76,6 +77,7 @@ systeme-gpt = ["dma-sequentiel"]
 installation-gpt = ["systeme-gpt"]
 
 [dependencies]
+qrcodegen-no-heap = { version = "=1.8.1", optional = true }
 limine = "=0.5.0"
 ed25519-dalek = { version = "=2.2.0", optional = true, default-features = false }
 font8x8 = { version = "0.3.1", default-features = false }

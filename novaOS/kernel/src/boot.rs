@@ -249,3 +249,26 @@ pub(crate) fn inventaire_a8() -> Option<alloc::vec::Vec<u8>> {
     copie.resize(n,0);
     (crate::memory::firmware::copier_remise(pa,&mut copie) && copie[..84]==hdr).then_some(copie)
 }
+
+
+#[cfg(all(target_arch = "x86_64", feature = "collecte-pci"))]
+pub(crate) fn collecte_pci() -> Option<alloc::vec::Vec<u8>> {
+    #[used]
+    #[unsafe(link_section = ".limine_requests")]
+    static mut REQUEST: [u64; 6] = [
+        0xc7b1dd30df4c8b88, 0x0a82e883a194f07b,
+        0x06cdd9c3d026ab7a, 0x9ab44f4174a8f930, 0, 0,
+    ];
+    let va = unsafe { core::ptr::read_volatile((&raw const REQUEST).cast::<u64>().add(5)) };
+    let pa = va.checked_sub(memory().ok()?.offset)?;
+    let mut hdr = [0;16];
+    if pa==0 || !crate::memory::firmware::copier_remise(pa,&mut hdr) || &hdr[..8]!=b"NVPCID01" {
+        return None;
+    }
+    let n=u32::from_le_bytes(hdr[8..12].try_into().ok()?) as usize;
+    if !(16..=(1<<20)+16).contains(&n) { return None; }
+    let mut data=alloc::vec::Vec::new();
+    data.try_reserve_exact(n).ok()?;
+    data.resize(n,0);
+    (crate::memory::firmware::copier_remise(pa,&mut data) && data[..16]==hdr).then_some(data)
+}

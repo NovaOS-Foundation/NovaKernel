@@ -216,3 +216,50 @@ impl Rapport {
         self.pied();
     }
 }
+
+#[cfg(all(feature="collecte-pci",target_arch="x86_64"))]
+impl Rapport {
+    /// Canal optique temporaire. Réutilise la surface déjà admise, puis restitue le journal.
+    pub(crate) fn exporter_qr(&mut self, data: &[u8], hz: u64) -> Result<(), &'static str> {
+        use alloc::format;
+        use core::fmt::Write;
+        use qrcodegen_no_heap::{QrCode, QrCodeEcc, Version};
+        use sha2::{Digest,Sha256};
+        const CHUNK: usize=480;
+        let version=Version::new(23);
+        let mut travail=alloc::vec![0; version.buffer_len()];
+        let mut sortie=alloc::vec![0; version.buffer_len()];
+        let mut empreinte=String::new();
+        for b in Sha256::digest(data) {write!(empreinte,"{b:02X}").unwrap();}
+        let total=data.len().div_ceil(CHUNK);
+        let delai=hz.checked_mul(2).filter(|v| *v>0).ok_or("horloge de collecte indisponible")?;
+        let noir=self.screen.rgb(0,0,0);
+        let blanc=self.screen.rgb(255,255,255);
+        for (i,chunk) in data.chunks(CHUNK).enumerate() {
+            let mut texte=format!("NVP1:{empreinte}:{i}:{total}:");
+            for b in chunk {write!(texte,"{b:02X}").unwrap();}
+            let qr=QrCode::encode_text(&texte,&mut travail,&mut sortie,QrCodeEcc::Medium,
+                Version::MIN,version,None,false).map_err(|_|"encodage QR impossible")?;
+            let modules=qr.size() as usize;
+            let pas=self.screen.width.min(self.screen.height.saturating_sub(24))/(modules+8);
+            if pas<2 {return Err("surface de collecte insuffisante");}
+            let x=(self.screen.width-modules*pas)/2;
+            let y=(self.screen.height-24-modules*pas)/2;
+            self.screen.fill(0,0,self.screen.width,self.screen.height,blanc);
+            for row in 0..modules {
+                for col in 0..modules {
+                    if qr.get_module(col as i32,row as i32) {
+                        self.screen.fill(x+col*pas,y+row*pas,pas,pas,noir);
+                    }
+                }
+            }
+            let pied=self.screen.height-16;
+            dessiner(&mut self.screen,&format!("NovaOS PCI QR {}/{}",i+1,total),pied,8,noir);
+            crate::hal::log(format_args!("NVQR {}/{}",i+1,total));
+            let start=crate::hal::timer::counter();
+            while crate::hal::timer::counter().wrapping_sub(start)<delai {core::hint::spin_loop();}
+        }
+        self.recomposer();
+        Ok(())
+    }
+}
