@@ -171,6 +171,11 @@ impl Rapport {
         true
     }
 
+    #[cfg(feature = "novalogs-diagnostic-q35")]
+    pub(crate) fn journal_export(&self) -> Option<&str> {
+        (!self.plein).then_some(self.journal.as_str())
+    }
+
     pub(crate) fn memoire(&self) -> (usize, usize) {
         (self.journal.len(), self.journal.capacity())
     }

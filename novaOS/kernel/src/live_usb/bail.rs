@@ -5,7 +5,10 @@ use ed25519_dalek::{Signature, VerifyingKey};
 
 pub const OCTETS: usize = 840;
 const PUBLIC: &[u8; 32] = include_bytes!("../../../boot/diagnostic-5m/autorite-laboratoire.pub");
+#[cfg(not(feature = "novalogs-diagnostic-q35"))]
 const DOMAINE: &[u8] = b"NovaOS/QEMU/xHCI/post-EBS/v1";
+#[cfg(feature = "novalogs-diagnostic-q35")]
+const DOMAINE: &[u8] = b"NovaOS/QEMU/NOVALOGS/post-EBS/v2";
 static CONSOMME: AtomicBool = AtomicBool::new(false);
 
 pub(super) struct Bail {

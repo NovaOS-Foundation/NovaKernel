@@ -1,5 +1,12 @@
 //! Courtier du banc QEMU. Sans reçu frais, seul le journal RAM est disponible.
 mod bail;
+#[cfg(feature = "novalogs-diagnostic-q35")]
+#[path = "../../boot/novalogs/depot.rs"]
+mod depot;
+#[cfg(feature = "novalogs-diagnostic-q35")]
+mod diagnostic;
+#[cfg(feature = "novalogs-diagnostic-q35")]
+pub(crate) mod inventaire;
 #[path = "../../boot/live-6c/bulk.rs"]
 mod bulk;
 #[path = "../../boot/live-6c/courtier.rs"]
@@ -12,7 +19,8 @@ use core::{
     cell::UnsafeCell,
     sync::atomic::{AtomicBool, Ordering},
 };
-use courtier::{Courtier, Origine, Plage, Refus, Role};
+use courtier::{Courtier, Origine, Plage, Role};
+pub(crate) use courtier::Refus;
 use port::Port;
 use sha2::{Digest, Sha256};
 
@@ -109,7 +117,7 @@ fn defi() -> Result<[u8; 32], Refus> {
     Ok(octets)
 }
 
-fn ouvrir() -> Result<Depot, Refus> {
+fn obtenir() -> Result<(Bail, Port), Refus> {
     let challenge = defi()?;
     let debut = port::ticks();
     let ptr = NOVA6C_BOITE.0.get();
@@ -123,6 +131,11 @@ fn ouvrir() -> Result<Depot, Refus> {
     let blob = unsafe { core::ptr::read_volatile(&raw const (*ptr).reponse) };
     let bail = Bail::prendre(&blob, &challenge, debut)?;
     let port = Port::admettre(&bail)?;
+    Ok((bail, port))
+}
+
+fn ouvrir() -> Result<Depot, Refus> {
+    let (bail, port) = obtenir()?;
     let (boot, image, origine, tag) = (bail.boot, bail.image, bail.origine, bail.mots[40] as u32);
     let pci = bail.mots[48..53].try_into().map_err(|_| Refus::Geometrie)?;
     let mut courtier = Courtier::ouvrir(
@@ -190,3 +203,6 @@ pub(super) fn terminer(fin: u64) {
     }
     OCCUPE.store(false, Ordering::Release);
 }
+
+#[cfg(feature = "novalogs-diagnostic-q35")]
+pub(super) use diagnostic::exporter;

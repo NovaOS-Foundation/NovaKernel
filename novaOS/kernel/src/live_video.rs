@@ -221,6 +221,7 @@ pub fn terminer(normal: bool) {
     consigner(TERMINE);
     let fin = NOVA6A_JOURNAL.fetch_or(TERMINE, Ordering::AcqRel) | TERMINE;
     #[cfg(feature = "live-logs-6c-qemu")]
+    #[cfg(not(feature = "novalogs-diagnostic-q35"))]
     crate::live_usb::terminer(fin);
     if let Some(ecrire) = crate::arch::DIAGNOSTIC {
         ecrire(format_args!(

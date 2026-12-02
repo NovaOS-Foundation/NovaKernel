@@ -95,6 +95,7 @@ pub extern "C" fn nova_start() -> ! {
     #[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
     live_video::jalon(live_video::MEMOIRE);
     #[cfg(all(target_arch = "x86_64", feature = "live-logs-6c-qemu"))]
+    #[cfg(not(feature = "novalogs-diagnostic-q35"))]
     live_usb::initialiser();
     if scenario.starts_with(b"heap-") {
         heap::test(scenario);

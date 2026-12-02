@@ -146,6 +146,19 @@ impl Port {
                 map_ro(racine + 4096 * i, i)?;
             }
         }
+        #[cfg(not(feature = "novalogs-diagnostic-q35"))]
+        let (sorties, entrees, evenements) = (16, 16, 32);
+        #[cfg(feature = "novalogs-diagnostic-q35")]
+        let (sorties, entrees, evenements) = {
+            // Le mapping CPU couvre une page. Garder un TRB sentinelle et
+            // s'arrêter avant un Link TRB ou la fin du segment signé.
+            let disponibles = |bus: u64, annonces: u64| -> u32 {
+                let dans_page = (4096 - (bus & 4095)) / 16;
+                annonces.min(dans_page).saturating_sub(1) as u32
+            };
+            (disponibles(w[22], w[25]), disponibles(w[26], w[29]),
+             disponibles(evt_bus, w[32] - w[33]))
+        };
         let p = Self {
             unite: regs,
             racine,
@@ -165,19 +178,19 @@ impl Port {
                 base: Page::mapper(w[23], 4)?,
                 iova: w[22],
                 cycle: w[24] as u32,
-                restant: 16,
+                restant: sorties,
             },
             entree: Anneau {
                 base: Page::mapper(w[27], 5)?,
                 iova: w[26],
                 cycle: w[28] as u32,
-                restant: 16,
+                restant: entrees,
             },
             evenements: Anneau {
                 base: Page::mapper(evt_phys, 6)?,
                 iova: evt_bus,
                 cycle: w[34] as u32,
-                restant: 32,
+                restant: evenements,
             },
             tx: Page::mapper(w[36], 7)?,
             rx: Page::mapper(w[38], 8)?,
@@ -207,6 +220,13 @@ impl Port {
         }
         p.verifier_tables()?;
         Ok(p)
+    }
+    #[cfg(feature = "novalogs-diagnostic-q35")]
+    pub(super) fn budget_depots(&self) -> usize {
+        // WRITE(10), SYNCHRONIZE CACHE(10), READ(10) coûtent 4 TRB par
+        // direction et 8 événements consommés sans bouclage.
+        (self.sortie.restant / 4).min(self.entree.restant / 4)
+            .min(self.evenements.restant / 8) as usize
     }
     pub(super) fn verifier(&self) -> Result<(), Refus> {
         // CCS, PED et PLS=U0. Tout changement de connexion invalide le bail.

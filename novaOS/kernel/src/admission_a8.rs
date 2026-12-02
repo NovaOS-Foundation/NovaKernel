@@ -46,6 +46,8 @@ fn observer(ident: u32, classe: u32, typ: u64, digests: &[u64; 8]) -> Result<u64
     Ok(code & 0xff)
 }
 pub(super) struct Capture {
+    #[cfg(feature = "novalogs-diagnostic-q35")]
+    annexes: crate::live_usb::inventaire::Annexes,
     diagnostic: Option<rapport::Diagnostic>,
     secure: bool,
     modele: alloc::string::String,
@@ -106,10 +108,14 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
         exclusions.push(page..fin);
         Ok(())
     };
+    #[cfg(feature = "novalogs-diagnostic-q35")]
+    let mut annexes = crate::live_usb::inventaire::Annexes::default();
     let infos = acpi::discover_with(
         boot::rsdp_physical().ok_or("RSDP")?,
         firmware::copy_acpi,
         |sig, t| {
+            #[cfg(feature = "novalogs-diagnostic-q35")]
+            annexes.table(sig, t);
             if sig == *b"DMAR" {
                 if dmar_vue {
                     return Err(acpi::Error::Format);
@@ -154,16 +160,18 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
     let mut pcie_natif=Vec::new();
     let mut pont_natif=Err("DMAR indisponible");
     let mut decodeurs_natifs=Err("pont hote non attribue");
+    let carte = if unites.is_some() || cfg!(feature = "novalogs-diagnostic-q35") {
+        boot::carte_mmio_a8()
+    } else { Err("DMAR indisponible") };
     if let Some(c) = &unites {
-        let carte = boot::carte_mmio_a8();
         registres.try_reserve_exact(c.unites.len()).map_err(|_| "memoire DRHD")?;
-        match carte {
+        match &carte {
             Err(e)=>{
-                pont_natif=Err(e);
-                registres.extend(c.unites.iter().map(|&p|(p,Err(e))));
+                pont_natif=Err(*e);
+                registres.extend(c.unites.iter().map(|&p|(p,Err(*e))));
             }
             Ok((map,pas))=>{
-                let obs=firmware::mmio::Observation{carte:&map,pas,unites:c,ecam:&infos.ecam,
+                let obs=firmware::mmio::Observation{carte:map,pas:*pas,unites:c,ecam:&infos.ecam,
                                                    ressources:inv.ressources,exclusions:&exclusions};
                 let pont=obs.pont(&inv.fonctions);
                 pont_natif=pont.as_ref().map(|_|()).map_err(|e|*e);
@@ -192,7 +200,11 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
         }
     }
     let fin = crate::sched::ticks();
+    #[cfg(feature = "novalogs-diagnostic-q35")]
+    annexes.carte(carte);
     Ok(Capture {
+        #[cfg(feature = "novalogs-diagnostic-q35")]
+        annexes,
         diagnostic: inv.diagnostic,
         secure: inv.secure,
         modele: inv.modele.unwrap_or("indetermine").into(),
@@ -214,7 +226,7 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
     })
 }
 
-fn bilan(inv: Capture, tsc_hz: u64, ecrire: &mut impl FnMut(&str)) -> Result<(), &'static str> {
+fn bilan(inv: &Capture, tsc_hz: u64, ecrire: &mut impl FnMut(&str)) -> Result<(), &'static str> {
     let mem = inv.ram;
     let duree = (u128::from(inv.cycles_capture) * 1_000_000)
         .checked_div(u128::from(tsc_hz))
@@ -484,7 +496,7 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
         crate::smp::shutdown("admission", format_args!("condition Ring 3 absente"));
     }
     let mut resultat = if console.is_some() {
-        capture.and_then(|inv| bilan(inv, cal[11], &mut |s| afficher(&mut console, s)))
+        capture.as_ref().map_err(|e| *e).and_then(|inv| bilan(inv, cal[11], &mut |s| afficher(&mut console, s)))
     } else {
         Err("framebuffer indisponible")
     };
@@ -498,12 +510,47 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
         }
         crate::sched::yield_now();
     }
+    #[cfg(feature = "novalogs-diagnostic-q35")]
+    let enregistre = {
+        let tentative = (|| {
+            let brut = collecte.as_ref().ok_or("collecte desactivee")?.as_ref().map_err(|e| *e)?;
+            let journal = console.as_ref().and_then(|c| c.journal_export()).ok_or("journal absent ou sature")?;
+            let mut copie = alloc::string::String::new();
+            copie.try_reserve(journal.len() + 128).map_err(|_| "memoire insuffisante")?;
+            copie.push_str(journal);
+            copie.push_str(resultat.as_ref().err().copied().unwrap_or("VERDICT PASSIF OK"));
+            copie.push('\n');
+            crate::live_usb::exporter(&copie, brut, resultat.is_ok(), cpu as u64, capture.as_ref().ok().map(|c| &c.annexes),
+                |s| afficher(&mut console, s)).map_err(|e| match e {
+                    crate::live_usb::Refus::SansBail => "bail post-EBS absent, expire ou retire",
+                    crate::live_usb::Refus::Isolation => "isolation xHCI non etablie",
+                    crate::live_usb::Refus::Geometrie => "etendue ou budget de transfert insuffisant",
+                    crate::live_usb::Refus::Occupe => "emplacement deja reserve",
+                    crate::live_usb::Refus::Sequence => "sequence invalide ou recu consomme",
+                    crate::live_usb::Refus::Quarantaine => "E/S incertaine | quarantaine",
+                })
+        })();
+        match tentative {
+            Ok((n, octets)) => {
+                afficher(&mut console, &format!("NOVALOGS BOOT{n:04} | export verifie | {octets} octets"));
+                true
+            }
+            Err(m) => { afficher(&mut console, &format!("NOVALOGS REFUS | {m} | secours QR")); false }
+        }
+    };
+    #[cfg(all(feature = "collecte-pci", not(feature = "novalogs-diagnostic-q35")))]
+    let enregistre = false;
     #[cfg(feature="collecte-pci")]
-    if let (Some(c), Some(collecte)) = (&mut console, collecte) {
+    if let (false, Some(c), Some(collecte)) = (enregistre, &mut console, collecte) {
         crate::smp_stage!(Optical);
         match collecte.and_then(|data| c.exporter_qr(&data, cal[11])) {
             Ok(()) => afficher(&mut console,"Collecte PCI QR terminee"),
-            Err(e) => resultat=Err(e),
+            Err(e) => {
+                #[cfg(feature = "novalogs-diagnostic-q35")]
+                afficher(&mut console, &format!("Secours QR indisponible | {e}"));
+                #[cfg(not(feature = "novalogs-diagnostic-q35"))]
+                { resultat=Err(e); }
+            }
         }
     }
     let ok = "VERDICT PASSIF OK | arret local | A8 ferme";
