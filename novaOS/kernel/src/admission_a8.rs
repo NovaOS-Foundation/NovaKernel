@@ -232,6 +232,10 @@ fn bilan(inv: Capture, tsc_hz: u64, ecrire: &mut impl FnMut(&str)) -> Result<(),
         ecrire(&format!("Ressources EFI {} ({}) {:04x}:{:02x}:{:02x}.{} detail {:04x} EFI {:016x}",
             d.operation(),d.etape,d.segment,d.bus,d.devfn>>3,d.devfn&7,d.detail,d.statut));
         if d.cause!=0 {ecrire(&format!("Descripteur EFI {} ({})",d.descripteur(),d.cause));}
+        if d.etape==0 && d.detail!=0 {
+            ecrire(&format!("Plages PCI exclues | incertaines {} | imbriquees {} | recouvrements non attribues {}",
+                d.detail&1!=0,d.detail&2!=0,d.detail&4!=0));
+        }
         let etat=match d.hote {0=>"absent",1=>"profil inconnu",2=>"lecture refusee",
             3=>"lecture instable",4=>"stable",_=>"stable, MCHBAR illisible"};
         ecrire(&format!("Pont EFI {etat} | PCIEXBAR {:016x} | MCHBAR {:016x}",d.pcie,d.mch));
