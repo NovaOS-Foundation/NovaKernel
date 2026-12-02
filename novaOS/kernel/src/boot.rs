@@ -289,19 +289,28 @@ pub(crate) fn collecte_pci() -> Option<alloc::vec::Vec<u8>> {
 
 #[cfg(all(target_arch = "x86_64", feature = "novalogs-usb-natif"))]
 pub(crate) fn origine_usb() -> Result<crate::admission_a8::usb::Origine, &'static str> {
-    use crate::admission_a8::usb::{OCTETS, Origine};
+    use crate::admission_a8::usb::{OCTETS_BAR, Origine, taille_remise};
     #[used]
     #[unsafe(link_section = ".limine_requests")]
     static mut REQUEST: [u64; 6] = [
         0xc7b1dd30df4c8b88, 0x0a82e883a194f07b,
-        0x9b54b760e71fa025, 0xb473d20fc5378e69, 0, 0,
+        0x9b54b760e71fa025, 0xb473d20fc5378e69, 1, 0,
     ];
     let va = unsafe { core::ptr::read_volatile((&raw const REQUEST).cast::<u64>().add(5)) };
     let pa = va.checked_sub(memory()?.offset).filter(|p| *p != 0).ok_or("remise USB absente")?;
-    let mut copie = [0; OCTETS];
-    let mut verification = [0; OCTETS];
+    let mut hdr = [0; OCTETS_BAR];
+    if !crate::memory::firmware::copier_remise(pa,&mut hdr) { return Err("entete USB inaccessible"); }
+    let taille = taille_remise(&hdr)?;
+    let tampon = || -> Result<_, &'static str> {
+        let mut v = alloc::vec::Vec::new();
+        v.try_reserve_exact(taille).map_err(|_| "memoire remise USB")?;
+        v.resize(taille,0);
+        Ok(v)
+    };
+    let mut copie = tampon()?;
+    let mut verification = tampon()?;
     if !crate::memory::firmware::copier_remise(pa, &mut copie)
-        || !crate::memory::firmware::copier_remise(pa, &mut verification) || copie != verification {
+        || !crate::memory::firmware::copier_remise(pa, &mut verification) || copie != verification || copie[..OCTETS_BAR] != hdr {
         return Err("remise USB instable ou inaccessible");
     }
     Origine::lire(&copie)

@@ -8,6 +8,7 @@ pub(crate) mod natif;
 #[path = "physical_dma/banc_q35.rs"]
 pub(crate) mod banc_q35;
 #[cfg(any(test, all(target_os = "none", target_arch = "x86_64", feature = "vtd-natif-q35")))]
+#[path = "physical_dma/fermeture.rs"]
 mod fermeture;
 #[cfg(all(target_os="none",target_arch="x86_64",feature="vtd-natif-q35"))]
 mod contention_q35;

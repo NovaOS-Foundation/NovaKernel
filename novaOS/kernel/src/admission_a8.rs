@@ -47,11 +47,18 @@ fn observer(ident: u32, classe: u32, typ: u64, digests: &[u64; 8]) -> Result<u64
 }
 #[cfg(all(feature = "novalogs-usb-natif", feature = "live-logs-6c-qemu"))]
 compile_error!("Le profil USB natif exclut l'autorité xHCI du laboratoire.");
+#[cfg(all(feature = "novalogs-usb-natif", feature = "mmio-temoin-q35"))]
+compile_error!("Le profil USB natif exclut l'aperture fournie par le superviseur.");
 #[cfg(feature = "novalogs-usb-natif")]
 #[path = "../../boot/novalogs/usb/origine.rs"]
 pub(crate) mod usb;
+#[cfg(feature = "novalogs-usb-natif")]
+#[path = "../../boot/novalogs/usb/registres.rs"]
+pub(crate) mod registres_usb;
 
 pub(super) struct Capture {
+    #[cfg(feature = "novalogs-usb-natif")]
+    xhci: Result<registres_usb::Etat, &'static str>,
     #[cfg(feature = "novalogs-usb-natif")]
     usb: Result<(usb::Origine, usize), &'static str>,
     #[cfg(feature = "novalogs-diagnostic-q35")]
@@ -168,6 +175,13 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
     let mut pcie_natif=Vec::new();
     let mut pont_natif=Err("DMAR indisponible");
     let mut decodeurs_natifs=Err("pont hote non attribue");
+    #[cfg(feature = "novalogs-usb-natif")]
+    let usb = boot::origine_usb().and_then(|o| {
+        let i = o.fonction(inv.fonctions.iter().map(|f| (f.segment, f.bus, f.devfn, f.ident, f.classe)))?;
+        Ok((o, i))
+    });
+    #[cfg(feature = "novalogs-usb-natif")]
+    let mut xhci = Err("ECAM ou DMAR indisponible");
     let carte = if unites.is_some() || cfg!(feature = "novalogs-diagnostic-q35") {
         boot::carte_mmio_a8()
     } else { Err("DMAR indisponible") };
@@ -183,12 +197,16 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
                                                    ressources:inv.ressources,exclusions:&exclusions};
                 let pont=obs.pont(&inv.fonctions);
                 pont_natif=pont.as_ref().map(|_|()).map_err(|e|*e);
-                let mut decodeurs=[None;2];
+                let mut decodeurs = if inv.ressources.is_some_and(|r| r.pont.is_some()) { Err("pont hote non verifie") } else { Ok([None; 2]) };
                 if let Ok(ref h)=pont {
-                    decodeurs_natifs=obs.decodeurs_vtd(h).map(|d|{
-                        decodeurs=d;
-                        d.iter().flatten().count()
-                    });
+                    #[cfg(feature = "novalogs-usb-natif")]
+                    if let Ok((o,i)) = &usb {
+                        xhci = obs.xhci(h, &inv.fonctions[*i], o);
+                    }
+                    decodeurs = if inv.diagnostic.is_some_and(|d| d.hote == 5) {
+                        Err("MCHBAR illisible durant la remise EFI")
+                    } else { obs.decodeurs_vtd(h) };
+                    decodeurs_natifs = decodeurs.map(|d| d.iter().flatten().count());
                     for f in inv.fonctions.iter().filter(|f|f.pcie.is_some_and(|o|o.etat>=2)) {
                         pcie_natif.try_reserve(1).map_err(|_|"memoire ECAM")?;
                         let r=obs.config(h,f,ecam_passif::lire).and_then(|v|{
@@ -202,7 +220,7 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
                     }
                 }
                 for &p in &c.unites {
-                    registres.push((p,obs.drhd(p,decodeurs)));
+                    registres.push((p,decodeurs.and_then(|d| obs.drhd(p,d))));
                 }
             }
         }
@@ -210,14 +228,11 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
     let fin = crate::sched::ticks();
     #[cfg(feature = "novalogs-diagnostic-q35")]
     annexes.carte(carte);
-    #[cfg(feature = "novalogs-usb-natif")]
-    let usb = boot::origine_usb().and_then(|o| {
-        let i = o.fonction(inv.fonctions.iter().map(|f| (f.segment, f.bus, f.devfn, f.ident, f.classe)))?;
-        Ok((o, i))
-    });
     Ok(Capture {
         #[cfg(feature = "novalogs-usb-natif")]
         usb,
+        #[cfg(feature = "novalogs-usb-natif")]
+        xhci,
         #[cfg(feature = "novalogs-diagnostic-q35")]
         annexes,
         diagnostic: inv.diagnostic,
@@ -539,6 +554,21 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
                 afficher(&mut console, &format!("USBLEGSUP {legsup:08x} USBLEGCTLSTS {ctlsts:08x}"));
             } else {
                 afficher(&mut console, "xHCI EFI | registres non attribues ou indisponibles");
+            }
+            afficher(&mut console, &format!("xHCI BAR GCD {:02x} | exact {} MMIO {} titulaire PCI {} producteur {} etape {} pairs {}",o.gcd,
+                o.gcd & 2 != 0,o.gcd & 4 != 0,o.gcd & 64 != 0,o.producteur.is_some(),o.etape_racine,o.pairs.len()));
+            match &c.xhci {
+                Ok(v) => afficher(&mut console, &format!("xHCI natif RO | ports {} connectes {} changements {} RUN {} HALT {} BIOS {:?} OS {:?} SMI {:?} CRR {} DCBAA {} EINT {} | {}",
+                    v.ports,v.connectes,v.changements,v.run,v.halt,v.bios,v.os,v.controle_smi,v.commande_active,v.contextes_configures,v.interruption,v.obstacle())),
+                Err(e) => afficher(&mut console, &format!("xHCI natif RO | {e}")),
+            }
+            if let Ok(v) = &c.xhci {
+                match &v.ir0 {
+                    Ok(Some(ir)) => afficher(&mut console, &format!("xHCI IR0 RO | IE {} IP {} ERSTSZ {} ERSTBA {} ERDP {} EHB {}",
+                        ir.active,ir.en_attente,ir.segments,ir.table_configuree,ir.dequeue_configure,ir.gestion_en_cours)),
+                    Ok(None) => afficher(&mut console,"xHCI IR0 | geometrie runtime non attribuee"),
+                    Err(e) => afficher(&mut console,&format!("xHCI IR0 | {e}")),
+                }
             }
             let drhd = c.unites.as_ref().and_then(|u| u.affectations.get(*i)).ok_or("DRHD non resolue")?;
             afficher(&mut console, &format!("xHCI DRHD declaree {drhd:x}"));
