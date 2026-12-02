@@ -255,6 +255,7 @@ impl Rapport {
             }
             let pied=self.screen.height-16;
             dessiner(&mut self.screen,&format!("NovaOS PCI QR {}/{}",i+1,total),pied,8,noir);
+            crate::live_smp::page_optique_rendue();
             crate::hal::log(format_args!("NVQR {}/{}",i+1,total));
             let start=crate::hal::timer::counter();
             while crate::hal::timer::counter().wrapping_sub(start)<delai {core::hint::spin_loop();}

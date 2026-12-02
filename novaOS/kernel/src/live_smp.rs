@@ -7,11 +7,15 @@ use core::sync::atomic::{AtomicU64, Ordering};
 pub(crate) enum Stage {
     Topology = 1, Bsp, Apic, Launch, Online, Handoff, Clock, Users, Compute, Ipc,
     Tlb, Meeting, Migration, Park, Complete,
+    #[cfg(feature = "collecte-pci")]
+    Optical,
 }
-const LABELS: [&str; 16] = ["", "Topologie Limine", "Tache principale", "Calibrage APIC",
+const LABELS: &[&str] = &["", "Topologie Limine", "Tache principale", "Calibrage APIC",
     "Lancement AP", "Attente ordonnanceurs", "Reprise memoire", "Calibrage horloge",
     "Preemption utilisateur", "Calcul distribue", "Aller-retour IPC", "Traductions CPU",
-    "Rendez-vous", "Migration", "Arret des secondaires", "Termine"];
+    "Rendez-vous", "Migration", "Arret des secondaires", "Termine",
+    #[cfg(feature = "collecte-pci")]
+    "Export optique"];
 
 // 0 étape, 1 entrées CPU, 2 entrées ordonnanceur, 3 arrivées RDV, 4 RDV terminés.
 // Chaque bit représente l'indice logique, la liste APIC donne l'identité matérielle.
@@ -70,6 +74,12 @@ pub(crate) fn arm(hz: u64) {
     assert!(hz != 0);
     BUDGET.store(hz.saturating_mul(45), Ordering::Release);
 }
+/// Le BSP a rendu une page complète après le stationnement des AP.
+#[cfg(feature = "collecte-pci")]
+pub(crate) fn page_optique_rendue() {
+    debug_assert_eq!(NOVA6B_PROGRES[0].load(Ordering::Acquire), Stage::Optical as u64);
+    DERNIER_TSC.store(hal::timer::counter(), Ordering::Release);
+}
 pub(crate) fn timeout() -> ! {
     draw();
     live_video::refus(5);
@@ -79,7 +89,7 @@ pub(crate) fn timeout() -> ! {
 // Les appels depuis les boucles de calibrage restent actifs dans ce cas.
 pub(crate) fn check_time() {
     let phase = NOVA6B_PROGRES[0].load(Ordering::Acquire);
-    if phase >= Stage::Bsp as u64 && phase < Stage::Complete as u64
+    if phase >= Stage::Bsp as u64 && phase != Stage::Complete as u64
         && hal::timer::counter().wrapping_sub(DERNIER_TSC.load(Ordering::Acquire))
             >= BUDGET.load(Ordering::Acquire) {
         timeout();

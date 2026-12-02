@@ -202,11 +202,24 @@ pub fn memory() -> Result<MemoryInfo, &'static str> {
     })
 }
 
-pub fn scenario() -> &'static [u8] {
+fn ligne_amorcage() -> &'static [u8] {
     assert!(!RETIRED.load(core::sync::atomic::Ordering::Acquire));
     CMDLINE
         .get_response()
         .map_or(&[], |r| r.cmdline().to_bytes())
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "collecte-pci"))]
+pub(crate) fn sans_collecte() -> bool {
+    ligne_amorcage() == b"smp-test sans-qr"
+}
+
+pub fn scenario() -> &'static [u8] {
+    #[cfg(all(target_arch = "x86_64", feature = "collecte-pci"))]
+    if sans_collecte() {
+        return b"smp-test";
+    }
+    ligne_amorcage()
 }
 
 static RETIRED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);

@@ -452,7 +452,7 @@ fn afficher(console: &mut Option<Rapport>, texte: &str) {
     }
 }
 
-pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="collecte-pci")] collecte: Option<Vec<u8>>) -> ! {
+pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="collecte-pci")] collecte: Option<Result<Vec<u8>, &'static str>>) -> ! {
     use core::sync::atomic::Ordering;
     let online = crate::smp::ONLINE.load(Ordering::Acquire);
     let cpu = crate::smp::count();
@@ -488,13 +488,6 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
     } else {
         Err("framebuffer indisponible")
     };
-    #[cfg(feature="collecte-pci")]
-    if let Some(c) = &mut console {
-        match collecte.as_deref().ok_or("remise de collecte absente").and_then(|data| c.exporter_qr(data, cal[11])) {
-            Ok(()) => afficher(&mut console,"Collecte PCI QR terminee"),
-            Err(e) => resultat=Err(e),
-        }
-    }
     crate::smp_stage!(Park);
     crate::smp::request_park();
     let debut = hal::timer::counter();
@@ -504,6 +497,14 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
             crate::smp::shutdown("admission", format_args!("stationnement incomplet"));
         }
         crate::sched::yield_now();
+    }
+    #[cfg(feature="collecte-pci")]
+    if let (Some(c), Some(collecte)) = (&mut console, collecte) {
+        crate::smp_stage!(Optical);
+        match collecte.and_then(|data| c.exporter_qr(&data, cal[11])) {
+            Ok(()) => afficher(&mut console,"Collecte PCI QR terminee"),
+            Err(e) => resultat=Err(e),
+        }
     }
     let ok = "VERDICT PASSIF OK | arret local | A8 ferme";
     if resultat.is_ok() && !console.as_mut().is_some_and(|c| c.place(ok)) {
