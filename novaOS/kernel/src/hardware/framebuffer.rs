@@ -1,3 +1,4 @@
+#[path="framebuffer/font.rs"]
 mod font;
 
 use limine::framebuffer::{Framebuffer, MemoryModel};
@@ -11,6 +12,12 @@ pub(crate) struct Screen {
 }
 
 impl Screen {
+    #[cfg(test)]
+    pub(crate) fn tampon_test(pixels:&mut [u32], width:usize, height:usize, stride:usize, shifts:[u8;3])->Self {
+        assert!(width<=stride && stride.checked_mul(height)==Some(pixels.len()));
+        Self {base:pixels.as_mut_ptr(),width,height,stride,shifts}
+    }
+
     pub(crate) fn from_limine(fb: &Framebuffer<'_>) -> Result<Self, &'static str> {
         let sizes = [
             fb.red_mask_size(),

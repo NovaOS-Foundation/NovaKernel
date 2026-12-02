@@ -51,6 +51,11 @@ impl Observation<'_> {
         }) {
             return Err("recouvrement RMRR");
         }
+        if !configuration && self.ressources.and_then(|r|r.pont)
+            .and_then(|(v,_)|apertures::ecam_decode(v))
+            .is_some_and(|(b,n)|p<b+n && b<fin) {
+            return Err("recouvrement du decodeur PCIEXBAR");
+        }
         if !configuration
             && self.ecam.iter().any(|e| {
                 let debut = e.base.checked_add(u64::from(e.first_bus) << 20);
@@ -151,23 +156,15 @@ impl Observation<'_> {
             .find(|f| (f.segment, f.bus, f.devfn) == (0, 0, 0) && f.classe_pci() == 0x060000)
             .ok_or("pont hote absent")?;
         let regs = self
-            .ressources
-            .and_then(|r| r.pont)
+            .ressources.ok_or("ressources PCI incompletes : ECAM interdit")?
+            .pont
             .ok_or("PCIEXBAR indisponible")?;
         if !matches!(f.ident, 0x29c08086 | 0x19108086 | 0x9a148086) {
             return Err("decodeur hote inconnu");
         }
         let (config, n) = apertures::ecam_decode(regs.0).ok_or("geometrie PCIEXBAR")?;
-        let fene = self
-            .ecam
-            .iter()
-            .find(|e| {
-                e.segment == 0
-                    && e.first_bus == 0
-                    && e.base == config
-                    && ((u64::from(e.last_bus) + 1) << 20) == n
-            })
-            .ok_or("PCIEXBAR et MCFG discordants")?;
+        let bus_max=apertures::bus_annonces(config,n,self.ecam.iter()
+            .map(|e|(e.base,e.segment,e.first_bus,e.last_bus)))?;
         // Limiter la prise en charge aux deux registres VT BAR 64 bits communs.
         let mch = (f.ident != 0x29c08086)
             .then(|| apertures::mch_decode(regs.1))
@@ -177,7 +174,7 @@ impl Observation<'_> {
             mch,
             ident: f.ident,
             regs,
-            bus_max: fene.last_bus,
+            bus_max,
         };
         self.verifier_pont(&pont)?;
         Ok(pont)

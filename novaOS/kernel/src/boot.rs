@@ -152,7 +152,8 @@ pub(crate) fn surface_live(heritee: bool) -> Option<crate::hardware::framebuffer
     let pa = (base as u64).checked_sub(offset)?;
     let fin = pa.checked_add(bytes as u64)?;
     let map = MAP.get_response()?.entries();
-    if offset < 0xffff800000000000 || base % 4096 != 0 || bytes > 128 * 1024 * 1024
+    if offset < 0xffff800000000000 || base % 4096 != 0
+        || (!cfg!(feature="live-admission-a8") && bytes > 128 * 1024 * 1024)
         || map.len() > 4096
     {
         return None;
@@ -237,6 +238,14 @@ pub(crate) fn inventaire_a8() -> Option<alloc::vec::Vec<u8>> {
     // La réponse Limine est une adresse HHDM. Copier via le mappeur RO/NX de la HAL.
     let va = unsafe { core::ptr::read_volatile((&raw const REQUETE).cast::<u64>().add(5)) };
     let pa = va.checked_sub(info.offset)?;
-    let mut copie = alloc::vec![0; 4096];
-    (pa != 0 && crate::memory::firmware::copier_remise(pa, &mut copie)).then_some(copie)
+    let mut hdr=[0u8; 84];
+    if pa==0 || !crate::memory::firmware::copier_remise(pa,&mut hdr) {return None;}
+    let n=if hdr.starts_with(b"NVPCIR02") {
+        let n=u32::from_le_bytes(hdr[80..84].try_into().ok()?) as usize;
+        (136..=crate::admission_a8::rapport::BUDGET).contains(&n).then_some(n)?
+    } else {4096};
+    let mut copie=alloc::vec::Vec::new();
+    copie.try_reserve_exact(n).ok()?;
+    copie.resize(n,0);
+    (crate::memory::firmware::copier_remise(pa,&mut copie) && copie[..84]==hdr).then_some(copie)
 }

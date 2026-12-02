@@ -46,6 +46,7 @@ fn observer(ident: u32, classe: u32, typ: u64, digests: &[u64; 8]) -> Result<u64
     Ok(code & 0xff)
 }
 pub(super) struct Capture {
+    diagnostic: Option<rapport::Diagnostic>,
     secure: bool,
     modele: alloc::string::String,
     fonctions: Vec<rapport::Fonction>,
@@ -192,6 +193,7 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
     }
     let fin = crate::sched::ticks();
     Ok(Capture {
+        diagnostic: inv.diagnostic,
         secure: inv.secure,
         modele: inv.modele.unwrap_or("indetermine").into(),
         fonctions: inv.fonctions,
@@ -226,6 +228,21 @@ fn bilan(inv: Capture, tsc_hz: u64, ecrire: &mut impl FnMut(&str)) -> Result<(),
     } else {
         "Secure Boot inactif | origine USB UEFI | confiance reduite"
     });
+    if let Some(d)=inv.diagnostic {
+        ecrire(&format!("Ressources EFI {} ({}) {:04x}:{:02x}:{:02x}.{} detail {:04x} EFI {:016x}",
+            d.operation(),d.etape,d.segment,d.bus,d.devfn>>3,d.devfn&7,d.detail,d.statut));
+        if d.cause!=0 {ecrire(&format!("Descripteur EFI {} ({})",d.descripteur(),d.cause));}
+        let etat=match d.hote {0=>"absent",1=>"profil inconnu",2=>"lecture refusee",
+            3=>"lecture instable",4=>"stable",_=>"stable, MCHBAR illisible"};
+        ecrire(&format!("Pont EFI {etat} | PCIEXBAR {:016x} | MCHBAR {:016x}",d.pcie,d.mch));
+        if d.hote>=4 {
+            match rapport::apertures::ecam_decode(d.pcie) {
+                Some((base,n))=>ecrire(&format!("Decodeur EFI actif {:x} {} Mio | lecture native separee",base,n>>20)),
+                None if d.pcie&1==0=>ecrire("Decodeur EFI desactive"),
+                None=>ecrire("Decodeur EFI actif | taille ou base hors profil"),
+            }
+        }
+    }
     ecrire(&format!("Modele SMBIOS : {}", inv.modele));
     let (nom, sig) = cpu();
     let nom = core::str::from_utf8(&nom)
@@ -437,6 +454,11 @@ pub(super) fn executer(capture: Result<Capture, &'static str>) -> ! {
     let cpu = crate::smp::count();
     let cal = crate::arch::releve_journal();
     let mut console = crate::live_video::prendre_surface().and_then(Rapport::new);
+    afficher(&mut console,"Console paginee 8x8 | journal RAM");
+    if let Some(c)=&console {
+        let (w,h,cols,rows)=c.surface();
+        afficher(&mut console,&format!("Surface {w}x{h} | {cols} colonnes {rows} lignes dont 1 de statut"));
+    }
     let minuterie = match cal[0] {
         1 => "xAPIC",
         2 => "x2APIC",
@@ -473,13 +495,19 @@ pub(super) fn executer(capture: Result<Capture, &'static str>) -> ! {
         crate::sched::yield_now();
     }
     let ok = "VERDICT PASSIF OK | arret local | A8 ferme";
-    if resultat.is_ok() && !console.as_ref().is_some_and(|c| c.fits(ok)) {
-        resultat = Err("rapport trop grand pour la surface");
+    if resultat.is_ok() && !console.as_mut().is_some_and(|c| c.place(ok)) {
+        resultat = Err("journal RAM plein");
     }
     crate::smp_stage!(Complete);
+    let succes = resultat.is_ok();
     let terminal = resultat.err().map(|m| format!("REFUS {m} | arret local"));
     let texte = terminal.as_deref().unwrap_or(ok);
     afficher(&mut console, texte);
+    if let Some(c)=&mut console {
+        c.terminer(succes);
+        let (utilise,alloue)=c.memoire();
+        hal::log(format_args!("Console RAM UTF-8 {utilise}/{alloue} octets"));
+    }
     nova_a8_terminal()
 }
 #[inline(never)]
