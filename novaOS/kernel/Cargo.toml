@@ -12,7 +12,9 @@ bench = false
 
 [features]
 vtd-natif-q35 = ["materiel-lab"]
+vtd-nsh-q35 = ["vtd-natif-q35"]
 live-admission-a8 = ["live-apic-6b1"]
+mmio-temoin-q35 = ["live-admission-a8"]
 novafs-t4-relay-f1 = ["novafs-t4-flight"]
 novafs-t4-relay-f2 = ["novafs-t4-flight"]
 novafs-t4-replay = ["novafs-transactions-t3"]

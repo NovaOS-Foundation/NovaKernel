@@ -568,9 +568,14 @@ pub(crate) fn executer_pilote_vtd(
         } else { (pilote, None) }
     };
     let (child, pair) = groupe;
-    if let Some((service, client)) = pair {
+    if let Some((service, client, shell)) = pair {
         let rc = client.join();
         let rs = service.join();
+        if let Some(shell) = shell {
+            let resultat = shell.join();
+            hal::log(format_args!("VTDM nsh {resultat:?}"));
+            if resultat != Outcome::Exit(0) { return Err("session nsh"); }
+        }
         hal::log(format_args!("VTDM Ethernet v1 client={rc:?} service={rs:?}"));
         if rc != Outcome::Exit(0) || rs != Outcome::Exit(0) {
             let _ = child.join();

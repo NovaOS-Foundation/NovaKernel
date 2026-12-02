@@ -33,6 +33,13 @@ pub fn leaf(frame: u64, access: Access, cache: u64) -> u64 {
             Access::ReadExecute => 0,
         }
 }
+#[cfg(feature="live-admission-a8")]
+pub fn racine_lecture_seule() -> u64 {
+    let cr3:u64;
+    // Sûreté : lecture de la racine courante du BSP en mode long.
+    unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)); }
+    cr3 & !4095
+}
 pub fn root() -> Result<u64> {
     let (cr3, cr4, mut cr0): (u64, u64, u64);
     let efer: u32;

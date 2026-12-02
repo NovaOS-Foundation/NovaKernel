@@ -199,6 +199,30 @@ impl AddressSpace {
         }
     }
 
+    /// L'espace actif du BSP est construit par NovaOS en feuilles de 4 Kio.
+    /// Vérifier aussi les alias en dehors du HHDM avant de changer de type PAT.
+    #[cfg(all(target_arch = "x86_64", feature = "live-admission-a8"))]
+    pub(super) fn verifier_sans_alias(&self, frames: &Frames, page: u64) -> Result<()> {
+        fn parcourir(frames:&Frames, table:u64, niveau:usize, page:u64) -> Result<()> {
+            if !frames.managed(table) || table==page {return Err(Error::Reserved)}
+            for slot in 0..512 {
+                let e=frames.entry(table,slot);
+                if e==0 {continue}
+                let base=e & PHYS_MASK;
+                if e&1 == 0 {return Err(Error::Geometry)}
+                if niveau==3 {
+                    if base==page {return Err(Error::Occupied)}
+                } else {
+                    if !paging::matches(e,paging::table(base)) {return Err(Error::Geometry)}
+                    parcourir(frames,base,niveau+1,page)?;
+                }
+            }
+            Ok(())
+        }
+        if self.user || paging::racine_lecture_seule() != self.root {return Err(Error::Mode)}
+        parcourir(frames,self.root,0,page)
+    }
+
     pub(super) fn direct_alias(&self, frames: &Frames, pa: u64) -> Result<DirectAlias> {
         let va = frames.info.offset + pa;
         let table = self.path(frames, va)?[3];

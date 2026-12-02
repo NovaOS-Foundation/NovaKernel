@@ -13,8 +13,10 @@ use core::arch::x86_64::__cpuid;
 #[path = "../../boot/preparation-a8/plan.rs"]
 mod plan;
 #[path = "../../boot/preparation-a8/rapport.rs"]
-mod rapport;
+pub(crate) mod rapport;
 
+#[path = "../../boot/preparation-a8/ecam_passif.rs"]
+mod ecam_passif;
 const GESTIONNAIRE: &[u8] = include_bytes!(env!("NOVA_A8_GESTIONNAIRE"));
 const ALX: &[u8] = include_bytes!(concat!(env!("NOVA_PAQUETS_ETHERNET"), "/alx.elf"));
 const INTEL: &[u8] = include_bytes!(concat!(env!("NOVA_PAQUETS_ETHERNET"), "/e1000e.elf"));
@@ -51,7 +53,10 @@ pub(super) struct Capture {
     unites: Option<novaos_vtd_multi::CouvertureDeclaree>,
     refus: Option<(novaos_vtd_multi::Refus, novaos_vtd_multi::Position)>,
     structures: Option<novaos_vtd_multi::Declarations>,
-    registres: Vec<(u64, Result<physical_dma::lecture::Capacites, &'static str>)>,
+    registres: Vec<(u64, Result<(&'static str, physical_dma::lecture::Capacites), &'static str>)>,
+    pcie_natif:Vec<(u16,Result<ecam_passif::Inventaire,&'static str>)>,
+    pont_natif:Result<(),&'static str>,
+    decodeurs_natifs:Result<usize,&'static str>,
     dmar_vue: bool,
     ioapic: bool,
     hpet: bool,
@@ -92,6 +97,14 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
     let mut refus = None;
     let mut structures = None;
     let mut ioapic = false;
+    let mut exclusions = Vec::new();
+    let mut ajouter = |base:u64| -> Result<(),acpi::Error> {
+        let page=base & !4095;
+        let fin=page.checked_add(4096).ok_or(acpi::Error::Address)?;
+        exclusions.try_reserve(1).map_err(|_|acpi::Error::NoMemory)?;
+        exclusions.push(page..fin);
+        Ok(())
+    };
     let infos = acpi::discover_with(
         boot::rsdp_physical().ok_or("RSDP")?,
         firmware::copy_acpi,
@@ -108,12 +121,25 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
                     Err(e) => refus = Some((e, pos)),
                 }
             }
+            if sig == *b"HPET" {
+                if t.len()<56 || t[40]!=0 {return Err(acpi::Error::Format)}
+                ajouter(u64::from_le_bytes(t[44..52].try_into().unwrap()))?;
+            }
             if sig == *b"APIC" {
+                if t.len()<44 {return Err(acpi::Error::Length);}
+                ajouter(u64::from(u32::from_le_bytes(t[36..40].try_into().unwrap())))?;
                 let mut r = t.get(44..).ok_or(acpi::Error::Length)?;
                 while !r.is_empty() {
                     let n = usize::from(*r.get(1).ok_or(acpi::Error::Length)?);
                     if n < 2 || n > r.len() {
                         return Err(acpi::Error::Length);
+                    }
+                    if r[0]==1 {
+                        if n<12 {return Err(acpi::Error::Format)}
+                        ajouter(u64::from(u32::from_le_bytes(r[4..8].try_into().unwrap())))?;
+                    } else if r[0]==5 {
+                        if n<12 {return Err(acpi::Error::Format)}
+                        ajouter(u64::from_le_bytes(r[4..12].try_into().unwrap()))?;
                     }
                     ioapic |= r[0] == 1;
                     r = &r[n..];
@@ -124,13 +150,44 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
     )
     .map_err(|_| "inventaire ACPI invalide")?;
     let mut registres = Vec::new();
+    let mut pcie_natif=Vec::new();
+    let mut pont_natif=Err("DMAR indisponible");
+    let mut decodeurs_natifs=Err("pont hote non attribue");
     if let Some(c) = &unites {
         let carte = boot::carte_mmio_a8();
         registres.try_reserve_exact(c.unites.len()).map_err(|_| "memoire DRHD")?;
-        for &page in &c.unites {
-            let r = carte.as_ref().map_err(|e| *e).and_then(|(map, stride)|
-                firmware::observer_drhd(page, c, map, *stride, &infos.ecam));
-            registres.push((page, r));
+        match carte {
+            Err(e)=>{
+                pont_natif=Err(e);
+                registres.extend(c.unites.iter().map(|&p|(p,Err(e))));
+            }
+            Ok((map,pas))=>{
+                let obs=firmware::mmio::Observation{carte:&map,pas,unites:c,ecam:&infos.ecam,
+                                                   ressources:inv.ressources,exclusions:&exclusions};
+                let pont=obs.pont(&inv.fonctions);
+                pont_natif=pont.as_ref().map(|_|()).map_err(|e|*e);
+                let mut decodeurs=[None;2];
+                if let Ok(ref h)=pont {
+                    decodeurs_natifs=obs.decodeurs_vtd(h).map(|d|{
+                        decodeurs=d;
+                        d.iter().flatten().count()
+                    });
+                    for f in inv.fonctions.iter().filter(|f|f.pcie.is_some_and(|o|o.etat>=2)) {
+                        pcie_natif.try_reserve(1).map_err(|_|"memoire ECAM")?;
+                        let r=obs.config(h,f,ecam_passif::lire).and_then(|v|{
+                            let o=f.pcie.unwrap();
+                            if o.etat==2 && (v.acs,v.supports,v.actifs)!=(o.acs,o.disponibles,o.actifs) {
+                                return Err("contradiction EFI/ECAM");
+                            }
+                            Ok(v)
+                        });
+                        pcie_natif.push((u16::from_be_bytes([f.bus,f.devfn]),r));
+                    }
+                }
+                for &p in &c.unites {
+                    registres.push((p,obs.drhd(p,decodeurs)));
+                }
+            }
         }
     }
     let fin = crate::sched::ticks();
@@ -143,6 +200,9 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
         refus,
         structures,
         registres,
+        pont_natif,
+        decodeurs_natifs,
+        pcie_natif,
         dmar_vue,
         ioapic,
         hpet: infos.tables.contains(b"HPET"),
@@ -211,10 +271,31 @@ fn bilan(inv: Capture, tsc_hz: u64, ecrire: &mut impl FnMut(&str)) -> Result<(),
         };
         ecrire(&format!("VT-d refus {raison:?} | {detail}"));
     }
+    match inv.pont_natif {
+        Ok(())=>ecrire("PCIEXBAR et MCFG concordants | ECAM CPU RO UC NX"),
+        Err(e)=>ecrire(&format!("ECAM natif indisponible : {e}")),
+    }
+    if inv.pont_natif.is_ok() {
+        match inv.decodeurs_natifs {
+            Ok(n)=>ecrire(&format!("Decodeurs VT-d actifs et stables dans MCHBAR : {n}")),
+            Err(e)=>ecrire(&format!("Decodeurs VT-d du chipset indisponibles : {e}")),
+        }
+    }
+    for (rid,lecture) in &inv.pcie_natif {
+        match lecture {
+            Ok(v)=>{
+                let acs=v.acs.map(|(c,a)|format!("{c:04x}/{a:04x}")).unwrap_or_else(||"absent".into());
+                let reste=if v.opaque {" | taille inconnue ailleurs"} else {""};
+                ecrire(&format!("ECAM {rid:04x} ACS {acs} ATS/PRI/PASID {:x}/{:x}{reste}",v.supports,v.actifs));
+            }
+            Err(e)=>ecrire(&format!("ECAM {rid:04x} : {e}")),
+        }
+    }
     for (base, etat) in &inv.registres {
         match etat {
             Err(motif) => ecrire(&format!("DRHD {base:x} | registres non etablis : {motif}")),
-            Ok(r) => {
+            Ok((source,r)) => {
+                ecrire(&format!("Reservation MMIO {base:x} {source} | CPU RO UC NX"));
                 ecrire(&format!("DRHD {base:x} v{:x} TES {} IRES {}", r.version, r.gsts >> 31, (r.gsts >> 25) & 1));
                 ecrire(&format!("CAP {:016x} ECAP {:016x}", r.cap, r.ecap));
                 ecrire(&format!("GSTS {:08x} FSTS {:08x}", r.gsts, r.fsts));
@@ -292,8 +373,8 @@ fn bilan(inv: Capture, tsc_hz: u64, ecrire: &mut impl FnMut(&str)) -> Result<(),
         match o.etat {
             0 => ecrire(&format!("Heritage {etiquette} {:04x}:{rid:04x} PCIe indetermine",f.segment)),
             1 => ecrire(&format!("Heritage {etiquette} {:04x}:{rid:04x} BME {} PCIe non declare",f.segment,(o.commande>>2)&1)),
-            3..=5 => {
-                let motif = match o.etat { 3 => "illisible", 4 => "invalide", _ => "instable" };
+            3..=6 => {
+                let motif = match o.etat { 3 => "illisible", 4 => "invalide", 5 => "instable", _ => "version non prise en charge" };
                 ecrire(&format!("Heritage {etiquette} {:04x}:{rid:04x} BME {} PCIe {:x} etendu {motif}",
                     f.segment,(o.commande>>2)&1,o.type_port));
             }

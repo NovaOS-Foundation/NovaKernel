@@ -50,6 +50,7 @@ fn hpet_borne_au_groupe_alias_et_controles_acs_du_chemin() {
 #[test]
 fn preuve_acs_absente_perimee_ou_non_isolante_refusee() {
     for (offset, valeur) in [
+        (0x104, 0x0000001f), // Capacités du pont présentes, contrôles désactivés.
         (0x104, 0x000f001f),
         (0x104, 0x005f005f),
         (0x68, 32),

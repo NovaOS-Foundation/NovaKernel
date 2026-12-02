@@ -13,12 +13,36 @@ pub(crate) struct Capacites {
     pub interruptions: Option<bool>,
 }
 
+#[cfg(test)]
 /// Chaque page de l'aperture EFI doit également être une DRHD distincte.
 /// Une fenêtre MMIO générique, même UC, ne suffit pas.
 pub(crate) fn page_mmio_efi(map: &[u8], stride: usize, page: u64, unites: &[u64])
     -> Result<(), &'static str>
 {
-    if page == 0 || page & 4095 != 0 || !(40..=256).contains(&stride)
+    if aperture_efi(map,stride,page,unites)? {Ok(())} else {Err("absent de la carte EFI")}
+}
+
+pub(crate) fn aperture_efi(map:&[u8], stride:usize, page:u64, unites:&[u64])
+    -> Result<bool,&'static str>
+{
+    let Some((base,limit,count))=description_efi(map,stride,page)? else {return Ok(false)};
+    if count > unites.len() as u64 { return Err("aperture EFI non attribuee"); }
+    for p in (base..limit).step_by(4096) {
+        if unites.iter().filter(|&&u| u == p).count() != 1 {
+            return Err("aperture EFI non attribuee");
+        }
+    }
+    Ok(true)
+}
+
+/// Vérifie les exclusions EFI même lorsque le propriétaire vient du chipset.
+pub(crate) fn description_efi(map:&[u8], stride:usize, page:u64)
+    -> Result<Option<(u64,u64,u64)>, &'static str> {
+    description_region(map,stride,page,None)
+}
+pub(crate) fn description_region(map:&[u8], stride:usize, page:u64, ecam:Option<(u64,u64)>)
+    -> Result<Option<(u64,u64,u64)>, &'static str> {
+    if map.is_empty() || page == 0 || page & 4095 != 0 || !(40..=256).contains(&stride)
         || stride % 8 != 0 || map.len() % stride != 0 {
         return Err("geometrie EFI/DRHD");
     }
@@ -37,18 +61,17 @@ pub(crate) fn page_mmio_efi(map: &[u8], stride: usize, page: u64, unites: &[u64]
             }
         }
     }
-    let (base, limit, count, desc) = aperture.ok_or("absent de la carte EFI")?;
-    if desc[..4] != 11u32.to_le_bytes() { return Err("EFI type autre que MMIO"); }
+    let Some((base, limit, count, desc)) = aperture else {return Ok(None)};
     let attr = u64::from_le_bytes(desc[32..40].try_into().unwrap());
+    if desc[..4]==0u32.to_le_bytes() && ecam==Some((base,limit-base)) &&
+        attr & 0x8000_0000_0000_201e==0 {
+        return Ok(Some((base,limit,count)));
+    }
+    if desc[..4] != 11u32.to_le_bytes() { return Err("EFI type autre que MMIO"); }
+    if attr & (1u64 << 63) != 0 { return Err("ressource runtime EFI"); }
     if attr & 0x2000 != 0 { return Err("lecture interdite EFI"); }
     if attr & 0x1f != 1 { return Err("cache EFI autre que UC seul"); }
-    if count > unites.len() as u64 { return Err("aperture EFI non attribuee"); }
-    for p in (base..limit).step_by(4096) {
-        if unites.iter().filter(|&&u| u == p).count() != 1 {
-            return Err("aperture EFI non attribuee");
-        }
-    }
-    Ok(())
+    Ok(Some((base,limit,count)))
 }
 
 /// # Safety
@@ -70,6 +93,7 @@ pub(crate) unsafe fn lire(base: usize) -> Result<Capacites, &'static str> {
         || gsts == u32::MAX
         || gsts != r32(0x1cusize)
         || version != r32(0usize)
+        || cap != r64(8usize) || ecap != r64(16usize)
     {
         return Err("registres invalides ou instables");
     }
