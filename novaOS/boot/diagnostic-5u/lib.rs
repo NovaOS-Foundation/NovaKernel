@@ -449,6 +449,8 @@ pub struct CouvertureDeclaree {
 pub struct Declarations {
     /// Segment, base déclarée et indicateur INCLUDE_PCI_ALL.
     pub drhd: Vec<(u16, u64, bool)>,
+    /// (base, type de portée, device, fonction) pour une portée PCI unique du bus zéro.
+    pub directes: Vec<(u64, u8, u8, u8)>,
     pub rmrr: usize,
     pub autres: usize,
 }
@@ -457,15 +459,21 @@ pub fn structures(table: &[u8]) -> Option<Declarations> {
     if table.len() > 16384 || table.get(..4)? != b"DMAR"
         || u32::from_le_bytes(table.get(4..8)?.try_into().ok()?) as usize != table.len() { return None; }
     let mut tail = table.get(48..)?;
-    let mut declarations = Declarations { drhd: Vec::new(), rmrr: 0, autres: 0 };
+    let mut declarations = Declarations { drhd: Vec::new(), directes: Vec::new(), rmrr: 0, autres: 0 };
     while !tail.is_empty() {
         let head = tail.get(..4)?;
         let len = usize::from(u16::from_le_bytes([head[2],head[3]]));
         match u16::from_le_bytes([head[0],head[1]]) {
             0 if len >= 16 => {
                 let r = tail.get(..len)?;
-                ajouter(&mut declarations.drhd, (u16::from_le_bytes([r[6],r[7]]),
-                    u64::from_le_bytes(r[8..16].try_into().ok()?), r[4]&1 != 0)).ok()?;
+                let base = u64::from_le_bytes(r[8..16].try_into().ok()?);
+                let segment = u16::from_le_bytes([r[6], r[7]]);
+                ajouter(&mut declarations.drhd, (segment, base, r[4]&1 != 0)).ok()?;
+                if segment == 0 && r[4] == 0 {
+                    if let &[genre @ (1 | 2), 8, 0, 0, 0, 0, dev @ 0..=31, f @ 0..=7] = &r[16..] {
+                        ajouter(&mut declarations.directes, (base, genre, dev, f)).ok()?;
+                    }
+                }
             }
             1 if len >= 24 => declarations.rmrr += 1,
             0 | 1 => return None,

@@ -9,6 +9,7 @@ pub(crate) struct Capacites {
     pub gsts: u32,
     pub fsts: u32,
     pub racine: bool,
+    pub mode_racine: u8,
     pub file: Option<bool>,
     pub interruptions: Option<bool>,
 }
@@ -80,6 +81,10 @@ pub(crate) fn description_region(map:&[u8], stride:usize, page:u64, ecam:Option<
 pub(crate) unsafe fn lire(base: usize) -> Result<Capacites, &'static str> {
     let r32 = |off| unsafe { ((base + off) as *const u32).read_volatile() };
     let r64 = |off| unsafe { ((base + off) as *const u64).read_volatile() };
+    observer(r32, r64)
+}
+
+pub(crate) fn observer(r32: impl Fn(usize) -> u32, r64: impl Fn(usize) -> u64) -> Result<Capacites, &'static str> {
     let version = r32(0usize);
     if version >> 4 != 1 && version >> 4 != 2 {
         return Err("version VT-d non reconnue");
@@ -92,6 +97,7 @@ pub(crate) unsafe fn lire(base: usize) -> Result<Capacites, &'static str> {
         || ecap == u64::MAX
         || gsts == u32::MAX
         || gsts != r32(0x1cusize)
+        || fsts != r32(0x34)
         || version != r32(0usize)
         || cap != r64(8usize) || ecap != r64(16usize)
     {
@@ -111,6 +117,7 @@ pub(crate) unsafe fn lire(base: usize) -> Result<Capacites, &'static str> {
         gsts,
         fsts,
         racine: rt & !4095 != 0,
+        mode_racine: ((rt >> 10) & 3) as u8,
         file: iq.map(|v| v & !4095 != 0),
         interruptions: ir.map(|v| v & !4095 != 0),
     })

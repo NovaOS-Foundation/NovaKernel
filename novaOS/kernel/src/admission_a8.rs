@@ -52,7 +52,6 @@ compile_error!("Le profil USB natif exclut l'aperture fournie par le superviseur
 #[cfg(feature = "novalogs-usb-natif")]
 #[path = "../../boot/novalogs/usb/origine.rs"]
 pub(crate) mod usb;
-#[cfg(feature = "novalogs-usb-natif")]
 #[path = "../../boot/novalogs/usb/registres.rs"]
 pub(crate) mod registres_usb;
 
@@ -185,6 +184,11 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
     let carte = if unites.is_some() || cfg!(feature = "novalogs-diagnostic-q35") {
         boot::carte_mmio_a8()
     } else { Err("DMAR indisponible") };
+    #[cfg(feature = "novalogs-usb-natif")]
+    let pairs = usb.as_ref().ok().and_then(|(o,_)|
+        (o.segment == 0 && o.bus == 0 && !o.pairs.is_empty()).then_some(o.pairs.as_slice()));
+    #[cfg(not(feature = "novalogs-usb-natif"))]
+    let pairs = None;
     if let Some(c) = &unites {
         registres.try_reserve_exact(c.unites.len()).map_err(|_| "memoire DRHD")?;
         match &carte {
@@ -194,10 +198,10 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
             }
             Ok((map,pas))=>{
                 let obs=firmware::mmio::Observation{carte:map,pas:*pas,unites:c,ecam:&infos.ecam,
-                                                   ressources:inv.ressources,exclusions:&exclusions};
+                                                   ressources:inv.ressources,exclusions:&exclusions,pairs};
                 let pont=obs.pont(&inv.fonctions);
                 pont_natif=pont.as_ref().map(|_|()).map_err(|e|*e);
-                let mut decodeurs = if inv.ressources.is_some_and(|r| r.pont.is_some()) { Err("pont hote non verifie") } else { Ok([None; 2]) };
+                let mut decodeurs = Err("pont hote non verifie");
                 if let Ok(ref h)=pont {
                     #[cfg(feature = "novalogs-usb-natif")]
                     if let Ok((o,i)) = &usb {
@@ -206,7 +210,7 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
                     decodeurs = if inv.diagnostic.is_some_and(|d| d.hote == 5) {
                         Err("MCHBAR illisible durant la remise EFI")
                     } else { obs.decodeurs_vtd(h) };
-                    decodeurs_natifs = decodeurs.map(|d| d.iter().flatten().count());
+                    decodeurs_natifs = decodeurs.map(|d| d.nombre());
                     for f in inv.fonctions.iter().filter(|f|f.pcie.is_some_and(|o|o.etat>=2)) {
                         pcie_natif.try_reserve(1).map_err(|_|"memoire ECAM")?;
                         let r=obs.config(h,f,ecam_passif::lire).and_then(|v|{
@@ -220,7 +224,15 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
                     }
                 }
                 for &p in &c.unites {
-                    registres.push((p,decodeurs.and_then(|d| obs.drhd(p,d))));
+                    let lire = || {
+                        let desc = structures.as_ref().ok_or("declarations DRHD manquantes")?;
+                        let (_, _, defaut) = desc.drhd.iter().find(|&&(seg, b, _)| seg == 0 && b == p)
+                            .ok_or("DRHD non attribuee au segment zero")?;
+                        let portee = desc.directes.iter().find(|x| x.0 == p)
+                            .map(|&(_, genre, dev, f)| (genre, dev, f));
+                        obs.drhd(p, pont.as_ref().ok(), decodeurs?, rapport::decodeurs::portee(*defaut, portee))
+                    };
+                    registres.push((p, lire()));
                 }
             }
         }
@@ -362,6 +374,12 @@ fn bilan(inv: &Capture, tsc_hz: u64, ecrire: &mut impl FnMut(&str)) -> Result<()
                 ecrire(&format!("DRHD {base:x} v{:x} TES {} IRES {}", r.version, r.gsts >> 31, (r.gsts >> 25) & 1));
                 ecrire(&format!("CAP {:016x} ECAP {:016x}", r.cap, r.ecap));
                 ecrire(&format!("GSTS {:08x} FSTS {:08x}", r.gsts, r.fsts));
+                ecrire(&format!("VT-d MGAW {} bits SAGAW {:#x} SMTS {} FLTS {} SLTS {}",
+                    ((r.cap >> 16) & 63) + 1, (r.cap >> 8) & 31, (r.ecap >> 43) & 1,
+                    (r.ecap >> 47) & 1, (r.ecap >> 46) & 1));
+                ecrire(&format!("RTADDR.TTM {} | QI {}/{} IR {}/{} | domaines inconnus",
+                    r.mode_racine, (r.ecap >> 1) & 1, (r.gsts >> 26) & 1,
+                    (r.ecap >> 3) & 1, (r.gsts >> 25) & 1));
                 let present = |v| match v { Some(true) => "1", Some(false) => "0", None => "n/a" };
                 ecrire(&format!("Ressources programmees RT {} IQ {} IR {} | propriete inconnue",
                     u8::from(r.racine), present(r.file), present(r.interruptions)));

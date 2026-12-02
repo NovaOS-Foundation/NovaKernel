@@ -699,3 +699,19 @@ fn rmrr_et_drhd_au_dela_du_premier_mot() {
 
 #[path = "tests_groupes.rs"]
 mod groupes;
+
+#[test]
+fn portees_directes_distinguent_l_endpoint_et_le_sous_arbre() {
+    for (typ,dev,f) in [(1,2,0),(1,5,0),(2,7,0),(2,7,3)] {
+        let t=table(&[record(0,0,0,U1,None,&scope(typ,0,&[[dev,f]]))]);
+        assert_eq!(structures(&t).unwrap().directes,[(U1,typ,dev,f)]);
+    }
+    for sc in [scope(2,1,&[[7,0]]), scope(1,0,&[[7,0],[0,0]]),
+               [scope(2,0,&[[7,0]]),scope(2,0,&[[7,1]])].concat()] {
+        assert!(structures(&table(&[record(0,0,0,U1,None,&sc)])).unwrap().directes.is_empty());
+    }
+    let sc=scope(1,0,&[[2,0]]);
+    for (flags,seg) in [(1,0),(0,1)] {
+        assert!(structures(&table(&[record(0,flags,seg,U1,None,&sc)])).unwrap().directes.is_empty());
+    }
+}

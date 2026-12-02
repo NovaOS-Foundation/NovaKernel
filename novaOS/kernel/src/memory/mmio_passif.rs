@@ -5,6 +5,7 @@ use crate::{
     admission_a8::rapport::{
         Fonction,
         apertures::{self, Ressources},
+        decodeurs::{self, Decodeurs, Famille, Portee},
     },
     hardware::{acpi::Ecam, physical_dma::lecture},
 };
@@ -20,6 +21,7 @@ pub(crate) struct Observation<'a> {
     pub ecam: &'a [Ecam],
     pub ressources: Option<Ressources<'a>>,
     pub exclusions: &'a [Range<u64>],
+    pub pairs: Option<&'a [[u32;14]]>,
 }
 
 // Les champs sont privés ; seul le rapprochement PCIEXBAR/MCFG les construit.
@@ -27,6 +29,8 @@ pub(crate) struct Pont {
     config: u64,
     mch: Option<u64>,
     ident: u32,
+    classe_revision: u32,
+    famille: Famille,
     regs: (u64, u64),
     bus_max: u8,
 }
@@ -41,16 +45,8 @@ impl Observation<'_> {
     }
     fn verifier_page(&self, p: u64, configuration: bool, bar_normalise: Option<(u64,u64)>, gcd_usb: Option<(u64,u64)>) -> Releve<()> {
         let fin = p.checked_add(PAGE).ok_or("fin de page")?;
-        if self.exclusions.iter().any(|e| p < e.end && e.start < fin) {
-            return Err("registre HPET/APIC");
-        }
-        if self.unites.reservations.iter().any(|(_, r)| {
-            r.debut
-                .checked_add(r.octets)
-                .is_none_or(|f| p < f && r.debut < fin)
-        }) {
-            return Err("recouvrement RMRR");
-        }
+        decodeurs::exclure_acpi(p, self.exclusions,
+            self.unites.reservations.iter().map(|(_, r)| (r.debut, r.octets)))?;
         if !configuration && self.ressources.and_then(|r|r.pont)
             .and_then(|(v,_)|apertures::ecam_decode(v))
             .is_some_and(|(b,n)|p<b+n && b<fin) {
@@ -147,7 +143,10 @@ impl Observation<'_> {
             return Err("propriete chipset ambigue");
         }
         self.verifier_page(p, configuration, None, None)?;
-        lecture::description_region(self.carte, self.pas, p, self.ecam_reserve(configuration))?;
+        let efi = lecture::description_region(self.carte, self.pas, p, self.ecam_reserve(configuration))?;
+        if !configuration {
+            decodeurs::reservation(p, efi.is_some(), self.ressources.ok_or("ressources chipset absentes")?)?;
+        }
         self.lire(p, false, lecture)
     }
 
@@ -160,20 +159,17 @@ impl Observation<'_> {
             .ressources.ok_or("ressources PCI incompletes : ECAM interdit")?
             .pont
             .ok_or("PCIEXBAR indisponible")?;
-        if !matches!(f.ident, 0x29c08086 | 0x19108086 | 0x9a148086) {
-            return Err("decodeur hote inconnu");
-        }
+        let famille = decodeurs::famille(f.ident, f.classe)?;
         let (config, n) = apertures::ecam_decode(regs.0).ok_or("geometrie PCIEXBAR")?;
         let bus_max=apertures::bus_annonces(config,n,self.ecam.iter()
             .map(|e|(e.base,e.segment,e.first_bus,e.last_bus)))?;
-        // Limiter la prise en charge aux deux registres VT BAR 64 bits communs.
-        let mch = (f.ident != 0x29c08086)
-            .then(|| apertures::mch_decode(regs.1))
-            .flatten();
+        let mch = famille.mch(regs.1);
         let pont = Pont {
             config,
             mch,
             ident: f.ident,
+            classe_revision: f.classe,
+            famille,
             regs,
             bus_max,
         };
@@ -186,7 +182,7 @@ impl Observation<'_> {
             let d = |off| unsafe { ((va + off) as *const u32).read_volatile() };
             let paire = |off: usize| u64::from(d(off)) | (u64::from(d(off + 4)) << 32);
             if d(0usize) != h.ident
-                || d(8) >> 8 != 0x060000
+                || d(8) != h.classe_revision
                 || paire(0x60) != h.regs.0
                 || h.ident != 0x29c08086 && paire(0x48) != h.regs.1
             {
@@ -241,16 +237,7 @@ impl Observation<'_> {
         }
         let producteur = o.producteur.filter(|&(b,n)| r.pi_complet && matches!(o.gcd,29 | 31) &&
             b<=p && p+bar.2<=b+n);
-        let voisins = || -> Releve<()> {
-            for devfn in 0..=u8::MAX {
-                let attendu = o.pairs.binary_search_by_key(&u32::from(devfn), |a| a[0]).ok().map(|i| &o.pairs[i]);
-                let page = pont.config.checked_add(u64::from(devfn)<<12).ok_or("geometrie ECAM")?;
-                self.page_chipset(page, true, |va| registres_usb::verifier_pair(devfn, attendu, (p,bar.2),
-                    |off| if off<=4092 && off%4==0 { unsafe { ((va+off) as *const u32).read_volatile() } }
-                          else { u32::MAX }))?;
-            }
-            Ok(())
-        };
+        let voisins = || self.verifier_pairs(pont, (p,bar.2));
         voisins()?;
         let gcd = producteur.or_else(|| (r.pi_complet && matches!(o.gcd,111 | 127)).then_some((p,bar.2)));
         if o.gcd != 0 && gcd.is_none() {
@@ -261,7 +248,7 @@ impl Observation<'_> {
         }
         let autoriser = |page| -> Releve<()> {
             if page < p || page > p + bar.2 - PAGE || self.unites.unites.contains(&page) ||
-                pont.mch.is_some_and(|b| (b..b+65536).contains(&page)) {
+                pont.mch.is_some_and(|b| (b..b+pont.famille.etendue_mch()).contains(&page)) {
                 return Err("page hors BAR ou recouvrement chipset");
             }
             self.verifier_page(page,false,Some((p,bar.2)),gcd)?;
@@ -291,75 +278,122 @@ impl Observation<'_> {
         Ok(obs)
     }
 
-    pub(crate) fn decodeurs_vtd(&self, pont: &Pont) -> Releve<[Option<u64>; 2]> {
-        self.verifier_pont(pont)?;
-        // Q35 exposes PCIEXBAR but no VT BAR through MCHBAR.
-        if pont.ident == 0x29c08086 || pont.regs.1 & 1 == 0 { return Ok([None; 2]); }
-        let mch = pont.mch.ok_or("geometrie MCHBAR active invalide")?;
-        let page = mch.checked_add(0x5000).ok_or("geometrie MCHBAR")?;
-        let lire = || {
-            self.page_chipset(page, false, |va| {
-                // GFXVTBAR et VTVC0BAR. Un bit EN à zéro interdit d'utiliser la base.
-                let r = |o: usize| {
-                    unsafe { ((va + o) as *const u64).read_volatile() }
-                };
-                Ok([r(0x400), r(0x410)])
-            })
-        };
-        let a = lire()?;
-        let pages = apertures::decodeurs_stables(a, lire()?)?;
-        self.verifier_pont(pont)?;
-        Ok(pages)
+    /// Revalider les décodeurs aval avant d'utiliser la photographie EFI des tailles.
+    fn verifier_pairs(&self, pont: &Pont, cible: (u64,u64)) -> Releve<()> {
+        let pairs = self.pairs.ok_or("population PCI du bus racine indisponible")?;
+        for devfn in 0..=u8::MAX {
+            let attendu = pairs.binary_search_by_key(&u32::from(devfn), |a| a[0])
+                .ok().map(|i| &pairs[i]);
+            let page = pont.config.checked_add(u64::from(devfn)<<12).ok_or("geometrie ECAM")?;
+            self.page_chipset(page, true, |va| crate::admission_a8::registres_usb::verifier_pair(
+                devfn, attendu, cible, |off| {
+                    if off <= 4092 && off % 4 == 0 { unsafe { ((va + off) as *const u32).read_volatile() } }
+                    else { u32::MAX }
+                }))?;
+        }
+        Ok(())
     }
 
-    pub(crate) fn drhd(
-        &self,
-        p: u64,
-        decodeurs: [Option<u64>; 2],
-    ) -> Releve<(&'static str, lecture::Capacites)> {
-        let decode = decodeurs.contains(&Some(p));
-        // Une plage MMIO UC large peut corroborer un décodeur matériel précis.
-        // Toute exclusion EFI (type, alias, cache, runtime) reste opposable.
-        let efi = if decode {
-            lecture::description_efi(self.carte, self.pas, p)?;
-            false
-        } else {
-            lecture::aperture_efi(self.carte, self.pas, p, &self.unites.unites)?
-        };
-        let r = self
-            .ressources
-            .ok_or("inventaire des ressources PCI incomplet")?;
-        if r.pont
-            .and_then(|(_, v)| apertures::mch_decode(v))
-            .is_some_and(|b| (b..b + 65536).contains(&p))
-        {
-            return Err("recouvrement du MCHBAR");
+    pub(crate) fn decodeurs_vtd(&self, pont: &Pont) -> Releve<Decodeurs> {
+        self.verifier_pont(pont)?;
+        if pont.famille == Famille::Q35 || pont.regs.1 & 1 == 0 {
+            return Ok(Decodeurs::default());
         }
-        self.verifier_page(p, false, None, None)?;
+        let mch = pont.mch.ok_or("geometrie MCHBAR active invalide")?;
+        if !self.ressources.is_some_and(|r| r.pi_complet) { return Err("inventaire PI incomplet"); }
+        let lire_hote = || self.page_chipset(pont.config, true, |va| {
+            let d = |o:usize| unsafe { ((va+o) as *const u32).read_volatile() };
+            let paire = |o| u64::from(d(o)) | u64::from(d(o+4)) << 32;
+            Ok((d(0xe4), paire(0x40), paire(0x68)))
+        });
+        let hote = lire_hote()?;
+        let (cap, ep, dmi) = hote;
+        decodeurs::disponible(cap, lire_hote()?.0)?;
+        let voisins = [decodeurs::voisin(ep)?, decodeurs::voisin(dmi)?];
+        if voisins.iter().flatten().any(|b| (mch..mch+pont.famille.etendue_mch()).contains(b)) {
+            return Err("alias EPBAR/DMIBAR avec MCHBAR");
+        }
+        self.verifier_pairs(pont, (mch, pont.famille.etendue_mch()))?;
+        let offsets = pont.famille.offsets();
+        let relever = || -> Releve<([u64;7], [u64;3])> {
+            let mut valeurs = [0;7];
+            let mut adjacents = [0;3];
+            // Regrouper les accès par page. Aucun accès aux fonctions PCI des pilotes.
+            let mut debut = 0;
+            while debut < offsets.len() {
+                let page = offsets[debut] & !4095;
+                self.page_chipset(mch+page as u64, false, |va| {
+                    let mot = |off| unsafe { ((va + (off & 4095usize)) as *const u64).read_volatile() };
+                    if page == 0x5000 {
+                        adjacents[0] = mot(0x5408);
+                        adjacents[1] = mot(0x5420);
+                    } else if page == 0x7000 && pont.famille == Famille::TigerLake {
+                        adjacents[2] = mot(0x7110);
+                    }
+                    while debut < offsets.len() && offsets[debut] & !4095 == page {
+                        valeurs[debut] = mot(offsets[debut]);
+                        debut += 1;
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok((valeurs, adjacents))
+        };
+        let a = relever()?;
+        let b = relever()?;
+        let d = Decodeurs::lire(pont.famille, &a.0[..offsets.len()], &b.0[..offsets.len()])?;
+        if a.1 != b.1 { return Err("decodeurs voisins du MCH instables"); }
+        let mch = (mch, pont.famille.etendue_mch());
+        d.exclure_voisin(a.1[0], 0x4000, mch)?; // EDRAMBAR
+        if pont.famille == Famille::TigerLake {
+            // Enveloppe conservatrice de 16 Mio pour les fenêtres REGBAR.
+            d.exclure_voisin(a.1[1], 0x1000000, mch)?;
+            d.exclure_voisin(a.1[2], 0x1000000, mch)?;
+        } else {
+            d.exclure_voisin(a.1[1], 0x1000, mch)?; // GDXCBAR
+        }
+        if voisins.iter().flatten().any(|&p| d.contient(p)) {
+            return Err("alias EPBAR/DMIBAR avec VT BAR");
+        }
+        if lire_hote()? != hote { return Err("decodeurs voisins instables"); }
+        self.verifier_pont(pont)?;
+        Ok(d)
+    }
+
+    pub(crate) fn drhd(&self, p: u64, pont: Option<&Pont>, decodeurs: Decodeurs, portee: Portee)
+        -> Releve<(&'static str, lecture::Capacites)> {
+        let r = self.ressources.ok_or("inventaire des ressources PCI incomplet")?;
+        if !r.pi_complet { return Err("inventaire PI incomplet"); }
         if self.unites.unites.iter().filter(|x| **x == p).count() != 1 {
             return Err("unite absente ou dupliquee");
         }
-        let source = if efi {
-            "carte EFI"
-        } else {
-            #[cfg(not(feature = "mmio-temoin-q35"))]
-            let temoin = None;
-            #[cfg(feature = "mmio-temoin-q35")]
-            let temoin = {
-                let d: &[u8; 16] = include_bytes!(env!("NOVA_Q35_MMIO_RESOURCE"));
-                Some((
-                    u64::from_le_bytes(d[..8].try_into().unwrap()),
-                    u64::from_le_bytes(d[8..].try_into().unwrap()),
-                ))
-            };
-            if decode {
-                "MCHBAR Intel"
-            } else {
-                apertures::attribuer(p, &self.unites.unites, r, temoin)?
+        let h = pont.ok_or("pont hote non verifie")?;
+        if h.mch.is_some_and(|b| (b..b+h.famille.etendue_mch()).contains(&p)) {
+            return Err("recouvrement du MCHBAR");
+        }
+        self.verifier_page(p, false, None, None)?;
+        let efi = lecture::description_efi(self.carte, self.pas, p)?.is_some();
+        let source = decodeurs.source(p, portee);
+        // Le témoin historique est un produit de laboratoire distinct.
+        #[cfg(feature = "mmio-temoin-q35")]
+        let source = match source {
+            Err(_) if pont.is_some_and(|h| h.famille == Famille::Q35) => {
+                let d: &[u8;16] = include_bytes!(env!("NOVA_Q35_MMIO_RESOURCE"));
+                let fenetre = (u64::from_le_bytes(d[..8].try_into().unwrap()),
+                               u64::from_le_bytes(d[8..].try_into().unwrap()));
+                apertures::attribuer_temoin(p, &self.unites.unites, r, fenetre)
             }
+            autre => autre,
         };
-        self.lire(p, efi, |va| {
-            unsafe { lecture::lire(va) }.map(|v| (source, v))
-        })
+        let source = source?;
+        if decodeurs.contient(p) {
+            decodeurs::reservation(p, efi, r)?;
+            self.verifier_pairs(h, (p, PAGE))?;
+        }
+        if self.decodeurs_vtd(h)? != decodeurs { return Err("decodeur change avant lecture"); }
+        let valeur = self.lire(p, false, |va| unsafe { lecture::lire(va) })?;
+        if self.decodeurs_vtd(h)? != decodeurs { return Err("decodeur change apres lecture"); }
+        if decodeurs.contient(p) { self.verifier_pairs(h, (p, PAGE))?; }
+        Ok((source, valeur))
     }
 }
