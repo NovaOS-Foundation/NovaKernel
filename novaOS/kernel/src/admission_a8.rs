@@ -73,6 +73,10 @@ pub(super) struct Capture {
     registres: Vec<(u64, Result<(&'static str, physical_dma::lecture::Capacites), &'static str>)>,
     pcie_natif:Vec<(u16,Result<ecam_passif::Inventaire,&'static str>)>,
     pont_natif:Result<(),&'static str>,
+    photo: rapport::photo_decodeurs::Photo,
+    cartes: Option<(bool,usize,usize,usize)>,
+    memoire_efi: Option<usize>,
+    exclusions_acpi: usize,
     decodeurs_natifs:Result<usize,&'static str>,
     dmar_vue: bool,
     ioapic: bool,
@@ -173,6 +177,7 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
     let mut registres = Vec::new();
     let mut pcie_natif=Vec::new();
     let mut pont_natif=Err("DMAR indisponible");
+    let mut photo = Default::default();
     let mut decodeurs_natifs=Err("pont hote non attribue");
     #[cfg(feature = "novalogs-usb-natif")]
     let usb = boot::origine_usb().and_then(|o| {
@@ -209,7 +214,7 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
                     }
                     decodeurs = if inv.diagnostic.is_some_and(|d| d.hote == 5) {
                         Err("MCHBAR illisible durant la remise EFI")
-                    } else { obs.decodeurs_vtd(h) };
+                    } else { obs.relever_decodeurs(h, &mut photo) };
                     decodeurs_natifs = decodeurs.map(|d| d.nombre());
                     for f in inv.fonctions.iter().filter(|f|f.pcie.is_some_and(|o|o.etat>=2)) {
                         pcie_natif.try_reserve(1).map_err(|_|"memoire ECAM")?;
@@ -238,6 +243,7 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
         }
     }
     let fin = crate::sched::ticks();
+    let memoire_efi = carte.as_ref().ok().and_then(|(m,p)|m.len().checked_div(*p));
     #[cfg(feature = "novalogs-diagnostic-q35")]
     annexes.carte(carte);
     Ok(Capture {
@@ -257,6 +263,10 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
         structures,
         registres,
         pont_natif,
+        photo,
+        memoire_efi,
+        exclusions_acpi: exclusions.len(),
+        cartes: inv.ressources.map(|r| (r.pi_complet,r.pci.len()/16,r.interdits.len()/16,r.plateforme.len()/16)),
         decodeurs_natifs,
         pcie_natif,
         dmar_vue,
@@ -505,6 +515,45 @@ fn nova_a8_identifier_pilote(elf: &'static [u8], ident: u32, classe: u32) -> boo
     process::observer_pci(elf, &[plan::REQUETE, ident.into(), classe.into(), 0]) == Some(0)
 }
 
+fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
+    ligne("NovaOS | Diagnostic passif des decodeurs VT-d");
+    let h = inv.fonctions.iter().find(|f| (f.segment,f.bus,f.devfn)==(0,0,0));
+    if let Some(f)=h { ligne(&format!("Pont {:04x}:{:04x} rev {:02x}",f.ident as u16,f.ident>>16,f.classe as u8)); }
+    else { ligne("Pont hote absent"); }
+    if let Some(d)=inv.diagnostic.filter(|d| d.hote>=4) {
+        ligne(&format!("PCIEXBAR EFI {:016x} | MCHBAR EFI {}",d.pcie,if d.hote==4 {format!("{:016x}",d.mch)} else {"non lu".into()}));
+    } else { ligne("PCIEXBAR / MCHBAR EFI non confirmes"); }
+    if let Some(d)=inv.diagnostic.filter(|d| d.etape!=0 || d.cause!=0) {
+        ligne(&format!("EFI {} / {} BDF {:02x}:{:02x}.{} detail {:04x}",d.operation(),d.descripteur(),d.bus,d.devfn>>3,d.devfn&7,d.detail));
+    }
+    inv.photo.tableau(h.and_then(|f|rapport::decodeurs::famille(f.ident,f.classe).ok()), &mut ligne);
+    if let Some((complet,pci,interdits,plateforme))=inv.cartes {
+        ligne(&format!("PI complet {} | PCI {pci} exclusions {interdits} plateforme {plateforme}",u8::from(complet)));
+    } else { ligne("Inventaire EFI/PI indisponible"); }
+    let cartes=inv.memoire_efi.map_or_else(||"absente".into(),|n|format!("{n} desc."));
+    ligne(&format!("Carte EFI {cartes} | exclusions HPET/APIC {} | RMRR {}",inv.exclusions_acpi,
+        inv.structures.as_ref().map_or_else(||"?".into(),|s|format!("{}",s.rmrr))));
+    if let Some((motif,pos))=inv.refus { ligne(&format!("Resolution DMAR refusee {motif:?} {pos:?}")); }
+    let mut premier=None;
+    if let Some(s)=&inv.structures {
+        for &(seg,p,defaut) in &s.drhd {
+            let directe=s.directes.iter().find(|v|v.0==p).map(|&(_,g,d,f)|(g,d,f));
+            let role=rapport::decodeurs::portee(defaut,directe);
+            let r=if seg!=0 {Err("segment non admis")} else {inv.registres.iter().find(|(b,_)|*b==p)
+                .map_or(Err("couverture DMAR non resolue"),|(_,r)|r.as_ref().map(|_|()).map_err(|&e|e))};
+            if let Err(e)=r {premier.get_or_insert(e);}
+            ligne(&inv.photo.unite(p,role,r));
+            if let Some((_,Ok((_,v))))=inv.registres.iter().find(|(b,_)|seg==0 && *b==p) {
+                ligne(&format!(" VER {:x} CAP {:016x} ECAP {:016x} GSTS {:08x} FSTS {:08x}",v.version,v.cap,v.ecap,v.gsts,v.fsts));
+                ligne(&format!(" RTADDR present {} mode {} | IQA {:?} IRTA {:?} (presence)",v.racine,v.mode_racine,v.file,v.interruptions));
+            }
+        }
+    }
+    let obstacle=inv.pont_natif.err().or(inv.decodeurs_natifs.err()).or(premier);
+    ligne(&format!("Premier obstacle | {}",obstacle.unwrap_or("aucun pour la lecture passive")));
+    ligne("Pilotes actifs 0 | DMA non attribue");
+}
+
 fn afficher(console: &mut Option<Rapport>, texte: &str) {
     hal::log(format_args!("A8 {texte}"));
     if let Some(c) = console {
@@ -642,6 +691,10 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
             }
         }
     }
+    #[cfg(feature="photo-decodeurs")]
+    let debut_photo = console.as_ref().map(|c|c.position_ligne());
+    #[cfg(feature="photo-decodeurs")]
+    if let Ok(inv)=&capture { photographie(inv, |s|afficher(&mut console,s)); }
     let ok = "VERDICT PASSIF OK | arret local | A8 ferme";
     if resultat.is_ok() && !console.as_mut().is_some_and(|c| c.place(ok)) {
         resultat = Err("journal RAM plein");
@@ -653,6 +706,8 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
     afficher(&mut console, texte);
     if let Some(c)=&mut console {
         c.terminer(succes);
+        #[cfg(feature="photo-decodeurs")]
+        if let Some(debut)=debut_photo {c.cadrer(debut); }
         let (utilise,alloue)=c.memoire();
         hal::log(format_args!("Console RAM UTF-8 {utilise}/{alloue} octets"));
     }

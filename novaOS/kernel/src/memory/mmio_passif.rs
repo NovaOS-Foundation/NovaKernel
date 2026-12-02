@@ -295,11 +295,14 @@ impl Observation<'_> {
     }
 
     pub(crate) fn decodeurs_vtd(&self, pont: &Pont) -> Releve<Decodeurs> {
+        self.relever_decodeurs(pont, &mut Default::default())
+    }
+
+    pub(crate) fn relever_decodeurs(&self, pont: &Pont, trace: &mut crate::admission_a8::rapport::photo_decodeurs::Photo) -> Releve<Decodeurs> {
         self.verifier_pont(pont)?;
-        if pont.famille == Famille::Q35 || pont.regs.1 & 1 == 0 {
+        if pont.famille == Famille::Q35 {
             return Ok(Decodeurs::default());
         }
-        let mch = pont.mch.ok_or("geometrie MCHBAR active invalide")?;
         if !self.ressources.is_some_and(|r| r.pi_complet) { return Err("inventaire PI incomplet"); }
         let lire_hote = || self.page_chipset(pont.config, true, |va| {
             let d = |o:usize| unsafe { ((va+o) as *const u32).read_volatile() };
@@ -308,14 +311,20 @@ impl Observation<'_> {
         });
         let hote = lire_hote()?;
         let (cap, ep, dmi) = hote;
-        decodeurs::disponible(cap, lire_hote()?.0)?;
+        trace.hote[0] = Some(hote);
+        let seconde = lire_hote()?;
+        trace.hote[1] = Some(seconde);
+        decodeurs::disponible(cap, seconde.0)?;
+        if seconde != hote { return Err("decodeurs voisins instables"); }
+        if pont.regs.1 & 1 == 0 { return Err("MCHBAR desactive"); }
+        let mch = pont.mch.ok_or("geometrie MCHBAR active invalide")?;
         let voisins = [decodeurs::voisin(ep)?, decodeurs::voisin(dmi)?];
         if voisins.iter().flatten().any(|b| (mch..mch+pont.famille.etendue_mch()).contains(b)) {
             return Err("alias EPBAR/DMIBAR avec MCHBAR");
         }
         self.verifier_pairs(pont, (mch, pont.famille.etendue_mch()))?;
         let offsets = pont.famille.offsets();
-        let relever = || -> Releve<([u64;7], [u64;3])> {
+        let mut relever = |passage:usize| -> Releve<([u64;7], [u64;3])> {
             let mut valeurs = [0;7];
             let mut adjacents = [0;3];
             // Regrouper les accès par page. Aucun accès aux fonctions PCI des pilotes.
@@ -327,11 +336,15 @@ impl Observation<'_> {
                     if page == 0x5000 {
                         adjacents[0] = mot(0x5408);
                         adjacents[1] = mot(0x5420);
+                        trace.voisins[passage][0] = Some(adjacents[0]);
+                        trace.voisins[passage][1] = Some(adjacents[1]);
                     } else if page == 0x7000 && pont.famille == Famille::TigerLake {
                         adjacents[2] = mot(0x7110);
+                        trace.voisins[passage][2] = Some(adjacents[2]);
                     }
                     while debut < offsets.len() && offsets[debut] & !4095 == page {
                         valeurs[debut] = mot(offsets[debut]);
+                        trace.vt[passage][debut] = Some(valeurs[debut]);
                         debut += 1;
                     }
                     Ok(())
@@ -339,8 +352,8 @@ impl Observation<'_> {
             }
             Ok((valeurs, adjacents))
         };
-        let a = relever()?;
-        let b = relever()?;
+        let a = relever(0)?;
+        let b = relever(1)?;
         let d = Decodeurs::lire(pont.famille, &a.0[..offsets.len()], &b.0[..offsets.len()])?;
         if a.1 != b.1 { return Err("decodeurs voisins du MCH instables"); }
         let mch = (mch, pont.famille.etendue_mch());

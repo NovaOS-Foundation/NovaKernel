@@ -216,6 +216,15 @@ impl Rapport {
         self.pied();
     }
 
+    #[cfg(feature="photo-decodeurs")]
+    pub(crate) fn position_ligne(&self) -> usize { self.lignes }
+
+    #[cfg(feature="photo-decodeurs")]
+    pub(crate) fn cadrer(&mut self, debut:usize) {
+        self.premier=debut.max(self.lignes.saturating_sub(self.geometrie().1));
+        self.recomposer();
+    }
+
     pub(crate) fn terminer(&mut self, ok: bool) {
         self.verdict = Some(ok && !self.plein);
         self.pied();
