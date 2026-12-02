@@ -45,7 +45,15 @@ fn observer(ident: u32, classe: u32, typ: u64, digests: &[u64; 8]) -> Result<u64
     }
     Ok(code & 0xff)
 }
+#[cfg(all(feature = "novalogs-usb-natif", feature = "live-logs-6c-qemu"))]
+compile_error!("Le profil USB natif exclut l'autorité xHCI du laboratoire.");
+#[cfg(feature = "novalogs-usb-natif")]
+#[path = "../../boot/novalogs/usb/origine.rs"]
+pub(crate) mod usb;
+
 pub(super) struct Capture {
+    #[cfg(feature = "novalogs-usb-natif")]
+    usb: Result<(usb::Origine, usize), &'static str>,
     #[cfg(feature = "novalogs-diagnostic-q35")]
     annexes: crate::live_usb::inventaire::Annexes,
     diagnostic: Option<rapport::Diagnostic>,
@@ -202,7 +210,14 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
     let fin = crate::sched::ticks();
     #[cfg(feature = "novalogs-diagnostic-q35")]
     annexes.carte(carte);
+    #[cfg(feature = "novalogs-usb-natif")]
+    let usb = boot::origine_usb().and_then(|o| {
+        let i = o.fonction(inv.fonctions.iter().map(|f| (f.segment, f.bus, f.devfn, f.ident, f.classe)))?;
+        Ok((o, i))
+    });
     Ok(Capture {
+        #[cfg(feature = "novalogs-usb-natif")]
+        usb,
         #[cfg(feature = "novalogs-diagnostic-q35")]
         annexes,
         diagnostic: inv.diagnostic,
@@ -509,6 +524,32 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
             crate::smp::shutdown("admission", format_args!("stationnement incomplet"));
         }
         crate::sched::yield_now();
+    }
+    #[cfg(feature = "novalogs-usb-natif")]
+    {
+        let observation = capture.as_ref().map_err(|e| *e).and_then(|c| {
+            let (o, i) = c.usb.as_ref().map_err(|e| *e)?;
+            afficher(&mut console, &format!("Origine USB EFI {:04x}:{:02x}:{:02x}.{} route {:?} LUN {:?}",
+                o.segment, o.bus, o.devfn >> 3, o.devfn & 7, &o.route[..o.profondeur], o.lun));
+            afficher(&mut console, &format!("USB {} blocs x {} | ESP {}+{} | lecture seule EFI {}",
+                o.blocs, o.secteur, o.esp.0, o.esp.1, o.lecture_seule));
+            if let Some([version, ports, cmd, sts, legsup, ctlsts, caps]) = o.etat_xhci {
+                afficher(&mut console, &format!("xHCI EFI version {:04x} ports {} RUN {} HALT {} xECP {caps}",
+                    version >> 16, ports >> 24, cmd & 1, sts & 1));
+                afficher(&mut console, &format!("USBLEGSUP {legsup:08x} USBLEGCTLSTS {ctlsts:08x}"));
+            } else {
+                afficher(&mut console, "xHCI EFI | registres non attribues ou indisponibles");
+            }
+            let drhd = c.unites.as_ref().and_then(|u| u.affectations.get(*i)).ok_or("DRHD non resolue")?;
+            afficher(&mut console, &format!("xHCI DRHD declaree {drhd:x}"));
+            let (_, regs) = c.registres.iter().find(|(p, _)| p == drhd).ok_or("DRHD non observee")?;
+            let (_, regs) = regs.as_ref().map_err(|e| *e)?;
+            if regs.gsts & (1 << 31) == 0 { return Err("traduction DMA inactive"); }
+            Err::<(), _>("propriete des tables DMA et des anneaux non etablie")
+        });
+        if let Err(m) = observation {
+            afficher(&mut console, &format!("NOVALOGS REFUS | {m} | continuite du port non prouvee | secours QR"));
+        }
     }
     #[cfg(feature = "novalogs-diagnostic-q35")]
     let enregistre = {

@@ -285,3 +285,24 @@ pub(crate) fn collecte_pci() -> Option<alloc::vec::Vec<u8>> {
     data.resize(n,0);
     (crate::memory::firmware::copier_remise(pa,&mut data) && data[..16]==hdr).then_some(data)
 }
+
+
+#[cfg(all(target_arch = "x86_64", feature = "novalogs-usb-natif"))]
+pub(crate) fn origine_usb() -> Result<crate::admission_a8::usb::Origine, &'static str> {
+    use crate::admission_a8::usb::{OCTETS, Origine};
+    #[used]
+    #[unsafe(link_section = ".limine_requests")]
+    static mut REQUEST: [u64; 6] = [
+        0xc7b1dd30df4c8b88, 0x0a82e883a194f07b,
+        0x9b54b760e71fa025, 0xb473d20fc5378e69, 0, 0,
+    ];
+    let va = unsafe { core::ptr::read_volatile((&raw const REQUEST).cast::<u64>().add(5)) };
+    let pa = va.checked_sub(memory()?.offset).filter(|p| *p != 0).ok_or("remise USB absente")?;
+    let mut copie = [0; OCTETS];
+    let mut verification = [0; OCTETS];
+    if !crate::memory::firmware::copier_remise(pa, &mut copie)
+        || !crate::memory::firmware::copier_remise(pa, &mut verification) || copie != verification {
+        return Err("remise USB instable ou inaccessible");
+    }
+    Origine::lire(&copie)
+}

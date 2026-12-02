@@ -11,6 +11,7 @@ test = false
 bench = false
 
 [features]
+novalogs-usb-natif = ["collecte-pci"]
 novalogs-diagnostic-q35 = ["collecte-pci", "live-logs-6c-qemu"]
 collecte-pci = ["live-admission-a8", "dep:qrcodegen-no-heap"]
 vtd-natif-q35 = ["materiel-lab"]
