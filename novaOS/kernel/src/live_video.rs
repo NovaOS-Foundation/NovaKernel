@@ -173,6 +173,16 @@ pub fn jalon(bit: u64) {
     });
 }
 
+#[cfg(feature = "live-smp-6b")]
+pub(crate) fn detail_memoire(e: &crate::memory::InitFailure) {
+    surface(|slot| {
+        if let Some(s) = slot {
+            format_ligne(s, 1, format_args!("R02 {}", e.stage));
+            format_ligne(s, 2, format_args!("{:?} {:016x}", e.error, e.address));
+        }
+    });
+}
+
 pub fn refus(code: u8) {
     let premier = NOVA6A_JOURNAL.fetch_update(Ordering::AcqRel, Ordering::Acquire, |etat| {
         (etat >> 16 == 0).then_some(etat | (u64::from(code) << 16))

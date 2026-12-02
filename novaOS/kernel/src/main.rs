@@ -71,6 +71,8 @@ pub extern "C" fn nova_start() -> ! {
         .unwrap_or_else(|error| {
             #[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
             live_video::refus(2);
+            #[cfg(all(target_arch = "x86_64", feature = "live-smp-6b"))]
+            live_video::detail_memoire(&error);
             panic!("Initialisation mémoire : {error:?}");
         });
     log(format_args!("{BANNER}"));

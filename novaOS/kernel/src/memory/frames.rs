@@ -103,13 +103,22 @@ impl Frames {
     }
 
     pub fn covers(&self, frame: u64, kind: EntryType) -> bool {
-        self.regions().any(|e| {
-            e.entry_type == kind
-                && frame >= e.base
-                && frame
-                    .checked_add(PAGE)
-                    .is_some_and(|end| end <= e.base + e.length)
-        })
+        let Some(end) = frame.checked_add(PAGE) else { return false; };
+        let mut covered = frame;
+        for e in self.regions() {
+            if e.entry_type != kind {
+                if covered != frame { return false; }
+                continue;
+            }
+            let Some(limit) = e.base.checked_add(e.length) else { return false; };
+            if e.base <= covered && covered < limit {
+                covered = limit;
+                if covered >= end { return true; }
+            } else if covered != frame {
+                return false;
+            }
+        }
+        false
     }
 
     pub fn direct(&self, frame: u64) -> *mut u64 {

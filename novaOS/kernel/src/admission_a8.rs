@@ -524,7 +524,19 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
         ligne(&format!("PCIEXBAR EFI {:016x} | MCHBAR EFI {}",d.pcie,if d.hote==4 {format!("{:016x}",d.mch)} else {"non lu".into()}));
     } else { ligne("PCIEXBAR / MCHBAR EFI non confirmes"); }
     if let Some(d)=inv.diagnostic.filter(|d| d.etape!=0 || d.cause!=0) {
-        ligne(&format!("EFI {} / {} BDF {:02x}:{:02x}.{} detail {:04x}",d.operation(),d.descripteur(),d.bus,d.devfn>>3,d.devfn&7,d.detail));
+        if d.etape==18 {
+            ligne(&format!("EFI GCD global | controle {} statut {:016x}",d.detail,d.statut));
+        } else {
+            ligne(&format!("EFI {} / {} BDF {:02x}:{:02x}.{} detail {:04x}",d.operation(),d.descripteur(),d.bus,d.devfn>>3,d.devfn&7,d.detail));
+        }
+        if let Some([a,b,c])=d.brut {
+            if d.etape==16 {
+                ligne(&format!("BAR haut:bas {b:08x}:{a:08x}"));
+                if c>>16==1 { ligne(&format!("Descripteur EFI octets {:02x} {:02x}",c&255,(c>>8)&255)); }
+            } else {
+                ligne(&format!("GCD A {a:016x} B {b:016x} C {c:016x}"));
+            }
+        }
     }
     inv.photo.tableau(h.and_then(|f|rapport::decodeurs::famille(f.ident,f.classe).ok()), &mut ligne);
     if let Some((complet,pci,interdits,plateforme))=inv.cartes {

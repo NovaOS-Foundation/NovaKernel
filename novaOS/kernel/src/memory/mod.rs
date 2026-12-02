@@ -37,6 +37,18 @@ pub enum Error {
 }
 pub type Result<T> = core::result::Result<T, Error>;
 
+/// Première opération refusée pendant la construction de la racine du BSP.
+#[derive(Debug)]
+pub struct InitFailure {
+    pub stage: &'static str,
+    pub address: u64,
+    pub error: Error,
+}
+
+fn at(stage: &'static str, address: u64) -> impl FnOnce(Error) -> InitFailure {
+    move |error| InitFailure { stage, address, error }
+}
+
 struct Image {
     start: u64,
     text: u64,
@@ -166,48 +178,54 @@ impl Memory {
     /// # Safety
     /// Une seule prise de contrôle, au démarrage sur le BSP, avant tout autre
     /// usage des cadres USABLE. La carte et le HHDM proviennent du Limine actif.
-    pub unsafe fn init(info: MemoryInfo) -> Result<Self> {
-        let inherited = paging::root()?;
-        let image = Image::new(&info)?;
+    pub unsafe fn init(info: MemoryInfo) -> core::result::Result<Self, InitFailure> {
+        let inherited = paging::root().map_err(at("racine", 0))?;
+        let image = Image::new(&info).map_err(at("image ELF", info.physical_base))?;
         let entries = info.entries;
-        let mut frames = Frames::new(info)?;
-        let space = AddressSpace::new(&mut frames)?;
-        let (_, cache) = frames.inherited(inherited, image.start)?;
-        for e in entries
-            .iter()
-            .copied()
-            .filter(|e| mapped(e.entry_type) && e.length != 0)
-        {
+        let mut frames = Frames::new(info).map_err(at("carte Limine", 0))?;
+        let space = AddressSpace::new(&mut frames).map_err(at("cadre racine", 0))?;
+        let (_, cache) = frames.inherited(inherited, image.start).map_err(at("texte herite", image.start))?;
+        let mut regions = entries.iter().copied().peekable();
+        while let Some(e) = regions.next() {
+            if !mapped(e.entry_type) || e.length == 0 { continue; }
+            // Deux descriptions contiguës du même type peuvent partager une
+            // page arrondie. Un trou ou un changement de type reste une frontière.
+            let mut limit = e.base + e.length; // validé par Frames::new
+            while let Some(next) = regions.next_if(|next| {
+                next.entry_type == e.entry_type && next.base == limit
+            }) {
+                limit += next.length;
+            }
             let start = e.base & !(PAGE - 1);
-            let end = (e.base + e.length).next_multiple_of(PAGE);
+            let end = limit.next_multiple_of(PAGE);
             for pa in (start..end).step_by(PAGE as usize) {
-                let va = frames.info.offset.checked_add(pa).ok_or(Error::Geometry)?;
+                let va = frames.info.offset.checked_add(pa).ok_or_else(|| at("adresse HHDM", pa)(Error::Geometry))?;
                 if !paging::kernel_address(va) || check_page(va).is_ok() {
-                    return Err(Error::Geometry);
+                    return Err(at("adresse HHDM", pa)(Error::Geometry));
                 }
-                let (old_pa, attr) = frames.inherited(inherited, va)?;
+                let (old_pa, attr) = frames.inherited(inherited, va).map_err(at("HHDM herite", va))?;
                 if old_pa != pa {
-                    return Err(Error::Geometry);
+                    return Err(at("alias HHDM", pa)(Error::Geometry));
                 }
                 let access = if (image.physical..image.pa(image.data)).contains(&pa) {
                     Access::ReadOnly
                 } else {
                     Access::ReadWrite
                 };
-                space.insert(&mut frames, va, paging::leaf(pa, access, attr))?;
+                space.insert(&mut frames, va, paging::leaf(pa, access, attr)).map_err(at("insertion HHDM", pa))?;
             }
         }
         for va in (image.start..image.end).step_by(PAGE as usize) {
             let pa = image.pa(va);
             if !frames.covers(pa, EntryType::EXECUTABLE_AND_MODULES)
-                || frames.inherited(inherited, va)? != (pa, cache)
+                || frames.inherited(inherited, va).map_err(at("ELF herite", va))? != (pa, cache)
             {
-                return Err(Error::Geometry);
+                return Err(at("couverture ELF", pa)(Error::Geometry));
             }
-            space.insert(&mut frames, va, paging::leaf(pa, image.access(va), cache))?;
+            space.insert(&mut frames, va, paging::leaf(pa, image.access(va), cache)).map_err(at("insertion ELF", pa))?;
         }
-        paging::map_devices(&space, &mut frames)?;
-        paging::activate(&space, &mut frames)?;
+        paging::map_devices(&space, &mut frames).map_err(at("branche IO", 0))?;
+        paging::activate(&space, &mut frames).map_err(at("activation", space.root))?;
         let mem = Self {
             #[cfg(feature = "materiel-lab")]
             lab_mapping: user::LabMapping::default(),
@@ -220,7 +238,7 @@ impl Memory {
             cache,
             image,
         };
-        mem.verify()?;
+        mem.verify().map_err(at("verification", 0))?;
         log(format_args!(
             "MMU : sections et alias verifies, {} pages libres.",
             mem.frames.available
