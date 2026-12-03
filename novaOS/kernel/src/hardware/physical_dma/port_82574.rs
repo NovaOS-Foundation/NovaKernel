@@ -12,6 +12,18 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[path = "../../../../user/ethernet/ipv4.rs"]
 mod ipv4;
 
+#[allow(dead_code)]
+#[path = "../../../../user/ethernet/net_wire.rs"]
+mod net_wire;
+
+#[allow(dead_code)]
+#[path = "../../../../user/ethernet/udp_wire.rs"]
+mod udp_wire;
+
+#[allow(dead_code)]
+#[path = "../../../../user/ethernet/udp_82574.rs"]
+mod udp_82574;
+
 fn trame_admise(frame: &[u8], token: Token, tx: bool) -> bool {
     if frame.len() != 60 { return false; }
     let boot = &token.demarrage;
@@ -21,6 +33,7 @@ fn trame_admise(frame: &[u8], token: Token, tx: bool) -> bool {
         correlation[8..].copy_from_slice(&haut.to_le_bytes());
         let (dir, kind) = if tx { (ipv4::Direction::Tx, ipv4::Kind::Request) }
             else { (ipv4::Direction::Rx, ipv4::Kind::Reply) };
+        if super::banc_q35::port_udp() { return udp_82574::admis(frame,dir,&correlation); }
         return ipv4::decode(frame, dir).is_some_and(|m|
             m.kind == kind && m.id == 0x4e56 && m.seq == 1 && m.data == correlation);
     }

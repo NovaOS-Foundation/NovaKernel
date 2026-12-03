@@ -84,8 +84,9 @@ pub(super) fn multi() -> bool {
     boot::scenario().starts_with(b"vtd-natif-multi-")
         || boot::scenario().starts_with(b"vtd-natif-x2multi-")
 }
+pub(crate) fn port_udp() -> bool { boot::scenario()==b"vtd-natif-udp4" }
 pub(crate) fn port_ip() -> bool {
-    matches!(boot::scenario(), b"vtd-natif-icmp" | b"vtd-natif-multi-icmp")
+    port_udp() || matches!(boot::scenario(), b"vtd-natif-icmp" | b"vtd-natif-multi-icmp")
 }
 
 fn verifier(ok: bool, e: &'static str) -> Result<(), &'static str> {
@@ -292,6 +293,7 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
         matches!(
             cas,
             b"vtd-natif-msi"
+                | b"vtd-natif-udp4"
                 | b"vtd-natif-icmp"
                 | b"vtd-natif-msix"
                 | b"vtd-natif-x2msi"
@@ -477,7 +479,7 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
     super::fermeture::fermer_bme(f.command, observer, |c| {
         pci_ports::port(a.rid, 4, 2, Some(u32::from(c)));
     })?;
-    if cas == b"vtd-natif-icmp" {
+    if cas == b"vtd-natif-icmp" || port_udp() {
         let duree = cycles().checked_sub(debut).ok_or("compteur TSC non monotone")?;
         hal::log(format_args!("VTDM fermeture BME RID={:04x} cycles_tsc={duree}", a.rid));
         observer_registres(r, "froids")?;
@@ -713,7 +715,7 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
                     "route ou PHY du pilote"
                 })?;
             etape_multi(2);
-            if cas == b"vtd-natif-icmp" {
+            if cas == b"vtd-natif-icmp" || port_udp() {
                 observer_registres(r, "propres")?;
             }
             nova_vtd_racine_observable();

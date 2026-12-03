@@ -70,6 +70,7 @@ pub(super) fn connecter(pilote: &Child) -> Result<(Child, Child, Option<Child>),
             })
             .map_err(|_| crate::abi::NO_MEMORY)
         };
+        let protocole=if crate::hardware::physical_dma::banc_q35::port_udp() { 17 } else { 1 };
         ecrire(
             c,
             &[
@@ -79,6 +80,7 @@ pub(super) fn connecter(pilote: &Child) -> Result<(Child, Child, Option<Child>),
                 (7, bas),
                 (8, haut),
                 (19, d.number),
+                (20, protocole),
                 (88, 0x4e434601),
                 (89, app[0]),
                 (90, app[1]),
@@ -98,6 +100,8 @@ pub(super) fn connecter(pilote: &Child) -> Result<(Child, Child, Option<Child>),
                 (9, front[0]),
                 (17, 7),
                 (18, incarnation),
+                (19, d.number),
+                (20, protocole),
             ],
         )?;
         #[cfg(feature="vtd-nsh-q35")]
