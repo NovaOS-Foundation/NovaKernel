@@ -539,6 +539,10 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
             if d.etape==16 {
                 ligne(&format!("BAR haut:bas {b:08x}:{a:08x}"));
                 if (c>>16)&255==1 { ligne(&format!("Descripteur EFI octets {:02x} {:02x}",c&255,(c>>8)&255)); }
+                if let Some([pci,cpu,taille,total,couvertures])=d.route_spi {
+                    ligne(&format!("Racine SPI : {total} fenetres memoire | {couvertures} couvertures"));
+                    if total!=0 { ligne(&format!("Plus proche PCI {pci:x} CPU {cpu:x} taille {taille:x}")); }
+                }
                 if d.cause==15 { ligne(&format!("Revision SPI {:02x}", c>>32)); }
                 if c>>48==1 { ligne(&format!("SPI commande {:04x} MSE {}",(c>>24)&65535,(c>>25)&1)); }
             } else if d.detail==3 {
@@ -548,7 +552,11 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
                 ligne(&format!("DXE entree {a:016x} | {motif}"));
                 ligne(&format!("EFI type {b:08x} attributs {c:016x}"));
                 if let Some([table,local,motif])=d.dxe {
-                    ligne(&format!("Table {table:016x} | service local {local:016x} refus {motif}"));
+                    ligne(&format!("Table {table:016x} | service local {local:016x} refus {}",motif & 255));
+                    let droits=|val:u64| if val & 8 == 0 { "inconnues".into() } else {
+                        format!("RP{} XP{} RO{}",(val>>2)&1,(val>>1)&1,val&1)
+                    };
+                    ligne(&format!("Permissions EFI page globale {} | locale {}",droits(motif>>8),droits(motif>>16)));
                 }
             } else {
                 ligne(&format!("GCD A {a:016x} B {b:016x} C {c:016x}"));
