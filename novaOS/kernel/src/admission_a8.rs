@@ -535,6 +535,9 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
         } else {
             ligne(&format!("EFI {} / {} BDF {:02x}:{:02x}.{} detail {:04x}",d.operation(),d.descripteur(),d.bus,d.devfn>>3,d.devfn&7,d.detail));
         }
+        if let Some([cap,ep,dmi])=d.pont_efi {
+            ligne(&format!("PCI EFI CAPID0_A {cap:08x} VTDD {} | EPBAR {ep:x} DMIBAR {dmi:x}",(cap>>23)&1));
+        }
         if let Some([a,b,c])=d.brut {
             if d.etape==16 {
                 ligne(&format!("BAR haut:bas {b:08x}:{a:08x}"));
@@ -544,7 +547,12 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
                     if total!=0 { ligne(&format!("Plus proche PCI {pci:x} CPU {cpu:x} taille {taille:x}")); }
                 }
                 if d.cause==15 { ligne(&format!("Revision SPI {:02x}", c>>32)); }
-                if c>>48==1 { ligne(&format!("SPI commande {:04x} MSE {}",(c>>24)&65535,(c>>25)&1)); }
+                if d.route_spi.is_some() {
+                    let gcd=match c>>56 {1=>"instable",2=>"absent",3=>"type ou geometrie differents",
+                        4=>"page MMIO au handle SPI",5=>"titulaire distinct ou inconnu",_=>"non etabli"};
+                    ligne(&format!("GCD a la base candidate SPI : {gcd}"));
+                }
+                if (c>>48)&255==1 { ligne(&format!("SPI commande {:04x} MSE {}",(c>>24)&65535,(c>>25)&1)); }
             } else if d.detail==3 {
                 let motif=match d.cause {17=>"pointeur nul",18=>"hors carte",19=>"geometrie EFI",
                     20=>"couverture multiple",21=>"type non executable",22=>"protection RP",
