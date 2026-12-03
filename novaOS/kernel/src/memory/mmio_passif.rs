@@ -30,6 +30,9 @@ pub(crate) struct Constat {
 pub(crate) struct Traces {
     pub efi: core::cell::Cell<Option<Constat>>,
     pub pi: core::cell::Cell<Option<Constat>>,
+    pub pci:core::cell::Cell<Option<(u8,u8,Option<(usize,u32)>)>>,
+    pub retraits:core::cell::Cell<usize>,
+    pub doute:core::cell::Cell<bool>,
 }
 impl Traces {
     fn noter(case: &core::cell::Cell<Option<Constat>>, fait: Constat) {
@@ -132,6 +135,54 @@ impl Observation<'_> {
         res
     }
 
+    // Le GCD attribue une allocation à une image sans nommer de périphérique.
+    // Croiser la lecture du pont racine et du handle PCI avant EBS (17)
+    // avec la géométrie et toutes les exclusions, avant même la première page.
+    // Le demandeur relit ensuite le pont via ECAM. Aucun titre DMA ou IRQ.
+    fn route_ecam(&self, f: apertures::FaitPi, titre:(u64,u64)) -> Releve<()> {
+        let (b,n)=titre;
+        let fin=b.checked_add(n).ok_or("fin ECAM")?;
+        let r=self.ressources.ok_or("inventaire absent")?;
+        if !r.pi_complet || f.titulaire!=17 || f.genre!=3 || (f.base,f.taille)!=titre ||
+            f.capacites&31!=1 || f.attributs&1==0 || f.attributs&!0x8000_0000_0002_5001!=0 ||
+            f.attributs & !f.capacites!=0 {
+            return Err("route racine ou attributs PI ECAM");
+        }
+        let [e]=self.ecam else {return Err("MCFG multiple")};
+        if e.segment!=0 || e.first_bus!=0 || e.base!=b || (u64::from(e.last_bus)+1)<<20!=n ||
+            self.fonctions.iter().any(|v|v.segment!=0 || v.bus>e.last_bus) {
+            return Err("MCFG ne couvre pas PCIEXBAR");
+        }
+        self.natif.ok_or("origines absentes")?.exclure(b,n)?;
+        let touche=|a:u64,z:u64|a<fin && b<z;
+        if r.conflit_fixe(b,fin) ||
+            apertures::plages(r.pci).chain(apertures::plages(r.plateforme))
+                .any(|(a,t)|a.checked_add(t).is_none_or(|z|touche(a,z))) ||
+            self.exclusions.iter().any(|x|touche(x.start,x.end)) ||
+            self.unites.unites.iter().any(|&a|a.checked_add(PAGE).is_none_or(|z|touche(a,z))) ||
+            self.unites.reservations.iter().any(|(_,x)|x.debut.checked_add(x.octets).is_none_or(|z|touche(x.debut,z))) {
+            return Err("conflit sur etendue ECAM");
+        }
+        // Un descripteur EFI MMIO exact, sans alias virtuel. Un trou de
+        // carte ou un titre Runtime partagé ne confirme pas la réservation.
+        if !(40..=256).contains(&self.pas) || self.pas%8!=0 || self.carte.len()%self.pas!=0 {
+            return Err("pas EFI ECAM");
+        }
+        let mut vu=false;
+        for d in self.carte.chunks_exact(self.pas) {
+            let mot=|i:usize|u64::from_le_bytes(d[i..i+8].try_into().unwrap());
+            let a=mot(8);
+            let z=mot(24).checked_mul(PAGE).and_then(|t|a.checked_add(t)).ok_or("fin EFI ECAM")?;
+            if touche(a,z) {
+                if vu || (a,z)!=(b,fin) || mot(0) as u32!=11 || mot(16)!=0 || mot(32)!=f.attributs {
+                    return Err("carte EFI et PI ECAM discordantes");
+                }
+                vu=true;
+            }
+        }
+        vu.then_some(()).ok_or("reservation EFI ECAM absente")
+    }
+
     fn verifier_page(&self, p: u64, configuration: bool, bar_normalise: Option<(u64,u64)>, gcd_usb: Option<(u64,u64)>, drhd:bool) -> Releve<()> {
         let fin = p.checked_add(PAGE).ok_or("fin de page")?;
         if self.ressources.is_some_and(|r| r.conflit_fixe(p,fin)) {
@@ -165,10 +216,16 @@ impl Observation<'_> {
                 if b>=fin || b+n<=p || gcd_usb==Some((b,n)) {continue}
                 if let Some((nom,titre))=self.titre(p,configuration,drhd) {
                     let f=r.fait(i).ok_or("provenance PI absente")?;
-                    let ok=r.pi_complet && (b,n)==(f.base,f.taille) && f.compatible(titre,configuration);
+                    let preuve=if configuration && f.titulaire==17 {
+                        self.route_ecam(f,titre)
+                    } else if r.pi_complet && (b,n)==(f.base,f.taille) && f.compatible(titre,configuration) {
+                        Ok(())
+                    } else {Err("ressource PI occupee ou incompatible")};
+                    let ok=preuve.is_ok();
                     Traces::noter(&self.traces.pi,Constat{page:p,cible:nom,base:b,taille:n,
                         genre:f.genre,attr:f.attributs,caps:f.capacites,titulaire:f.titulaire,refus:!ok});
-                    if ok {continue}
+                    preuve?;
+                    continue
                 } else if self.ecam_reserve(configuration)==Some((b,n)) {
                     // Le chemin historique exige déjà la réservation PI exacte
                     // de PCIEXBAR. Conserver la trace de son producteur sur V3.
@@ -224,6 +281,8 @@ impl Observation<'_> {
                 return Ok(Err("alias CPU present ou indetermine"));
             }
             let leaf = paging::leaf(p, Access::ReadOnly, uc);
+            if self.traces.doute.get(){return Ok(Err("retrait precedent incertain"))}
+            self.traces.doute.set(true);
             m.space.insert(&mut m.frames, SCRATCH, leaf)?;
             paging::publish();
             paging::invalidate(SCRATCH);
@@ -236,6 +295,8 @@ impl Observation<'_> {
             {
                 return Err(Error::Verification);
             }
+            self.traces.doute.set(false);
+            self.traces.retraits.set(self.traces.retraits.get().saturating_add(1));
             Ok(valeur)
         })
         .map_err(|_| "mapping temporaire BSP")?
@@ -288,10 +349,15 @@ impl Observation<'_> {
         let bilan=natives::explorer(0,h.bus_max,registre,self.fonctions,|(_,bus,devfn)| {
             let off=(u64::from(bus)<<20)|(u64::from(devfn)<<12);
             let p=h.config.checked_add(off).ok_or("fin ECAM")?;
-            self.page_chipset(p,true,|va|natives::observer(|o| {
+            let dernier=core::cell::Cell::new(None);
+            let resultat=self.page_chipset(p,true,|va|natives::observer_liens(|o| {
                 if o>4092 || o%4!=0 {return u32::MAX}
                 unsafe {((va+o) as *const u32).read_volatile()}
-            }))
+            },|o,v|dernier.set(Some((o,v)))));
+            if resultat.is_err() && self.traces.pci.get().is_none(){
+                self.traces.pci.set(Some((bus,devfn,dernier.get())));
+            }
+            resultat
         })?;
         self.verifier_pont(h)?;
         Ok(bilan)
@@ -347,6 +413,18 @@ impl Observation<'_> {
                 || h.ident != 0x29c08086 && paire(0x48) != h.regs.1
             {
                 return Err("decodeur PCI perime");
+            }
+            if self.natif.is_some() && h.famille!=Famille::Q35 {
+                let (b,n)=apertures::ecam_decode(h.regs.0).ok_or("PCIEXBAR invalide")?;
+                let observe=|| (d(0xbc),paire(0x40),paire(0x68));
+                let (t,ep,dmi)=observe();
+                if (t,ep,dmi)!=observe(){return Err("voisin ECAM instable")}
+                decodeurs::hors_dram_basse(t,b,n)?;
+                for v in [ep,dmi] {
+                    if decodeurs::voisin(v)?.is_some_and(|p|(b..b+n).contains(&p)){
+                        return Err("alias EPBAR/DMIBAR avec ECAM");
+                    }
+                }
             }
             Ok(())
         })

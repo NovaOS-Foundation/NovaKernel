@@ -568,7 +568,7 @@ pub(crate) fn executer_pilote_vtd(
         } else { (pilote, None) }
     };
     let (child, pair) = groupe;
-    if let Some((service, client, shell)) = pair {
+    if let Some((service, client, shell, serveur)) = pair {
         let rc = client.join();
         let rs = service.join();
         if let Some(shell) = shell {
@@ -576,6 +576,11 @@ pub(crate) fn executer_pilote_vtd(
             let role=if crate::hardware::physical_dma::banc_q35::suite_ip() {"application SDK UDP"}else{"nsh"};
             hal::log(format_args!("VTDM {role} {resultat:?}"));
             if resultat != Outcome::Exit(0) { return Err("session applicative"); }
+        }
+        if let Some(p)=serveur {
+            let resultat=p.join();
+            hal::log(format_args!("VTDM serveur SDK TCP {resultat:?}"));
+            if resultat!=Outcome::Exit(0){return Err("serveur TCP");}
         }
         hal::log(format_args!("VTDM Ethernet v1 client={rc:?} service={rs:?}"));
         if rc != Outcome::Exit(0) || rs != Outcome::Exit(0) {

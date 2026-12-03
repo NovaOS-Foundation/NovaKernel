@@ -239,7 +239,12 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
                         pcie_natif.push((u16::from_be_bytes([f.bus,f.devfn]),r));
                     }
                 }
-                for &p in &c.unites {
+                // Priorité à la lecture de l'unité déclarée pour Ethernet.
+                // Garder toutes les unités dans les contrôles de collision.
+                let reseau=|p:u64|inv.fonctions.iter().zip(&c.affectations)
+                    .any(|(f,&a)|a==p && f.classe_pci()>>8==0x0200);
+                for &p in c.unites.iter().filter(|&&p|reseau(p))
+                    .chain(c.unites.iter().filter(|&&p|!reseau(p))) {
                     let lire = || {
                         let desc = structures.as_ref().ok_or("declarations DRHD manquantes")?;
                         let (_, _, defaut) = desc.drhd.iter().find(|&&(seg, b, _)| seg == 0 && b == p)
@@ -517,6 +522,7 @@ fn bilan(inv: &Capture, tsc_hz: u64, ecrire: &mut impl FnMut(&str)) -> Result<()
         if inv.secure { "actif" } else { "inactif" }
     ));
     ecrire(physical_dma::motif_physique());
+    if inv.traces.doute.get(){return Err("retrait MMIO incertain | arret obligatoire");}
     if pilotes == 0 {
         return Err("aucun pilote Ethernet compatible identifie en Ring 3");
     }
@@ -592,7 +598,13 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
 
     } else { ligne(&format!("Inventaire partiel | {} identites PCI | ressources indeterminees",inv.fonctions.len())); }
     match &inv.inventaire_natif {
-        Some(Ok(b))=>ligne(&format!("ECAM natif {} fonctions | ponts {} MSI {} MSI-X {}",b.fonctions,b.ponts,b.msi,b.msix)),
+        Some(Ok(b))=>{
+            ligne(&format!("ECAM natif {} fonctions | ponts {} MSI {} MSI-X {}",b.fonctions,b.ponts,b.msi,b.msix));
+            if let Some(((s,bus,d),p,q))=b.retour {
+                ligne(&format!("Lien PCIe descendant {s:04x}:{bus:02x}:{:02x}.{} {p:03x} -> {q:03x}",d>>3,d&7));
+            }
+            if b.incertitudes!=0 {ligne(&format!("Indices DMA/IRQ incomplets ou discordants {}",b.incertitudes));}
+        },
         Some(Err(e))=>ligne(&format!("ECAM natif refuse | {e}")),
         None=>{}
     }
@@ -609,7 +621,11 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
     if let Some((motif,pos))=inv.refus { ligne(&format!("Resolution DMAR refusee {motif:?} {pos:?}")); }
     let mut premier=None;
     if let Some(s)=&inv.structures {
-        for &(seg,p,defaut) in &s.drhd {
+        let reseau=|p:u64|inv.unites.as_ref().is_some_and(|c|inv.fonctions.iter().zip(&c.affectations)
+            .any(|(f,&a)|a==p && f.classe_pci()>>8==0x0200));
+        for &(seg,p,defaut) in s.drhd.iter().filter(|x|reseau(x.1))
+            .chain(s.drhd.iter().filter(|x|!reseau(x.1))) {
+            if reseau(p){ligne("Portee Ethernet declaree | aucun droit DMA/IRQ");}
             let directe=s.directes.iter().find(|v|v.0==p).map(|&(_,g,d,f)|(g,d,f));
             let role=rapport::decodeurs::portee(defaut,directe);
             let r=if seg!=0 {Err("segment non admis")} else {inv.registres.iter().find(|(b,_)|*b==p)
@@ -628,11 +644,17 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
                 f.cible,if f.refus {"veto"} else {"compatible"},f.page,f.base,f.taille,f.genre,f.attr));
             if origine=="PI" {
                 let titulaire=match f.titulaire {0=>"aucun handle",1=>"image inconnue",2=>"appareil inconnu",
-                    3=>"image et appareil inconnus",5=>"image du pont",7=>"image et racine du pont",9=>"reservation coeur DXE",_=>"inconnu"};
+                    3=>"image et appareil inconnus",5=>"image du pont",7=>"image et racine du pont",9=>"reservation coeur DXE",17=>"image inconnue | route racine recoupee",_=>"inconnu"};
                 ligne(&format!(" PI capacites {:016x} titulaire {titulaire}",f.caps));
             }
         }
     }
+    if let Some((bus,d,mot))=inv.traces.pci.get() {
+        let mut detail=format!("Lecture PCI refusee 0000:{bus:02x}:{:02x}.{}",d>>3,d&7);
+        if let Some((o,x))=mot {detail.push_str(&format!(" | dernier mot de chaine +{o:03x}={x:08x}"));}
+        ligne(&detail);
+    }
+    ligne(&format!("Retraits verifies RO/NX/UC {} | retrait incertain {}",inv.traces.retraits.get(),u8::from(inv.traces.doute.get())));
     let obstacle=inv.pont_natif.err()
         .or(inv.inventaire_natif.as_ref().and_then(|r|r.as_ref().err().copied()))
         .or(inv.decodeurs_natifs.err()).or(premier);

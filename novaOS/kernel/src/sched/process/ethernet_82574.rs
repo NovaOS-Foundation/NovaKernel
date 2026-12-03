@@ -3,7 +3,9 @@
 //! reste lié au PID du pilote, indépendamment des deux canaux Ethernet v1.
 use super::*;
 
-pub(super) fn connecter(pilote: &Child) -> Result<(Child, Child, Option<Child>), &'static str> {
+pub(super) fn connecter(
+    pilote: &Child,
+) -> Result<(Child, Child, Option<Child>, Option<Child>), &'static str> {
     let boot = crate::boot_id::current().ok_or("epoque absente")?;
     let service = create_image(
         include_bytes!(concat!(env!("OUT_DIR"), "/82574-service.elf")),
@@ -42,6 +44,26 @@ pub(super) fn connecter(pilote: &Child) -> Result<(Child, Child, Option<Child>),
     } else {
         None
     };
+    let serveur = if suite {
+        match create_image(
+            include_bytes!(concat!(env!("OUT_DIR"), "/82574-application_pci.elf")),
+            &[],
+            None,
+            None,
+        ) {
+            Ok(p) => Some(p),
+            Err(_) => {
+                if let Some(p) = shell {
+                    ipc::retire_unpublished(p);
+                }
+                ipc::retire_unpublished(client);
+                ipc::retire_unpublished(service);
+                return Err("image serveur TCP");
+            }
+        }
+    } else {
+        None
+    };
     let (d, s, c) = (pilote.0, service.0, client.0);
     let installer = with(|k| {
         let (front, app) = ipc::liaison_ethernet::installer(k, s, c, true, true)?;
@@ -67,10 +89,18 @@ pub(super) fn connecter(pilote: &Child) -> Result<(Child, Child, Option<Child>),
         };
         let socket = if suite {
             let pid = shell.as_ref().unwrap().0;
-            Some((pid, ipc::liaison_ethernet::controle(k, pid, c)?))
+            Some((
+                pid,
+                ipc::liaison_ethernet::controle(k, pid, c)?,
+                ipc::liaison_ethernet::controle(k, pid, c)?,
+            ))
         } else {
             None
         };
+        let canal_serveur = serveur
+            .as_ref()
+            .map(|p| ipc::liaison_ethernet::controle(k, p.0, c))
+            .transpose()?;
         let ecrire = |p: Pid, mots: &[(usize, u64)]| {
             let espace = k
                 .processes
@@ -140,8 +170,17 @@ pub(super) fn connecter(pilote: &Child) -> Result<(Child, Child, Option<Child>),
             ecrire(s, &[(84, serveur[0]), (85, serveur[1])])?;
             ecrire(c, &[(84, 1)])?;
         }
-        if let Some((pid, (app, service))) = socket {
-            ecrire(pid, &[(1, app[0]), (2, app[1])])?;
+        if let Some(p) = serveur.as_ref() {
+            let (app, service) = canal_serveur.ok_or(crate::abi::DENIED)?;
+            ecrire(p.0, &[(4, app[0]), (5, app[1]), (3, 1)])?;
+            ecrire(c, &[(82, service[0]), (83, service[1])])?;
+        }
+        if let Some((pid, (app, service), (tcp, canal))) = socket {
+            ecrire(c, &[(86, canal[0]), (87, canal[1])])?;
+            ecrire(
+                pid,
+                &[(1, app[0]), (2, app[1]), (3, 0), (4, tcp[0]), (5, tcp[1])],
+            )?;
             ecrire(c, &[(80, service[0]), (81, service[1])])?;
         }
         ecrire(
@@ -154,6 +193,9 @@ pub(super) fn connecter(pilote: &Child) -> Result<(Child, Child, Option<Child>),
         )
     });
     if installer.is_err() {
+        if let Some(p) = serveur {
+            ipc::retire_unpublished(p);
+        }
         if let Some(shell) = shell {
             ipc::retire_unpublished(shell);
         }
@@ -176,5 +218,8 @@ pub(super) fn connecter(pilote: &Child) -> Result<(Child, Child, Option<Child>),
             shell.0.number
         ));
     }
-    Ok((service, client, shell))
+    if let Some(p) = serveur.as_ref() {
+        hal::log(format_args!("VTDM serveur SDK TCP pid={}", p.0.number));
+    }
+    Ok((service, client, shell, serveur))
 }
