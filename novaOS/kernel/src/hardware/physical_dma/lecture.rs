@@ -43,16 +43,23 @@ pub(crate) fn description_efi(map:&[u8], stride:usize, page:u64)
 }
 pub(crate) fn description_region(map:&[u8], stride:usize, page:u64, ecam:Option<(u64,u64)>)
     -> Result<Option<(u64,u64,u64)>, &'static str> {
-    decrire(map,stride,page,ecam,false)
+    decrire(map,stride,page,ecam,false,None)
 }
 
 /// Réservé à une fenêtre identifiée par décodeur matériel. Aucun droit
 /// pour un BAR de périphérique, le témoin Q35 ou un emprunt DMA.
 pub(crate) fn description_chipset(map:&[u8], stride:usize, page:u64)
     -> Result<Option<(u64,u64,u64)>, &'static str> {
-    decrire(map,stride,page,None,true)
+    decrire(map,stride,page,None,true,None)
 }
-fn decrire(map:&[u8], stride:usize, page:u64, ecam:Option<(u64,u64)>, chipset:bool)
+/// Seulement après rapprochement du décodeur actif, pour une lecture CPU
+/// temporaire hors services Runtime. Le refus ordinaire reste la valeur par défaut.
+pub(crate) fn description_native(map:&[u8], stride:usize, page:u64, ecam:bool,
+    titre:(u64,u64)) -> Result<Option<(u64,u64,u64)>, &'static str> {
+    decrire(map,stride,page,ecam.then_some(titre),!ecam,Some(titre))
+}
+fn decrire(map:&[u8], stride:usize, page:u64, ecam:Option<(u64,u64)>, chipset:bool,
+    titre:Option<(u64,u64)>)
     -> Result<Option<(u64,u64,u64)>, &'static str> {
     if map.is_empty() || page == 0 || page & 4095 != 0 || !(40..=256).contains(&stride)
         || stride % 8 != 0 || map.len() % stride != 0 {
@@ -79,8 +86,16 @@ fn decrire(map:&[u8], stride:usize, page:u64, ecam:Option<(u64,u64)>, chipset:bo
         attr & 0x8000_0000_0000_201e==0 {
         return Ok(Some((base,limit,count)));
     }
-    if desc[..4] != 11u32.to_le_bytes() { return Err("EFI type autre que MMIO"); }
-    if attr & (1u64 << 63) != 0 { return Err("ressource runtime EFI"); }
+    match u32::from_le_bytes(desc[..4].try_into().unwrap()) {
+        5 => return Err("code Runtime EFI"),
+        6 => return Err("donnees Runtime EFI"),
+        11 => (),
+        _ => return Err("EFI type autre que MMIO"),
+    }
+    if attr & (1u64 << 63) != 0 && (titre!=Some((base,limit-base)) ||
+        desc[16..24]!=[0;8] || attr & !0x8000_0000_0002_5001 != 0) {
+        return Err("ressource runtime EFI");
+    }
     if attr & 0x2000 != 0 { return Err("lecture interdite EFI"); }
     if attr & 0x1f != 1 { return Err("cache EFI autre que UC seul"); }
     Ok(Some((base,limit,count)))

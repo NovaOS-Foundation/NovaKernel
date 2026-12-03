@@ -12,17 +12,9 @@ pub fn kernel_address(va: u64) -> bool {
 pub fn table(frame: u64) -> u64 {
     frame | 3
 }
-pub fn is_leaf(entry: u64, level: usize) -> bool {
-    level == 3 || (level != 0 && entry & 128 != 0)
-}
-pub fn cache(entry: u64, level: usize) -> u64 {
-    let pat = if level == 3 {
-        entry & 128
-    } else {
-        (entry >> 5) & 128
-    };
-    entry & 0x18 | pat
-}
+#[path="feuille.rs"]
+mod feuille;
+pub use feuille::{cache,is_leaf};
 pub fn leaf(frame: u64, access: Access, cache: u64) -> u64 {
     frame
         | 1

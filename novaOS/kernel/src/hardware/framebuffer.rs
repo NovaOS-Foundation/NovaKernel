@@ -1,5 +1,6 @@
 #[path="framebuffer/font.rs"]
 mod font;
+pub(crate) use font::Police;
 
 use limine::framebuffer::{Framebuffer, MemoryModel};
 
@@ -112,39 +113,19 @@ impl Screen {
 
 /// Renvoie l’écran initialisé et l’ordonnée qui suit la bannière.
 pub fn show_banner(mut screen: Screen, text: &str) -> Result<(Screen, usize), &'static str> {
-    let columns = text
-        .len()
-        .checked_mul(font::WIDTH + 1)
-        .and_then(|width| width.checked_sub(1))
-        .ok_or("Erreur : longueur de bannière invalide.")?;
-    let scale = 4
-        .min(screen.width / columns)
-        .min(screen.height / font::HEIGHT);
-    if scale == 0 {
+    let mut police=screen.police();
+    let n=text.chars().count();
+    if n>screen.width/police.colonne() {police=Police::petite();}
+    if n>screen.width/police.colonne() || screen.height<police.ligne() {
         return Err("Erreur : écran trop petit pour la bannière.");
     }
-
-    let background = screen.rgb(16, 24, 39);
-    let ink = screen.rgb(232, 241, 251);
-    screen.fill(0, 0, screen.width, screen.height, background);
-
-    let left = (screen.width - columns * scale) / 2;
-    let top = (screen.height - font::HEIGHT * scale) / 2;
-    for (index, byte) in text.bytes().enumerate() {
-        let origin = left + index * (font::WIDTH + 1) * scale;
-        for (row, bits) in font::glyph(byte).iter().enumerate() {
-            for column in 0..font::WIDTH {
-                if bits & (1 << (font::WIDTH - 1 - column)) != 0 {
-                    screen.fill(
-                        origin + column * scale,
-                        top + row * scale,
-                        scale,
-                        scale,
-                        ink,
-                    );
-                }
-            }
-        }
+    let fond=screen.rgb(5,12,22);
+    let encre=screen.rgb(255,255,255);
+    screen.fill(0,0,screen.width,screen.height,fond);
+    let x=(screen.width-n*police.colonne())/2;
+    let y=(screen.height-police.ligne())/2;
+    for (i,ch) in text.chars().enumerate() {
+        police.tracer(&mut screen,x+i*police.colonne(),y,ch,encre);
     }
-    Ok((screen, top + font::HEIGHT * scale))
+    Ok((screen,y+police.ligne()))
 }

@@ -1,10 +1,7 @@
-use crate::hardware::framebuffer::Screen;
-mod glyphes;
-use glyphes::glyph;
+use crate::hardware::framebuffer::{Screen,Police as Trame};
 
 const PROMPT: &str = "nova> ";
-const CELL: usize = 16;
-const ROW: usize = 20;
+
 
 #[cfg(feature = "live-admission-a8")]
 mod rapport;
@@ -13,6 +10,7 @@ pub(crate) use rapport::Rapport;
 
 pub struct Console {
     screen: Screen,
+    police: Trame,
     first_y: usize,
     y: usize,
     columns: usize,
@@ -22,15 +20,17 @@ pub struct Console {
 
 impl Console {
     pub fn new(screen: Screen, banner_bottom: usize) -> Result<Self, &'static str> {
-        let first_y = banner_bottom + CELL;
-        let columns = screen.width.saturating_sub(2 * CELL) / CELL;
-        if columns < PROMPT.len() + 2 || screen.height.saturating_sub(first_y) < ROW {
+        let police=screen.police();
+        let first_y = banner_bottom + police.colonne();
+        let columns = screen.width.saturating_sub(2 * police.colonne()) / police.colonne();
+        if columns < PROMPT.len() + 2 || screen.height.saturating_sub(first_y) < police.ligne() {
             return Err("Erreur : écran trop petit pour la saisie.");
         }
-        let paper = screen.rgb(16, 24, 39);
-        let ink = screen.rgb(232, 241, 251);
+        let paper = screen.rgb(5, 12, 22);
+        let ink = screen.rgb(255, 255, 255);
         Ok(Self {
             screen,
+            police,
             first_y,
             y: first_y,
             columns,
@@ -40,36 +40,29 @@ impl Console {
     }
 
     fn draw(&mut self, col: usize, ch: char) {
-        let x = (col + 1) * CELL;
-        for (row, bits) in glyph(ch).into_iter().enumerate() {
-            for bit in 0..8 {
-                if bits & (1 << bit) != 0 {
-                    self.screen
-                        .fill(x + 2 * bit, self.y + 2 * row, 2, 2, self.ink);
-                }
-            }
-        }
+        let x = (col + 1) * self.police.colonne();
+        self.police.tracer(&mut self.screen,x,self.y,ch,self.ink);
     }
 
     pub fn line(&mut self, text: &[char], cursor: bool) {
         self.screen
-            .fill(0, self.y, self.screen.width, ROW, self.paper);
+            .fill(0, self.y, self.screen.width, self.police.ligne(), self.paper);
         let visible = self.columns - PROMPT.len() - 1;
         let tail = &text[text.len().saturating_sub(visible)..];
         for (col, ch) in PROMPT.chars().chain(tail.iter().copied()).enumerate() {
             self.draw(col, ch);
         }
         if cursor {
-            let x = (PROMPT.len() + tail.len() + 1) * CELL;
-            self.screen.fill(x, self.y + CELL, CELL - 2, 2, self.ink);
+            let x = (PROMPT.len() + tail.len() + 1) * self.police.colonne();
+            self.screen.fill(x, self.y + self.police.ligne() - 2, self.police.colonne() - 1, 2, self.ink);
         }
     }
 
     pub fn newline(&mut self) {
-        if self.screen.height - self.y >= 2 * ROW {
-            self.y += ROW;
+        if self.screen.height - self.y >= 2 * self.police.ligne() {
+            self.y += self.police.ligne();
         } else {
-            self.screen.scroll_up(self.first_y, self.y + ROW, ROW);
+            self.screen.scroll_up(self.first_y, self.y + self.police.ligne(), self.police.ligne());
         }
     }
 }
@@ -88,7 +81,7 @@ impl InputEcho {
         let mut console = Console::new(screen, 0).ok()?;
         console
             .screen
-            .fill(0, console.y, console.screen.width, ROW, console.paper);
+            .fill(0, console.y, console.screen.width, console.police.ligne(), console.paper);
         Some(Self { console, column: 0, #[cfg(feature = "nsh-hid-6e")] caret: false })
     }
 
@@ -97,7 +90,7 @@ impl InputEcho {
     #[cfg(feature = "nsh-hid-6e")]
     fn draw_caret(&mut self, on: bool) {
         if self.caret {
-            self.console.screen.fill((self.column + 1) * CELL, self.console.y + CELL, CELL - 2, 2,
+            self.console.screen.fill((self.column + 1) * self.console.police.colonne(), self.console.y + self.console.police.ligne() - 2, self.console.police.colonne() - 1, 2,
                 if on { self.console.ink } else { self.console.paper });
         }
     }
@@ -112,8 +105,8 @@ impl InputEcho {
     }
     #[cfg(feature = "nsh-hid-6e")]
     pub(crate) fn erase_tail(&mut self) {
-        let x = ((self.column + 1) * CELL).min(self.console.screen.width);
-        self.console.screen.fill(x, self.console.y, self.console.screen.width - x, ROW, self.console.paper);
+        let x = ((self.column + 1) * self.console.police.colonne()).min(self.console.screen.width);
+        self.console.screen.fill(x, self.console.y, self.console.screen.width - x, self.console.police.ligne(), self.console.paper);
     }
     #[cfg(feature = "nsh-hid-6e")]
     pub(crate) fn move_column(&mut self, home: bool) {
@@ -134,17 +127,17 @@ impl InputEcho {
                     0,
                     self.console.y,
                     self.console.screen.width,
-                    ROW,
+                    self.console.police.ligne(),
                     self.console.paper,
                 );
                 if ch == '\n' {
                     continue;
                 }
             }
-            let x = (self.column + 1) * CELL;
+            let x = (self.column + 1) * self.console.police.colonne();
             self.console
                 .screen
-                .fill(x, self.console.y, CELL, ROW, self.console.paper);
+                .fill(x, self.console.y, self.console.police.colonne(), self.console.police.ligne(), self.console.paper);
             if ch != '⌫' {
                 self.console.draw(self.column, ch);
                 self.column += 1;

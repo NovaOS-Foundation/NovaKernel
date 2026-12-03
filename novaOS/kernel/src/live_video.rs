@@ -4,7 +4,7 @@ use core::{
     cell::UnsafeCell,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
-use font8x8::legacy::BASIC_LEGACY;
+use crate::hardware::framebuffer::Police;
 
 pub const ENTREE: u64 = 1;
 pub const MEMOIRE: u64 = 2;
@@ -53,22 +53,44 @@ fn surface(f: impl FnOnce(&mut Option<Screen>)) {
 }
 
 fn ligne(ecran: &mut Screen, index: usize, texte: &[u8]) {
-    let z = 3.min(ecran.width / LARGEUR).min(ecran.height / HAUTEUR);
-    let fond = ecran.rgb(16, 24, 39);
-    let encre = ecran.rgb(240, 244, 248);
-    if index == 0 {
-        ecran.fill(0, 0, LARGEUR * z, HAUTEUR * z, fond);
+    let mut police = ecran.police();
+    let lignes = HAUTEUR.div_ceil(13).max(6);
+    if lignes * police.ligne() > ecran.height || 32 * police.colonne() > ecran.width {
+        police = Police::petite();
     }
-    let haut = 4 + 13 * index;
-    ecran.fill(0, haut * z, LARGEUR * z, 10 * z, fond);
-    for (i, &c) in texte.iter().enumerate() {
-        for (y, bits) in BASIC_LEGACY[c as usize].iter().enumerate() {
-            for x in 0..8 {
-                if bits & (1 << x) != 0 {
-                    ecran.fill((4 + i * 8 + x) * z, (haut + y) * z, z, z, encre);
+    let fond = ecran.rgb(5, 12, 22);
+    let encre = ecran.rgb(255, 255, 255);
+    if index == 0 {
+        ecran.fill(0, 0, ecran.width, ecran.height, fond);
+    }
+    let pas = police.ligne().min(ecran.height / lignes);
+    let y = pas * index;
+    if pas < 16 || ecran.width < 32 * police.colonne() {
+        // Secours compact sur une surface trop basse pour la matrice 8x16.
+        if index * 13 + 8 > ecran.height {
+            return;
+        }
+        ecran.fill(0, index * 13, ecran.width, 8, fond);
+        for (i, &ch) in texte.iter().take(ecran.width / 8).enumerate() {
+            for (j, &bits) in font8x8::legacy::BASIC_LEGACY[usize::from(ch.min(127))]
+                .iter()
+                .enumerate()
+            {
+                for x in 0..8 {
+                    if bits & (1 << x) != 0 {
+                        ecran.fill(i * 8 + x, index * 13 + j, 1, 1, encre);
+                    }
                 }
             }
         }
+        return;
+    }
+    if y + pas > ecran.height {
+        return;
+    }
+    ecran.fill(0, y, ecran.width, pas, fond);
+    for (i, &ch) in texte.iter().enumerate() {
+        police.tracer(ecran, (i + 1) * police.colonne(), y, char::from(ch), encre);
     }
 }
 

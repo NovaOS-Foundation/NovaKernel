@@ -1,29 +1,14 @@
 // SPDX-License-Identifier: MIT
-use super::{Screen, glyph};
+use super::{Screen, Trame};
 use alloc::string::String;
 
 /// Quota de rétention en octets UTF-8. Les lignes vides coûtent un octet.
 pub(crate) const BUDGET: usize = 128 * 1024;
 
-#[derive(Clone, Copy)]
-pub(crate) enum Police {
-    Compacte,
-    Haute,
-}
-
-impl Police {
-    fn hauteur(self) -> usize {
-        match self {
-            Self::Compacte => 8,
-            Self::Haute => 16,
-        }
-    }
-}
-
 pub(crate) struct Rapport {
     screen: Screen,
     journal: String,
-    police: Police,
+    police: Trame,
     premier: usize,
     lignes: usize,
     plein: bool,
@@ -45,31 +30,26 @@ fn lignes(s: &str, colonnes: usize, mut afficher: impl FnMut(&str)) {
     }
 }
 
-fn dessiner(screen: &mut Screen, s: &str, y: usize, h: usize, encre: u32) {
-    for (col, ch) in s.chars().take(screen.width / 8).enumerate() {
-        for (j, bits) in glyph(ch).into_iter().enumerate() {
-            for i in 0..8 {
-                if bits & (1 << i) != 0 {
-                    screen.fill(8 * col + i, y + j * (h / 8), 1, h / 8, encre);
-                }
-            }
-        }
+fn dessiner(screen:&mut Screen,s:&str,y:usize,police:Trame,encre:u32) {
+    for (col,ch) in s.chars().take(screen.width/police.colonne()).enumerate() {
+        police.tracer(screen,col*police.colonne(),y,ch,encre);
     }
 }
 
 impl Rapport {
     pub(crate) fn new(mut screen: Screen) -> Option<Self> {
         // La ligne d'état doit pouvoir présenter le refus et un numéro de page.
-        if screen.width / 8 < 20 || screen.height / 8 < 3 {
+        let police=screen.police();
+        if screen.width / police.colonne() < 20 || screen.height / police.ligne() < 3 {
             return None;
         }
-        let papier = screen.rgb(16, 24, 39);
-        let encre = screen.rgb(232, 241, 251);
+        let papier = screen.rgb(5, 12, 22);
+        let encre = screen.rgb(255, 255, 255);
         screen.fill(0, 0, screen.width, screen.height, papier);
         Some(Self {
             screen,
             journal: String::new(),
-            police: Police::Compacte,
+            police,
             premier: 0,
             lignes: 0,
             plein: false,
@@ -80,8 +60,8 @@ impl Rapport {
     }
 
     fn geometrie(&self) -> (usize, usize, usize) {
-        let h = self.police.hauteur();
-        (self.screen.width / 8, self.screen.height / h - 1, h)
+        let h = self.police.ligne();
+        (self.screen.width / self.police.colonne(), self.screen.height / h - 1, h)
     }
 
     pub(crate) fn surface(&self) -> (usize, usize, usize, usize) {
@@ -107,7 +87,7 @@ impl Rapport {
         );
         self.screen
             .fill(0, corps * h, self.screen.width, h, self.papier);
-        dessiner(&mut self.screen, &texte, corps * h, h, self.encre);
+        dessiner(&mut self.screen, &texte, corps * h, self.police, self.encre);
     }
 
     fn recomposer(&mut self) {
@@ -117,7 +97,7 @@ impl Rapport {
             .fill(0, 0, self.screen.width, self.screen.height, self.papier);
         lignes(&self.journal, cols, |s| {
             if i >= self.premier && i - self.premier < corps {
-                dessiner(&mut self.screen, s, (i - self.premier) * h, h, self.encre);
+                dessiner(&mut self.screen, s, (i - self.premier) * h, self.police, self.encre);
             }
             i += 1;
         });
@@ -143,17 +123,6 @@ impl Rapport {
         } else {
             -(corps as isize)
         });
-    }
-
-    pub(crate) fn police(&mut self, police: Police) -> bool {
-        if self.screen.height / police.hauteur() < 3 {
-            return false;
-        }
-        self.police = police;
-        let (_, corps, _) = self.geometrie();
-        self.premier = self.lignes.saturating_sub(1) / corps * corps;
-        self.recomposer();
-        true
     }
 
     pub(crate) fn place(&mut self, texte: &str) -> bool {
@@ -208,7 +177,7 @@ impl Rapport {
                 &mut self.screen,
                 s,
                 (self.lignes - self.premier) * h,
-                h,
+                self.police,
                 self.encre,
             );
             self.lignes += 1;
@@ -255,10 +224,10 @@ impl Rapport {
             let qr=QrCode::encode_text(&texte,&mut travail,&mut sortie,QrCodeEcc::Medium,
                 Version::MIN,version,None,false).map_err(|_|"encodage QR impossible")?;
             let modules=qr.size() as usize;
-            let pas=self.screen.width.min(self.screen.height.saturating_sub(24))/(modules+8);
+            let pas=self.screen.width.min(self.screen.height.saturating_sub(self.police.ligne()))/(modules+8);
             if pas<2 {return Err("surface de collecte insuffisante");}
             let x=(self.screen.width-modules*pas)/2;
-            let y=(self.screen.height-24-modules*pas)/2;
+            let y=(self.screen.height-self.police.ligne()-modules*pas)/2;
             self.screen.fill(0,0,self.screen.width,self.screen.height,blanc);
             for row in 0..modules {
                 for col in 0..modules {
@@ -267,8 +236,8 @@ impl Rapport {
                     }
                 }
             }
-            let pied=self.screen.height-16;
-            dessiner(&mut self.screen,&format!("NovaOS PCI QR {}/{}",i+1,total),pied,8,noir);
+            let pied=self.screen.height-self.police.ligne();
+            dessiner(&mut self.screen,&format!("NovaOS PCI QR {}/{}",i+1,total),pied,self.police,noir);
             crate::live_smp::page_optique_rendue();
             crate::hal::log(format_args!("NVQR {}/{}",i+1,total));
             let start=crate::hal::timer::counter();

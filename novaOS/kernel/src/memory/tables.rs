@@ -7,9 +7,9 @@ pub struct AddressSpace {
     user: bool,
 }
 
-fn indices(va: u64) -> [usize; 4] {
-    [39, 30, 21, 12].map(|shift| ((va >> shift) & 511) as usize)
-}
+#[path="heritage.rs"]
+mod heritage;
+use heritage::indices;
 
 impl Frames {
     fn entry(&self, table: u64, slot: usize) -> u64 {
@@ -30,31 +30,14 @@ impl Frames {
     }
 
     fn inherited_when(
-        &self, root: u64, va: u64, mut accepte: impl FnMut(u64, bool) -> bool,
+        &self, root: u64, va: u64, accepte: impl FnMut(u64, bool) -> bool,
     ) -> Result<(u64, u64)> {
-        let mut table = root;
-        for (level, slot) in indices(va).into_iter().enumerate() {
-            if !self.covers(table, EntryType::BOOTLOADER_RECLAIMABLE) {
+        heritage::traduire(root,va,|table,slot| {
+            if !self.covers(table,EntryType::BOOTLOADER_RECLAIMABLE) {
                 return Err(Error::BootTable);
             }
-            let entry = self.entry(table, slot);
-            if entry & 1 == 0 {
-                return Err(Error::Missing);
-            }
-            let leaf = paging::is_leaf(entry, level);
-            if !accepte(entry, leaf) {
-                return Err(Error::Verification);
-            }
-            if leaf {
-                let mask = (1 << (39 - level * 9)) - 1;
-                return Ok((
-                    (entry & PHYS_MASK & !mask) | (va & mask),
-                    paging::cache(entry, level),
-                ));
-            }
-            table = entry & PHYS_MASK;
-        }
-        Err(Error::BootTable)
+            Ok(self.entry(table,slot))
+        },accepte)
     }
 }
 

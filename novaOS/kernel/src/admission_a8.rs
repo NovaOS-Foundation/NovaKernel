@@ -71,6 +71,7 @@ pub(super) struct Capture {
     structures: Option<novaos_vtd_multi::Declarations>,
     registres: Vec<(u64, Result<(&'static str, physical_dma::lecture::Capacites), &'static str>)>,
     pcie_natif:Vec<(u16,Result<ecam_passif::Inventaire,&'static str>)>,
+    traces:firmware::mmio::Traces,
     pont_natif:Result<(),&'static str>,
     inventaire_natif:Option<Result<rapport::natives::Bilan,&'static str>>,
     photo: rapport::photo_decodeurs::Photo,
@@ -177,6 +178,7 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
     .map_err(|_| "inventaire ACPI invalide")?;
     let mut registres = Vec::new();
     let mut pcie_natif=Vec::new();
+    let traces=firmware::mmio::Traces::default();
     let mut pont_natif=Err("DMAR indisponible");
     let mut inventaire_natif=None;
     let mut photo = Default::default();
@@ -204,7 +206,7 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
                 registres.extend(c.unites.iter().map(|&p|(p,Err(*e))));
             }
             Ok((map,pas))=>{
-                let obs=firmware::mmio::Observation{carte:map,pas:*pas,unites:c,ecam:&infos.ecam,
+                let obs=firmware::mmio::Observation{traces:&traces,carte:map,pas:*pas,unites:c,ecam:&infos.ecam,
                     ressources:inv.ressources,exclusions:&exclusions,pairs,
                     natif:inv.origines,fonctions:&inv.fonctions};
                 let pont=obs.pont(&inv.fonctions);
@@ -271,6 +273,7 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
         refus,
         structures,
         registres,
+        traces,
         pont_natif,
         inventaire_natif,
         photo,
@@ -619,6 +622,17 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
             }
         }
     }
+    for (origine,fait) in [("EFI",inv.traces.efi.get()),("PI",inv.traces.pi.get())] {
+        if let Some(f)=fait {
+            ligne(&format!("{origine} {} {} page {:x} plage {:x}+{:x} type {} attr {:016x}",
+                f.cible,if f.refus {"veto"} else {"compatible"},f.page,f.base,f.taille,f.genre,f.attr));
+            if origine=="PI" {
+                let titulaire=match f.titulaire {0=>"aucun handle",1=>"image inconnue",2=>"appareil inconnu",
+                    3=>"image et appareil inconnus",5=>"image du pont",7=>"image et racine du pont",9=>"reservation coeur DXE",_=>"inconnu"};
+                ligne(&format!(" PI capacites {:016x} titulaire {titulaire}",f.caps));
+            }
+        }
+    }
     let obstacle=inv.pont_natif.err()
         .or(inv.inventaire_natif.as_ref().and_then(|r|r.as_ref().err().copied()))
         .or(inv.decodeurs_natifs.err()).or(premier);
@@ -639,7 +653,7 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
     let cpu = crate::smp::count();
     let cal = crate::arch::releve_journal();
     let mut console = crate::live_video::prendre_surface().and_then(Rapport::new);
-    afficher(&mut console,"Console paginee 8x8 | journal RAM");
+    afficher(&mut console,"Console paginee Spleen | journal RAM");
     if let Some(c)=&console {
         let (w,h,cols,rows)=c.surface();
         afficher(&mut console,&format!("Surface {w}x{h} | {cols} colonnes {rows} lignes dont 1 de statut"));

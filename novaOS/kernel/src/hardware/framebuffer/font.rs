@@ -1,27 +1,78 @@
-pub const WIDTH: usize = 5;
-pub const HEIGHT: usize = 7;
+// SPDX-License-Identifier: MIT
+//! Trames Spleen sous BSD-2-Clause, voir licenses/Spleen.txt.
+//! Même tracé sans allocation avant et après le changement de racine CPU.
+use super::Screen;
 
-// Chaque ligne d’un glyphe occupe les cinq bits de poids faible.
-pub fn glyph(byte: u8) -> [u8; HEIGHT] {
-    match byte {
-        b'N' => [17, 25, 25, 21, 19, 19, 17],
-        b'o' => [0, 0, 14, 17, 17, 17, 14],
-        b'v' => [0, 0, 17, 17, 17, 10, 4],
-        b'a' => [0, 0, 14, 1, 15, 17, 15],
-        b'O' => [14, 17, 17, 17, 17, 17, 14],
-        b'S' => [15, 16, 16, 14, 1, 1, 30],
-        b' ' => [0; HEIGHT],
-        b'.' => [0, 0, 0, 0, 0, 0, 4],
-        b'0' => [14, 17, 19, 21, 25, 17, 14],
-        b'1' => [4, 12, 4, 4, 4, 4, 14],
-        b'2' => [14, 17, 1, 2, 4, 8, 31],
-        b'3' => [30, 1, 1, 14, 1, 1, 30],
-        b'4' => [2, 6, 10, 18, 31, 2, 2],
-        b'5' => [31, 16, 16, 30, 1, 1, 30],
-        b'6' => [14, 16, 16, 30, 17, 17, 14],
-        b'7' => [31, 1, 2, 4, 8, 8, 8],
-        b'8' => [14, 17, 17, 14, 17, 17, 14],
-        b'9' => [14, 17, 17, 15, 1, 1, 14],
-        _ => [14, 17, 1, 2, 4, 0, 4],
+#[derive(Clone, Copy)]
+pub(crate) struct Police {
+    largeur: usize,
+    facteur: usize,
+}
+
+impl Police {
+    pub fn automatique(w: usize, h: usize) -> Self {
+        // Viser environ 105 colonnes et 36 lignes. Chaque dessin est natif,
+        // avec un agrandissement entier identique sur les deux axes.
+        let petit = (w / 960).min(h / 680).max(1);
+        let grand = (w / 1440).min(h / 960);
+        if 12 * grand >= 8 * petit {
+            Self {
+                largeur: 12,
+                facteur: grand,
+            }
+        } else {
+            Self {
+                largeur: 8,
+                facteur: petit,
+            }
+        }
+    }
+    pub fn petite() -> Self {
+        Self {
+            largeur: 8,
+            facteur: 1,
+        }
+    }
+    pub fn colonne(self) -> usize {
+        (self.largeur + 1) * self.facteur
+    }
+    pub fn ligne(self) -> usize {
+        (2 * self.largeur + 2) * self.facteur
+    }
+    pub fn tracer(self, s: &mut Screen, x: usize, y: usize, ch: char, encre: u32) {
+        let rang = match ch {
+            ' '..='~' => ch as usize - 32,
+            '\u{a0}'..='ÿ' => 95 + ch as usize - 160,
+            'Œ' => 191,
+            'œ' => 192,
+            'Ÿ' => 193,
+            '€' => 194,
+            _ => '?' as usize - 32,
+        };
+        let z = self.facteur;
+        let (donnees, pas): (&[u8], usize) = if self.largeur == 8 {
+            (include_bytes!("spleen-8x16.bin"), 1)
+        } else {
+            (include_bytes!("spleen-12x24.bin"), 2)
+        };
+        let hauteur = self.largeur * 2;
+        if s.width.saturating_sub(x) < self.largeur * z || s.height.saturating_sub(y) < hauteur * z
+        {
+            return;
+        }
+        for j in 0..hauteur {
+            let debut = (rang * hauteur + j) * pas;
+            for i in 0..self.largeur {
+                if donnees[debut + i / 8] & (0x80 >> (i % 8)) != 0 {
+                    s.fill(x + i * z, y + j * z, z, z, encre);
+                }
+            }
+        }
+    }
+}
+
+impl Screen {
+    pub(crate) fn police(&self) -> Police {
+        Police::automatique(self.width, self.height)
     }
 }

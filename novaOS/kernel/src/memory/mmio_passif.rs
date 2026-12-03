@@ -14,7 +14,33 @@ use novaos_vtd_multi::CouvertureDeclaree;
 
 type Releve<T> = core::result::Result<T, &'static str>;
 
+#[derive(Clone, Copy)]
+pub(crate) struct Constat {
+    pub page: u64,
+    pub cible: &'static str,
+    pub base: u64,
+    pub taille: u64,
+    pub genre: u32,
+    pub attr: u64,
+    pub caps: u64,
+    pub titulaire: u32,
+    pub refus: bool,
+}
+#[derive(Default)]
+pub(crate) struct Traces {
+    pub efi: core::cell::Cell<Option<Constat>>,
+    pub pi: core::cell::Cell<Option<Constat>>,
+}
+impl Traces {
+    fn noter(case: &core::cell::Cell<Option<Constat>>, fait: Constat) {
+        if case.get().is_none_or(|v| !v.refus && fait.refus) {
+            case.set(Some(fait));
+        }
+    }
+}
+
 pub(crate) struct Observation<'a> {
+    pub traces: &'a Traces,
     pub carte: &'a [u8],
     pub pas: usize,
     pub unites: &'a CouvertureDeclaree,
@@ -45,7 +71,68 @@ impl Observation<'_> {
         }
         apertures::ecam_decode(r.pont?.0)
     }
-    fn verifier_page(&self, p: u64, configuration: bool, bar_normalise: Option<(u64,u64)>, gcd_usb: Option<(u64,u64)>) -> Releve<()> {
+    // Seuls les appels du parcours natif, après les contrôles propres
+    // à la cible, peuvent rapprocher une réservation du décodeur exact.
+    fn titre(&self, p: u64, configuration: bool, drhd: bool) -> Option<(&'static str, (u64, u64))> {
+        self.natif?;
+        let r = self.ressources?;
+        r.faits_pi?;
+        let f = self
+            .fonctions
+            .iter()
+            .find(|f| (f.segment, f.bus, f.devfn) == (0, 0, 0))?;
+        let famille = decodeurs::famille(f.ident, f.classe).ok()?;
+        if !matches!(famille, Famille::Skylake | Famille::TigerLake) {
+            return None;
+        }
+        let (pci, mch) = r.pont?;
+        let (nom, (b, n)) = if configuration {
+            ("ECAM", apertures::ecam_decode(pci)?)
+        } else if drhd {
+            ("DRHD", (p, PAGE))
+        } else {
+            ("MCHBAR", (famille.mch(mch)?, famille.etendue_mch()))
+        };
+        (b <= p && p.checked_add(PAGE)? <= b.checked_add(n)?).then_some((nom, (b, n)))
+    }
+
+    fn efi_native(
+        &self,
+        p: u64,
+        nom: &'static str,
+        titre: (u64, u64),
+        nature: natives::Nature,
+    ) -> Releve<Option<(u64, u64, u64)>> {
+        let res = natives::Attribution::page(p, nature)?
+            .carte_efi(self.carte, self.pas)
+            .and_then(|_| lecture::description_native(self.carte, self.pas, p, nom == "ECAM", titre));
+        if self.pas >= 40 {
+            for d in self.carte.chunks_exact(self.pas) {
+                let mot = |i: usize| u64::from_le_bytes(d[i..i + 8].try_into().unwrap());
+                let base = mot(8);
+                let taille = mot(24).saturating_mul(PAGE);
+                if base <= p && p - base < taille && (mot(32) >> 63 != 0 || res.is_err()) {
+                    Traces::noter(
+                        &self.traces.efi,
+                        Constat {
+                            page: p,
+                            cible: nom,
+                            base,
+                            taille,
+                            genre: mot(0) as u32,
+                            attr: mot(32),
+                            caps: 0,
+                            titulaire: 0,
+                            refus: res.is_err(),
+                        },
+                    );
+                }
+            }
+        }
+        res
+    }
+
+    fn verifier_page(&self, p: u64, configuration: bool, bar_normalise: Option<(u64,u64)>, gcd_usb: Option<(u64,u64)>, drhd:bool) -> Releve<()> {
         let fin = p.checked_add(PAGE).ok_or("fin de page")?;
         if self.ressources.is_some_and(|r| r.conflit_fixe(p,fin)) {
             return Err("exclusion fixe PCI");
@@ -73,12 +160,29 @@ impl Observation<'_> {
         {
             return Err("conflit BAR/fenetre PCI");
         }
-        let ecam = self.ecam_reserve(configuration);
-        if self.ressources.is_some_and(|r| {
-            apertures::plages(r.interdits)
-                .any(|(b, n)| b < fin && b + n > p && ecam != Some((b, n)) && gcd_usb != Some((b,n)))
-        }) {
-            return Err("ressource PI occupee ou incompatible");
+        if let Some(r)=self.ressources {
+            for (i,(b,n)) in apertures::plages(r.interdits).enumerate() {
+                if b>=fin || b+n<=p || gcd_usb==Some((b,n)) {continue}
+                if let Some((nom,titre))=self.titre(p,configuration,drhd) {
+                    let f=r.fait(i).ok_or("provenance PI absente")?;
+                    let ok=r.pi_complet && (b,n)==(f.base,f.taille) && f.compatible(titre,configuration);
+                    Traces::noter(&self.traces.pi,Constat{page:p,cible:nom,base:b,taille:n,
+                        genre:f.genre,attr:f.attributs,caps:f.capacites,titulaire:f.titulaire,refus:!ok});
+                    if ok {continue}
+                } else if self.ecam_reserve(configuration)==Some((b,n)) {
+                    // Le chemin historique exige déjà la réservation PI exacte
+                    // de PCIEXBAR. Conserver la trace de son producteur sur V3.
+                    if r.faits_pi.is_none() {continue}
+                    if let Some(f)=r.fait(i) {
+                        let ok=r.pi_complet && f.genre==1 && f.compatible((b,n),true)
+                            && f.attributs&0x8000_0000_0000_0000==0;
+                        Traces::noter(&self.traces.pi,Constat{page:p,cible:"ECAM",base:b,taille:n,
+                            genre:f.genre,attr:f.attributs,caps:f.capacites,titulaire:f.titulaire,refus:!ok});
+                        if ok {continue}
+                    }
+                }
+                return Err("ressource PI occupee ou incompatible");
+            }
         }
         Ok(())
     }
@@ -147,20 +251,23 @@ impl Observation<'_> {
         if self.ressources.is_none() || self.unites.unites.contains(&p) {
             return Err("propriete chipset ambigue");
         }
-        self.verifier_page(p, configuration, None, None)?;
+        self.verifier_page(p, configuration, None, None,false)?;
         let natif=self.natif.filter(|_|self.fonctions.iter().any(|f|
             (f.segment,f.bus,f.devfn)==(0,0,0) &&
             matches!(decodeurs::famille(f.ident,f.classe),Ok(Famille::Skylake|Famille::TigerLake))));
         let efi=if let Some(registre)=natif {
             registre.exclure(p,PAGE)?;
             let nature=if configuration {natives::Nature::Pci} else {natives::Nature::Fixe};
+            if let Some((nom,titre))=self.titre(p,configuration,false) {
+                self.efi_native(p,nom,titre,nature)?
+            } else {
             natives::Attribution::page(p,nature)?.carte_efi(self.carte,self.pas)?;
             if configuration {
                 let ecam=self.ressources.and_then(|r|r.pont).and_then(|r|apertures::ecam_decode(r.0));
                 lecture::description_region(self.carte,self.pas,p,ecam)?
             } else {
                 lecture::description_chipset(self.carte,self.pas,p)?
-            }
+            }}
         } else {
             lecture::description_region(self.carte,self.pas,p,self.ecam_reserve(configuration))?
         };
@@ -314,7 +421,7 @@ impl Observation<'_> {
                 pont.mch.is_some_and(|b| (b..b+pont.famille.etendue_mch()).contains(&page)) {
                 return Err("page hors BAR ou recouvrement chipset");
             }
-            self.verifier_page(page,false,Some((p,bar.2)),gcd)?;
+            self.verifier_page(page,false,Some((p,bar.2)),gcd,false)?;
             lecture::description_efi(self.carte,self.pas,page)?;
             Ok(())
         };
@@ -448,7 +555,6 @@ impl Observation<'_> {
         if h.mch.is_some_and(|b| (b..b+h.famille.etendue_mch()).contains(&p)) {
             return Err("recouvrement du MCHBAR");
         }
-        self.verifier_page(p, false, None, None)?;
         let source = decodeurs.source(p, portee);
         // Le témoin historique est un produit de laboratoire distinct.
         #[cfg(feature = "mmio-temoin-q35")]
@@ -462,8 +568,11 @@ impl Observation<'_> {
             autre => autre,
         };
         let source = source?;
+        self.verifier_page(p,false,None,None,true)?;
         let natif=self.natif.is_some() && h.famille!=Famille::Q35 && decodeurs.contient(p);
-        let efi=if natif {
+        let efi=if let Some((nom,titre))=self.titre(p,false,true).filter(|_|natif) {
+            self.efi_native(p,nom,titre,natives::Nature::Vtd)?
+        } else if natif {
             natives::Attribution::page(p,natives::Nature::Vtd)?.carte_efi(self.carte,self.pas)?;
             lecture::description_chipset(self.carte,self.pas,p)?
         } else {
