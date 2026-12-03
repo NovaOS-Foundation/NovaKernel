@@ -43,6 +43,17 @@ pub(crate) fn description_efi(map:&[u8], stride:usize, page:u64)
 }
 pub(crate) fn description_region(map:&[u8], stride:usize, page:u64, ecam:Option<(u64,u64)>)
     -> Result<Option<(u64,u64,u64)>, &'static str> {
+    decrire(map,stride,page,ecam,false)
+}
+
+/// Réservé à une fenêtre identifiée par décodeur matériel. Aucun droit
+/// pour un BAR de périphérique, le témoin Q35 ou un emprunt DMA.
+pub(crate) fn description_chipset(map:&[u8], stride:usize, page:u64)
+    -> Result<Option<(u64,u64,u64)>, &'static str> {
+    decrire(map,stride,page,None,true)
+}
+fn decrire(map:&[u8], stride:usize, page:u64, ecam:Option<(u64,u64)>, chipset:bool)
+    -> Result<Option<(u64,u64,u64)>, &'static str> {
     if map.is_empty() || page == 0 || page & 4095 != 0 || !(40..=256).contains(&stride)
         || stride % 8 != 0 || map.len() % stride != 0 {
         return Err("geometrie EFI/DRHD");
@@ -64,7 +75,7 @@ pub(crate) fn description_region(map:&[u8], stride:usize, page:u64, ecam:Option<
     }
     let Some((base, limit, count, desc)) = aperture else {return Ok(None)};
     let attr = u64::from_le_bytes(desc[32..40].try_into().unwrap());
-    if desc[..4]==0u32.to_le_bytes() && ecam==Some((base,limit-base)) &&
+    if desc[..4]==0u32.to_le_bytes() && (ecam==Some((base,limit-base)) || chipset) &&
         attr & 0x8000_0000_0000_201e==0 {
         return Ok(Some((base,limit,count)));
     }

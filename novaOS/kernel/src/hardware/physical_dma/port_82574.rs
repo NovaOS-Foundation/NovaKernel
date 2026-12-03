@@ -21,25 +21,47 @@ mod net_wire;
 mod udp_wire;
 
 #[allow(dead_code)]
+#[path = "../../../../user/ethernet/suite_82574.rs"]
+mod suite_82574;
+#[allow(dead_code)]
 #[path = "../../../../user/ethernet/udp_82574.rs"]
 mod udp_82574;
 
 fn trame_admise(frame: &[u8], token: Token, tx: bool) -> bool {
-    if frame.len() != 60 { return false; }
+    if super::banc_q35::suite_ip() {
+        return suite_82574::admis(frame, tx);
+    }
+    if frame.len() != 60 {
+        return false;
+    }
     let boot = &token.demarrage;
     if super::banc_q35::port_ip() {
         let mut correlation = *boot;
         let haut = u64::from_le_bytes(boot[8..].try_into().unwrap()) ^ token.owner;
         correlation[8..].copy_from_slice(&haut.to_le_bytes());
-        let (dir, kind) = if tx { (ipv4::Direction::Tx, ipv4::Kind::Request) }
-            else { (ipv4::Direction::Rx, ipv4::Kind::Reply) };
-        if super::banc_q35::port_udp() { return udp_82574::admis(frame,dir,&correlation); }
-        return ipv4::decode(frame, dir).is_some_and(|m|
-            m.kind == kind && m.id == 0x4e56 && m.seq == 1 && m.data == correlation);
+        let (dir, kind) = if tx {
+            (ipv4::Direction::Tx, ipv4::Kind::Request)
+        } else {
+            (ipv4::Direction::Rx, ipv4::Kind::Reply)
+        };
+        if super::banc_q35::port_udp() {
+            return udp_82574::admis(frame, dir, &correlation);
+        }
+        return ipv4::decode(frame, dir).is_some_and(|m| {
+            m.kind == kind && m.id == 0x4e56 && m.seq == 1 && m.data == correlation
+        });
     }
-    let (src, dst, tag) = if tx { (LOCAL, PAIR, b"NVT1") } else { (PAIR, LOCAL, b"NVR1") };
-    frame[..6] == dst && frame[6..12] == src && frame[12..14] == [0x88, 0xb5]
-        && &frame[14..18] == tag && &frame[18..34] == boot && frame[34..] == [0; 26]
+    let (src, dst, tag) = if tx {
+        (LOCAL, PAIR, b"NVT1")
+    } else {
+        (PAIR, LOCAL, b"NVR1")
+    };
+    frame[..6] == dst
+        && frame[6..12] == src
+        && frame[12..14] == [0x88, 0xb5]
+        && &frame[14..18] == tag
+        && &frame[18..34] == boot
+        && frame[34..] == [0; 26]
 }
 
 const LOCAL: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
@@ -85,6 +107,8 @@ struct Port {
     etat: Etat,
     negocie: bool,
     irq_initial: u64,
+    prochain: u32,
+    taille_tx: usize,
 }
 fn exige(ok: bool) -> Result<()> {
     if ok { Ok(()) } else { Err(Error::Denied) }
@@ -225,6 +249,8 @@ pub(super) fn installer(
         commande,
         msix,
         etat: Etat::Ferme,
+        prochain: 0,
+        taille_tx: 0,
         negocie: false,
         irq_initial: IRQ.load(Ordering::Acquire),
     });
@@ -257,17 +283,21 @@ impl Port {
         masque?;
         exige(self.bar.r32(0x100) & 2 == 0 && self.bar.r32(0x400) & 2 == 0)
     }
-    fn soumettre(&mut self, w: &[u8; 128]) -> Result<()> {
+    fn soumettre(&mut self, w: &[u8]) -> Result<()> {
         let tx = &w[8..24];
         let rx = &w[24..40];
-        let frame = &w[40..100];
+        let n = usize::from(u16::from_le_bytes([tx[8], tx[9]]));
+        let suite = super::banc_q35::suite_ip();
+        let reprise = suite && self.etat == Etat::Termine;
+        exige((60..=1514).contains(&n) && w.len() == if suite { 1560 } else { 128 })?;
+        let frame = w.get(40..40 + n).ok_or(Error::Denied)?;
         exige(
-            self.etat == Etat::Ferme
+            (self.etat == Etat::Ferme || reprise)
                 && self.negocie
                 && w[1..8] == [0; 7]
-                && w[100..] == [0; 28]
+                && w[40 + n..].iter().all(|&x| x == 0)
                 && tx[..8] == 0x3000u64.to_le_bytes()
-                && tx[8..] == [60, 0, 0, 11, 0, 0, 0, 0]
+                && tx[10..] == [0, 11, 0, 0, 0, 0]
                 && rx[..8] == 0x4000u64.to_le_bytes()
                 && rx[8..] == [0; 8]
                 && trame_admise(frame, self.token, true),
@@ -278,70 +308,84 @@ impl Port {
         crate::hal::log(format_args!("VTDM lien BMSR={bmsr:x} STATUS={statut:x}"));
         exige(bmsr & 0x24 == 0x24 && statut & 2 != 0 && !INCIDENT.load(Ordering::Acquire))?;
         self.etat = Etat::Incertain;
-        natif::avec_buffers(self.token, true, |pages, ligne| {
-            pages[0].mem.put(0, tx);
-            pages[1].mem.put(0, rx);
+        self.taille_tx = n;
+        let index = self.prochain;
+        let suivant = (index + 1) % 8; // 128 octets par anneau, 16 par descripteur.
+        natif::avec_buffers(self.token, !reprise, |pages, ligne| {
+            if reprise {
+                // Le DD des deux descripteurs a déjà été consommé. Aucune
+                // autre entrée offerte, même au retour à l'indice zéro.
+                for b in [0x2800, 0x3800] {
+                    exige(self.bar.r32(b + 16) == index && self.bar.r32(b + 24) == index)?;
+                }
+                exige(!INCIDENT.load(Ordering::Acquire) && ATTENDUE.load(Ordering::Acquire))?;
+            }
+            self.irq_initial = IRQ.load(Ordering::Acquire);
+            pages[0].mem.put(index as usize * 16, tx);
+            pages[1].mem.put(index as usize * 16, rx);
             pages[2].mem.put(0, frame);
             for f in pages {
                 natif::publier(f, ligne);
             }
-            cfg(self.rid, 4, 2, u32::from(self.commande) | 0x400)?;
-            self.masquer()?;
-            let _ = self.bar.r32(0xc0);
-            let adr = 0xfee00010 | ((self.index_irq as u32) << 5);
-            if let Some(x) = self.msix {
-                cfg(self.rid, x.cap + 2, 2, u32::from(x.origine) | 0xc000)?;
-                for (o, v) in [(0, adr), (4, 0), (8, 0)] {
-                    x.table.w32(o, v);
-                    exige(x.table.r32(o) == v)?;
-                }
-                self.bar.w32(0xe4, 0x80080808);
-                exige(self.bar.r32(0xe4) == 0x80080808)?;
-            } else {
-                cfg(self.rid, self.msi + 4, 4, adr)?;
-                let off = if self.controle & 128 != 0 {
-                    cfg(self.rid, self.msi + 8, 4, 0)?;
-                    12
+            if !reprise {
+                cfg(self.rid, 4, 2, u32::from(self.commande) | 0x400)?;
+                self.masquer()?;
+                let _ = self.bar.r32(0xc0);
+                let adr = 0xfee00010 | ((self.index_irq as u32) << 5);
+                if let Some(x) = self.msix {
+                    cfg(self.rid, x.cap + 2, 2, u32::from(x.origine) | 0xc000)?;
+                    for (o, v) in [(0, adr), (4, 0), (8, 0)] {
+                        x.table.w32(o, v);
+                        exige(x.table.r32(o) == v)?;
+                    }
+                    self.bar.w32(0xe4, 0x80080808);
+                    exige(self.bar.r32(0xe4) == 0x80080808)?;
                 } else {
-                    8
-                };
-                cfg(self.rid, self.msi + off, 2, 0)?;
-            }
-            for (base, adresse) in [(0x3800, 0x1000), (0x2800, 0x2000)] {
-                for (o, v) in [(0, adresse), (4, 0), (8, 128), (16, 0), (24, 0)] {
-                    self.bar.w32(base + o, v);
-                    exige(self.bar.r32(base + o) == v)?;
+                    cfg(self.rid, self.msi + 4, 4, adr)?;
+                    let off = if self.controle & 128 != 0 {
+                        cfg(self.rid, self.msi + 8, 4, 0)?;
+                        12
+                    } else {
+                        8
+                    };
+                    cfg(self.rid, self.msi + off, 2, 0)?;
                 }
+                for (base, adresse) in [(0x3800, 0x1000), (0x2800, 0x2000)] {
+                    for (o, v) in [(0, adresse), (4, 0), (8, 128), (16, 0), (24, 0)] {
+                        self.bar.w32(base + o, v);
+                        exige(self.bar.r32(base + o) == v)?;
+                    }
+                }
+                // RX étendu, FCS supprimé, filtrage unicast de l'adresse RAL/RAH.
+                self.bar.w32(
+                    0x5008,
+                    self.bar.r32(0x5008) | if self.msix.is_some() { 0x9000 } else { 0x8000 },
+                );
+                ATTENDUE.store(true, Ordering::Release);
+                let causes = if let Some(x) = self.msix {
+                    x.table.w32(12, 0);
+                    exige(x.table.r32(12) & 1 == 0)?;
+                    cfg(
+                        self.rid,
+                        x.cap + 2,
+                        2,
+                        (u32::from(x.origine) & !0x4000) | 0x8000,
+                    )?;
+                    0x0050_0000
+                } else {
+                    cfg(self.rid, self.msi + 2, 2, u32::from(self.controle) | 1)?;
+                    0x81
+                };
+                self.bar.w32(0xd0, causes);
+                exige(self.bar.r32(0xd0) & causes == causes)?;
+                cfg(self.rid, 4, 2, u32::from(self.commande) | 0x404)?;
+                self.bar.w32(0x100, 0x04000002);
+                self.bar.w32(0x400, 0x400fa);
+                let _ = self.bar.r32(8);
             }
-            // RX étendu, FCS supprimé, filtrage unicast de l'adresse RAL/RAH.
-            self.bar.w32(
-                0x5008,
-                self.bar.r32(0x5008) | if self.msix.is_some() { 0x9000 } else { 0x8000 },
-            );
-            ATTENDUE.store(true, Ordering::Release);
-            let causes = if let Some(x) = self.msix {
-                x.table.w32(12, 0);
-                exige(x.table.r32(12) & 1 == 0)?;
-                cfg(
-                    self.rid,
-                    x.cap + 2,
-                    2,
-                    (u32::from(x.origine) & !0x4000) | 0x8000,
-                )?;
-                0x0050_0000
-            } else {
-                cfg(self.rid, self.msi + 2, 2, u32::from(self.controle) | 1)?;
-                0x81
-            };
-            self.bar.w32(0xd0, causes);
-            exige(self.bar.r32(0xd0) & causes == causes)?;
-            cfg(self.rid, 4, 2, u32::from(self.commande) | 0x404)?;
-            self.bar.w32(0x100, 0x04000002);
-            self.bar.w32(0x400, 0x400fa);
-            let _ = self.bar.r32(8);
             barrier();
-            self.bar.w32(0x2818, 1);
-            self.bar.w32(0x3818, 1);
+            self.bar.w32(0x2818, suivant);
+            self.bar.w32(0x3818, suivant);
             Ok(())
         })?;
         if super::banc_q35::multi() {
@@ -351,8 +395,18 @@ impl Port {
         self.etat = Etat::Actif;
         Ok(())
     }
-    fn recevoir(&mut self, w: &mut [u8; 128]) -> Result<()> {
-        exige(self.etat == Etat::Actif)?;
+    fn recevoir(&mut self, w: &mut [u8]) -> Result<()> {
+        exige(
+            self.etat == Etat::Actif
+                && w.len()
+                    == if super::banc_q35::suite_ip() {
+                        1560
+                    } else {
+                        128
+                    },
+        )?;
+        let off = self.prochain as usize * 16;
+        let suivant = (self.prochain + 1) % 8;
         self.etat = Etat::Incertain;
         natif::avec_buffers(self.token, false, |pages, ligne| {
             wait(|| {
@@ -364,12 +418,14 @@ impl Port {
                 if ligne != 0 {
                     for i in [0, 1] {
                         unsafe {
-                            core::arch::x86_64::_mm_clflush(pages[i].mem.base() as *const u8);
+                            core::arch::x86_64::_mm_clflush(
+                                (pages[i].mem.base() + off) as *const u8,
+                            );
                         }
                     }
                     barrier();
                 }
-                (pages[0].mem.r8(12) & 1) != 0 && (pages[1].mem.r32(8) & 3) == 3
+                (pages[0].mem.r8(off + 12) & 1) != 0 && (pages[1].mem.r32(off + 8) & 3) == 3
             })
             .map_err(|_| Error::Quarantined)?;
             for f in pages {
@@ -377,15 +433,17 @@ impl Port {
             }
             exige(
                 !INCIDENT.load(Ordering::Acquire)
-                    && self.bar.r32(0x3810) == 1
-                    && self.bar.r32(0x2810) == 1
-                    && pages[1].mem.r16(12) == 60,
+                    && self.bar.r32(0x3810) == suivant
+                    && self.bar.r32(0x2810) == suivant
+                    && pages[1].mem.r32(off + 8) & 0xff00_0000 == 0,
             )?;
+            let n = usize::from(pages[1].mem.r16(off + 12));
+            exige((60..=1514).contains(&n) && 40 + n <= w.len())?;
             w.fill(0);
-            pages[0].mem.bytes(0, &mut w[8..24]);
-            pages[1].mem.bytes(0, &mut w[24..40]);
-            pages[3].mem.bytes(0, &mut w[40..100]);
-            exige(trame_admise(&w[40..100], self.token, false))?;
+            pages[0].mem.bytes(off, &mut w[8..24]);
+            pages[1].mem.bytes(off, &mut w[24..40]);
+            pages[3].mem.bytes(0, &mut w[40..40 + n]);
+            exige(trame_admise(&w[40..40 + n], self.token, false))?;
             let cause = self.bar.r32(0xc0);
             if let Some(x) = self.msix {
                 // Une notification MSI-X peut acquitter automatiquement sa cause.
@@ -395,11 +453,14 @@ impl Port {
                 exige(cause & 0x81 != 0)?;
             }
             crate::hal::log(format_args!(
-                "VTDM 82574 DD TX/RX=1/1 octets=60/60 IRQ={} ICR={cause:x}",
-                IRQ.load(Ordering::Acquire) - self.irq_initial
+                "VTDM 82574 DD TX/RX=1/1 octets={}/{n} IRQ={} ICR={cause:x} index={}",
+                self.taille_tx,
+                IRQ.load(Ordering::Acquire) - self.irq_initial,
+                self.prochain
             ));
             Ok(())
         })?;
+        self.prochain = suivant;
         self.etat = Etat::Termine;
         Ok(())
     }
@@ -408,7 +469,7 @@ impl Port {
         self.etat = Etat::Incertain;
         self.couper()?;
         for b in [0x2800, 0x3800] {
-            exige(self.bar.r32(b + 16) == 1 && self.bar.r32(b + 24) == 1)?;
+            exige(self.bar.r32(b + 16) == self.prochain && self.bar.r32(b + 24) == self.prochain)?;
         }
         wait(|| pci(self.rid, self.pcie + 10, 2) & 32 == 0).map_err(|_| Error::Quarantined)?;
         let _ = self.bar.r32(0xc0);
@@ -475,7 +536,8 @@ pub(super) fn verifier_irq_hors_session() -> Result<()> {
     ));
     Ok(())
 }
-pub(crate) fn commande(pid: u64, cle: u64, w: &mut [u8; 128]) -> Result<()> {
+pub(crate) fn commande(pid: u64, cle: u64, w: &mut [u8]) -> Result<()> {
+    exige(w.len() == 128 || (super::banc_q35::suite_ip() && w.len() == 1560))?;
     let mut slot = PORT.lock();
     let p = slot.as_mut().ok_or(Error::Denied)?;
     exige(titulaire(pid, cle))?;

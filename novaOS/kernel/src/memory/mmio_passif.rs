@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     admission_a8::rapport::{
-        Fonction,
+        Fonction, natives,
         apertures::{self, Ressources},
         decodeurs::{self, Decodeurs, Famille, Portee},
     },
@@ -22,6 +22,8 @@ pub(crate) struct Observation<'a> {
     pub ressources: Option<Ressources<'a>>,
     pub exclusions: &'a [Range<u64>],
     pub pairs: Option<&'a [[u32;14]]>,
+    pub natif: Option<natives::Registre<'a>>,
+    pub fonctions: &'a [Fonction],
 }
 
 // Les champs sont privés ; seul le rapprochement PCIEXBAR/MCFG les construit.
@@ -146,11 +148,56 @@ impl Observation<'_> {
             return Err("propriete chipset ambigue");
         }
         self.verifier_page(p, configuration, None, None)?;
-        let efi = lecture::description_region(self.carte, self.pas, p, self.ecam_reserve(configuration))?;
-        if !configuration {
+        let natif=self.natif.filter(|_|self.fonctions.iter().any(|f|
+            (f.segment,f.bus,f.devfn)==(0,0,0) &&
+            matches!(decodeurs::famille(f.ident,f.classe),Ok(Famille::Skylake|Famille::TigerLake))));
+        let efi=if let Some(registre)=natif {
+            registre.exclure(p,PAGE)?;
+            let nature=if configuration {natives::Nature::Pci} else {natives::Nature::Fixe};
+            natives::Attribution::page(p,nature)?.carte_efi(self.carte,self.pas)?;
+            if configuration {
+                let ecam=self.ressources.and_then(|r|r.pont).and_then(|r|apertures::ecam_decode(r.0));
+                lecture::description_region(self.carte,self.pas,p,ecam)?
+            } else {
+                lecture::description_chipset(self.carte,self.pas,p)?
+            }
+        } else {
+            lecture::description_region(self.carte,self.pas,p,self.ecam_reserve(configuration))?
+        };
+        if !configuration && natif.is_none() {
             decodeurs::reservation(p, efi.is_some(), self.ressources.ok_or("ressources chipset absentes")?)?;
         }
         self.lire(p, false, lecture)
+    }
+
+    // Aucun service EFI ni accès CF8 après EBS. Chaque page ECAM est
+    // retirée avant l'allocation de la file de bus ou le mapping suivant.
+    pub(crate) fn recenser(&self,h:&Pont)->Releve<natives::Bilan> {
+        let registre=self.natif.ok_or("provenance PCI native absente")?;
+        if self.ecam.len()!=1 || self.fonctions.iter().any(|f|f.segment!=0) {
+            return Err("autre domaine sans decodeur ECAM prouve");
+        }
+        self.verifier_pont(h)?;
+        let bilan=natives::explorer(0,h.bus_max,registre,self.fonctions,|(_,bus,devfn)| {
+            let off=(u64::from(bus)<<20)|(u64::from(devfn)<<12);
+            let p=h.config.checked_add(off).ok_or("fin ECAM")?;
+            self.page_chipset(p,true,|va|natives::observer(|o| {
+                if o>4092 || o%4!=0 {return u32::MAX}
+                unsafe {((va+o) as *const u32).read_volatile()}
+            }))
+        })?;
+        self.verifier_pont(h)?;
+        Ok(bilan)
+    }
+
+    fn exclure_pci(&self,h:&Pont,cible:(u64,u64))->Releve<()> {
+        if let Some(registre)=self.natif {
+            registre.exclure(cible.0,cible.1)?;
+            self.recenser(h)?;
+            Ok(())
+        } else {
+            self.verifier_pairs(h,cible)
+        }
     }
 
     pub(crate) fn pont(&self, fs: &[Fonction]) -> Releve<Pont> {
@@ -167,6 +214,9 @@ impl Observation<'_> {
         let bus_max=apertures::bus_annonces(config,n,self.ecam.iter()
             .map(|e|(e.base,e.segment,e.first_bus,e.last_bus)))?;
         let mch = famille.mch(regs.1);
+        if mch.is_some_and(|b| b<config+n && config<b+famille.etendue_mch()) {
+            return Err("alias PCIEXBAR/MCHBAR");
+        }
         let pont = Pont {
             config,
             mch,
@@ -192,6 +242,16 @@ impl Observation<'_> {
                 return Err("decodeur PCI perime");
             }
             Ok(())
+        })
+    }
+
+    fn verifier_dram(&self,h:&Pont,b:u64,n:u64)->Releve<()> {
+        if self.natif.is_none() || h.famille==Famille::Q35 {return Ok(())}
+        self.page_chipset(h.config,true,|va| {
+            let lire=||unsafe {((va+0xbc) as *const u32).read_volatile()};
+            let t=lire();
+            if t!=lire() {return Err("TOLUD instable")}
+            decodeurs::hors_dram_basse(t,b,n)
         })
     }
 
@@ -306,7 +366,7 @@ impl Observation<'_> {
         if pont.famille == Famille::Q35 {
             return Ok(Decodeurs::default());
         }
-        if !self.ressources.is_some_and(|r| r.pi_complet) { return Err("inventaire PI incomplet"); }
+        if self.natif.is_none() && !self.ressources.is_some_and(|r| r.pi_complet) { return Err("inventaire PI incomplet"); }
         let lire_hote = || self.page_chipset(pont.config, true, |va| {
             let d = |o:usize| unsafe { ((va+o) as *const u32).read_volatile() };
             let paire = |o| u64::from(d(o)) | u64::from(d(o+4)) << 32;
@@ -325,7 +385,8 @@ impl Observation<'_> {
         if voisins.iter().flatten().any(|b| (mch..mch+pont.famille.etendue_mch()).contains(b)) {
             return Err("alias EPBAR/DMIBAR avec MCHBAR");
         }
-        self.verifier_pairs(pont, (mch, pont.famille.etendue_mch()))?;
+        self.verifier_dram(pont,mch,pont.famille.etendue_mch())?;
+        self.exclure_pci(pont, (mch, pont.famille.etendue_mch()))?;
         let offsets = pont.famille.offsets();
         let mut relever = |passage:usize| -> Releve<([u64;7], [u64;3])> {
             let mut valeurs = [0;7];
@@ -357,19 +418,19 @@ impl Observation<'_> {
         };
         let a = relever(0)?;
         let b = relever(1)?;
-        let d = Decodeurs::lire(pont.famille, &a.0[..offsets.len()], &b.0[..offsets.len()])?;
+        let mut d = Decodeurs::par_unite(pont.famille, &a.0[..offsets.len()], &b.0[..offsets.len()])?;
         if a.1 != b.1 { return Err("decodeurs voisins du MCH instables"); }
         let mch = (mch, pont.famille.etendue_mch());
-        d.exclure_voisin(a.1[0], 0x4000, mch)?; // EDRAMBAR
+        d.borner_voisin(a.1[0], 0x4000, mch)?; // EDRAMBAR
         if pont.famille == Famille::TigerLake {
             // Enveloppe conservatrice de 16 Mio pour les fenêtres REGBAR.
-            d.exclure_voisin(a.1[1], 0x1000000, mch)?;
-            d.exclure_voisin(a.1[2], 0x1000000, mch)?;
+            d.borner_voisin(a.1[1], 0x1000000, mch)?;
+            d.borner_voisin(a.1[2], 0x1000000, mch)?;
         } else {
-            d.exclure_voisin(a.1[1], 0x1000, mch)?; // GDXCBAR
+            d.borner_voisin(a.1[1], 0x1000, mch)?; // GDXCBAR
         }
-        if voisins.iter().flatten().any(|&p| d.contient(p)) {
-            return Err("alias EPBAR/DMIBAR avec VT BAR");
+        for &p in voisins.iter().flatten() {
+            d.borner_voisin(p,PAGE,mch)?;
         }
         if lire_hote()? != hote { return Err("decodeurs voisins instables"); }
         self.verifier_pont(pont)?;
@@ -379,7 +440,7 @@ impl Observation<'_> {
     pub(crate) fn drhd(&self, p: u64, pont: Option<&Pont>, decodeurs: Decodeurs, portee: Portee)
         -> Releve<(&'static str, lecture::Capacites)> {
         let r = self.ressources.ok_or("inventaire des ressources PCI incomplet")?;
-        if !r.pi_complet { return Err("inventaire PI incomplet"); }
+        if !r.pi_complet && self.natif.is_none() { return Err("inventaire PI incomplet"); }
         if self.unites.unites.iter().filter(|x| **x == p).count() != 1 {
             return Err("unite absente ou dupliquee");
         }
@@ -388,7 +449,6 @@ impl Observation<'_> {
             return Err("recouvrement du MCHBAR");
         }
         self.verifier_page(p, false, None, None)?;
-        let efi = lecture::description_efi(self.carte, self.pas, p)?.is_some();
         let source = decodeurs.source(p, portee);
         // Le témoin historique est un produit de laboratoire distinct.
         #[cfg(feature = "mmio-temoin-q35")]
@@ -402,14 +462,25 @@ impl Observation<'_> {
             autre => autre,
         };
         let source = source?;
+        let natif=self.natif.is_some() && h.famille!=Famille::Q35 && decodeurs.contient(p);
+        let efi=if natif {
+            natives::Attribution::page(p,natives::Nature::Vtd)?.carte_efi(self.carte,self.pas)?;
+            lecture::description_chipset(self.carte,self.pas,p)?
+        } else {
+            if !r.pi_complet {return Err("inventaire PI incomplet")}
+            lecture::description_efi(self.carte,self.pas,p)?
+        };
         if decodeurs.contient(p) {
-            decodeurs::reservation(p, efi, r)?;
-            self.verifier_pairs(h, (p, PAGE))?;
+            if !natif {decodeurs::reservation(p, efi.is_some(), r)?;}
+            if let Some(registre)=self.natif {registre.exclure(p,PAGE)?;}
+            else {self.verifier_pairs(h,(p,PAGE))?;}
         }
         if self.decodeurs_vtd(h)? != decodeurs { return Err("decodeur change avant lecture"); }
+        self.verifier_dram(h,p,PAGE)?;
         let valeur = self.lire(p, false, |va| unsafe { lecture::lire(va) })?;
+        self.verifier_dram(h,p,PAGE)?;
         if self.decodeurs_vtd(h)? != decodeurs { return Err("decodeur change apres lecture"); }
-        if decodeurs.contient(p) { self.verifier_pairs(h, (p, PAGE))?; }
+        if decodeurs.contient(p) && self.natif.is_none() { self.verifier_pairs(h, (p, PAGE))?; }
         Ok((source, valeur))
     }
 }

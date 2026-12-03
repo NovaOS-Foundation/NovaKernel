@@ -15,8 +15,7 @@ mod plan;
 #[path = "../../boot/preparation-a8/rapport.rs"]
 pub(crate) mod rapport;
 
-#[path = "../../boot/preparation-a8/ecam_passif.rs"]
-mod ecam_passif;
+use rapport::natives::capacites as ecam_passif;
 const GESTIONNAIRE: &[u8] = include_bytes!(env!("NOVA_A8_GESTIONNAIRE"));
 const ALX: &[u8] = include_bytes!(concat!(env!("NOVA_PAQUETS_ETHERNET"), "/alx.elf"));
 const INTEL: &[u8] = include_bytes!(concat!(env!("NOVA_PAQUETS_ETHERNET"), "/e1000e.elf"));
@@ -73,6 +72,7 @@ pub(super) struct Capture {
     registres: Vec<(u64, Result<(&'static str, physical_dma::lecture::Capacites), &'static str>)>,
     pcie_natif:Vec<(u16,Result<ecam_passif::Inventaire,&'static str>)>,
     pont_natif:Result<(),&'static str>,
+    inventaire_natif:Option<Result<rapport::natives::Bilan,&'static str>>,
     photo: rapport::photo_decodeurs::Photo,
     fixes: Vec<(u64,u32,u16)>,
     cartes: Option<(bool,usize,usize,usize)>,
@@ -178,6 +178,7 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
     let mut registres = Vec::new();
     let mut pcie_natif=Vec::new();
     let mut pont_natif=Err("DMAR indisponible");
+    let mut inventaire_natif=None;
     let mut photo = Default::default();
     let mut decodeurs_natifs=Err("pont hote non attribue");
     #[cfg(feature = "novalogs-usb-natif")]
@@ -204,14 +205,21 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
             }
             Ok((map,pas))=>{
                 let obs=firmware::mmio::Observation{carte:map,pas:*pas,unites:c,ecam:&infos.ecam,
-                                                   ressources:inv.ressources,exclusions:&exclusions,pairs};
+                    ressources:inv.ressources,exclusions:&exclusions,pairs,
+                    natif:inv.origines,fonctions:&inv.fonctions};
                 let pont=obs.pont(&inv.fonctions);
                 pont_natif=pont.as_ref().map(|_|()).map_err(|e|*e);
                 let mut decodeurs = Err("pont hote non verifie");
                 if let Ok(ref h)=pont {
+                    if inv.origines.is_some() {inventaire_natif=Some(obs.recenser(h));}
                     #[cfg(feature = "novalogs-usb-natif")]
                     if let Ok((o,i)) = &usb {
-                        xhci = obs.xhci(h, &inv.fonctions[*i], o);
+                        xhci = if inv.diagnostic.is_some_and(|d|d.etape==0 && d.detail&48!=0) {
+                            Err("exclusions natives sans droit xHCI")
+                        } else {
+                            // Une attribution chipset ne vaut jamais pour l'observation USB.
+                            firmware::mmio::Observation {natif:None,..obs}.xhci(h, &inv.fonctions[*i], o)
+                        };
                     }
                     decodeurs = if inv.diagnostic.is_some_and(|d| d.hote == 5) {
                         Err("MCHBAR illisible durant la remise EFI")
@@ -264,6 +272,7 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
         structures,
         registres,
         pont_natif,
+        inventaire_natif,
         photo,
         memoire_efi,
         exclusions_acpi: exclusions.len(),
@@ -575,8 +584,15 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
     if let Some((complet,pci,interdits,plateforme))=inv.cartes {
         ligne(&format!("PI complet {} | PCI {pci} exclusions {interdits} plateforme {plateforme}",u8::from(complet)));
         if inv.diagnostic.is_some_and(|d| d.detail&8!=0) { ligne("GCD par adresse | deux parcours concordants"); }
+        if inv.diagnostic.is_some_and(|d| d.detail&32!=0) { ligne("DXE code non etabli | aucun appel | attribution native"); }
+        if inv.diagnostic.is_some_and(|d| d.detail&16!=0) { ligne("SPI interne DMI | exclusion seule | aucun acces SPI"); }
 
     } else { ligne(&format!("Inventaire partiel | {} identites PCI | ressources indeterminees",inv.fonctions.len())); }
+    match &inv.inventaire_natif {
+        Some(Ok(b))=>ligne(&format!("ECAM natif {} fonctions | ponts {} MSI {} MSI-X {}",b.fonctions,b.ponts,b.msi,b.msix)),
+        Some(Err(e))=>ligne(&format!("ECAM natif refuse | {e}")),
+        None=>{}
+    }
     if let Some([terminees,bornees,attribuees,incertaines])=inv.diagnostic.and_then(|d|d.statistiques) {
         ligne(&format!("PCI {terminees}/{} fonctions | {bornees} exclusions bornees", inv.fonctions.len()));
         ligne(&format!("Ressources attribuees {attribuees} | enveloppes indeterminees {incertaines}"));
@@ -603,7 +619,9 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
             }
         }
     }
-    let obstacle=inv.pont_natif.err().or(inv.decodeurs_natifs.err()).or(premier);
+    let obstacle=inv.pont_natif.err()
+        .or(inv.inventaire_natif.as_ref().and_then(|r|r.as_ref().err().copied()))
+        .or(inv.decodeurs_natifs.err()).or(premier);
     ligne(&format!("Premier obstacle | {}",obstacle.unwrap_or("aucun pour la lecture passive")));
     ligne("Pilotes actifs 0 | DMA non attribue");
 }

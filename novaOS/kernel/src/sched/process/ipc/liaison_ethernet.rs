@@ -24,7 +24,7 @@ pub(in crate::sched::process) fn installer(
     }
     Ok(([req, rep], [data, back]))
 }
-#[cfg(any(gestionnaire_dynamique,feature="udp-lab",feature="vtd-nsh-q35"))]
+#[cfg(any(gestionnaire_dynamique,feature="udp-lab",feature="vtd-nsh-q35",feature="vtd-natif-q35"))]
 pub(in crate::sched::process) fn controle(s: &mut Core, client: Pid, manager: Pid) -> Res<([u64;2],[u64;2])> {
     let req = s.ipc.create(client)?;
     let rep = s.ipc.create(client)?;

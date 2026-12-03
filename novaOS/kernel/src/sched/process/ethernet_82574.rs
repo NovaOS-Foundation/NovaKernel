@@ -24,8 +24,14 @@ pub(super) fn connecter(pilote: &Child) -> Result<(Child, Child, Option<Child>),
             return Err("image client IP");
         }
     };
-    let shell: Option<Child> = if cfg!(feature="vtd-nsh-q35") {
-        match create_image(include_bytes!(concat!(env!("OUT_DIR"), "/nsh.elf")), &[], None, None) {
+    let suite = crate::hardware::physical_dma::banc_q35::suite_ip();
+    let shell: Option<Child> = if suite || cfg!(feature = "vtd-nsh-q35") {
+        let image: &[u8] = if suite {
+            include_bytes!(concat!(env!("OUT_DIR"), "/82574-application_pci.elf"))
+        } else {
+            include_bytes!(concat!(env!("OUT_DIR"), "/nsh.elf"))
+        };
+        match create_image(image, &[], None, None) {
             Ok(child) => Some(child),
             Err(_) => {
                 ipc::retire_unpublished(client);
@@ -33,7 +39,9 @@ pub(super) fn connecter(pilote: &Child) -> Result<(Child, Child, Option<Child>),
                 return Err("image de la console nsh");
             }
         }
-    } else { None };
+    } else {
+        None
+    };
     let (d, s, c) = (pilote.0, service.0, client.0);
     let installer = with(|k| {
         let (front, app) = ipc::liaison_ethernet::installer(k, s, c, true, true)?;
@@ -48,13 +56,21 @@ pub(super) fn connecter(pilote: &Child) -> Result<(Child, Child, Option<Child>),
         let epoch = k.processes.get(s).instance.serial;
         let bas = u64::from_le_bytes(boot[..8].try_into().unwrap());
         let haut = u64::from_le_bytes(boot[8..].try_into().unwrap());
-        #[cfg(feature="vtd-nsh-q35")]
-        let console = if let Some(ref shell) = shell {
+        #[cfg(feature = "vtd-nsh-q35")]
+        let console = if let Some(shell) = shell.as_ref().filter(|_| !suite) {
             let (app, serveur) = ipc::liaison_ethernet::controle(k, shell.0, s)?;
             use crate::terminal::{EDIT, ERROR, INPUT, OUTPUT};
             k.processes.get_mut(shell.0).terminal = INPUT | OUTPUT | ERROR | EDIT;
             Some((shell.0, app, serveur))
-        } else { None };
+        } else {
+            None
+        };
+        let socket = if suite {
+            let pid = shell.as_ref().unwrap().0;
+            Some((pid, ipc::liaison_ethernet::controle(k, pid, c)?))
+        } else {
+            None
+        };
         let ecrire = |p: Pid, mots: &[(usize, u64)]| {
             let espace = k
                 .processes
@@ -70,7 +86,13 @@ pub(super) fn connecter(pilote: &Child) -> Result<(Child, Child, Option<Child>),
             })
             .map_err(|_| crate::abi::NO_MEMORY)
         };
-        let protocole=if crate::hardware::physical_dma::banc_q35::port_udp() { 17 } else { 1 };
+        let protocole = if suite {
+            0x82574
+        } else if crate::hardware::physical_dma::banc_q35::port_udp() {
+            17
+        } else {
+            1
+        };
         ecrire(
             c,
             &[
@@ -104,16 +126,37 @@ pub(super) fn connecter(pilote: &Child) -> Result<(Child, Child, Option<Child>),
                 (20, protocole),
             ],
         )?;
-        #[cfg(feature="vtd-nsh-q35")]
+        #[cfg(feature = "vtd-nsh-q35")]
         if let Some((pid, app, serveur)) = console {
-            ecrire(pid, &[(1,0x4e434653), (88,0x4e434601), (89,app[0]), (90,app[1])])?;
-            ecrire(s, &[(84,serveur[0]), (85,serveur[1])])?;
-            ecrire(c, &[(84,1)])?;
+            ecrire(
+                pid,
+                &[
+                    (1, 0x4e434653),
+                    (88, 0x4e434601),
+                    (89, app[0]),
+                    (90, app[1]),
+                ],
+            )?;
+            ecrire(s, &[(84, serveur[0]), (85, serveur[1])])?;
+            ecrire(c, &[(84, 1)])?;
         }
-        ecrire(d, &[(4, 2), (14, adapt[0]), (15, adapt[1])])
+        if let Some((pid, (app, service))) = socket {
+            ecrire(pid, &[(1, app[0]), (2, app[1])])?;
+            ecrire(c, &[(80, service[0]), (81, service[1])])?;
+        }
+        ecrire(
+            d,
+            &[
+                (4, if suite { 3 } else { 2 }),
+                (14, adapt[0]),
+                (15, adapt[1]),
+            ],
+        )
     });
     if installer.is_err() {
-        if let Some(shell) = shell { ipc::retire_unpublished(shell); }
+        if let Some(shell) = shell {
+            ipc::retire_unpublished(shell);
+        }
         ipc::retire_unpublished(client);
         ipc::retire_unpublished(service);
         return Err("liaisons IPC Ethernet");
@@ -122,8 +165,16 @@ pub(super) fn connecter(pilote: &Child) -> Result<(Child, Child, Option<Child>),
         "VTDM Ethernet v1 pilote={} service={} client={}",
         d.number, s.number, c.number
     ));
-    if let Some(ref shell) = shell {
-        hal::log(format_args!("VTDM nsh observateur pid={} droits=OBSERVE", shell.0.number));
+    if suite {
+        hal::log(format_args!(
+            "VTDM application SDK UDP pid={}",
+            shell.as_ref().unwrap().0.number
+        ));
+    } else if let Some(ref shell) = shell {
+        hal::log(format_args!(
+            "VTDM nsh observateur pid={} droits=OBSERVE",
+            shell.0.number
+        ));
     }
     Ok((service, client, shell))
 }

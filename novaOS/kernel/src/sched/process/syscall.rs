@@ -266,15 +266,17 @@ fn device(key: u64, addr: u64, size: u64) -> Result<u64, u64> {
     #[cfg(all(target_arch="x86_64",feature="vtd-natif-q35"))]
     if crate::hardware::physical_dma::reconnait_ethernet(pid.number,key) {
         if !crate::hardware::physical_dma::titulaire_ethernet(pid.number,key) {return Err(REVOKED);}
-        if size!=128 || addr%8!=0 {return Err(BAD_ARGUMENT);}
-        let mut wire=[0u8;128];
+        let grand=crate::hardware::physical_dma::banc_q35::suite_ip() && size==1560;
+        if (!grand && size!=128) || addr%8!=0 {return Err(BAD_ARGUMENT);}
+        let mut copie=[0u8;1560];
+        let wire=&mut copie[..size as usize];
         let valide=with(|s| {
             let espace=s.processes.get(pid).space.as_ref().unwrap();
-            heap::with_pages(|m| Ok(espace.writable(m,addr,128) && espace.copy_from_user(m,addr,&mut wire))).unwrap()
+            heap::with_pages(|m| Ok(espace.writable(m,addr,wire.len()) && espace.copy_from_user(m,addr,wire))).unwrap()
         });
         if !valide {return Err(BAD_ADDRESS);}
         let fermeture=wire[0]==4;
-        crate::hardware::physical_dma::commande_ethernet(pid.number,key,&mut wire).map_err(|e|match e {
+        crate::hardware::physical_dma::commande_ethernet(pid.number,key,wire).map_err(|e|match e {
             crate::hardware::physical_dma::Error::Denied=>DENIED,_=>REFUSED
         })?;
         // La fermeture a consommé le droit ; aucune donnée de réponse à copier.
@@ -282,7 +284,7 @@ fn device(key: u64, addr: u64, size: u64) -> Result<u64, u64> {
         if !crate::hardware::physical_dma::titulaire_ethernet(pid.number,key) {return Err(REVOKED);}
         return with(|s| {
             let espace=s.processes.get(pid).space.as_ref().ok_or(REVOKED)?;
-            heap::with_pages(|m| Ok(espace.copy_to_user(m,addr,&wire))).unwrap().then_some(128).ok_or(BAD_ADDRESS)
+            heap::with_pages(|m| Ok(espace.copy_to_user(m,addr,wire))).unwrap().then_some(size).ok_or(BAD_ADDRESS)
         });
     }
     if !block::admit(pid.number, key) {

@@ -573,8 +573,9 @@ pub(crate) fn executer_pilote_vtd(
         let rs = service.join();
         if let Some(shell) = shell {
             let resultat = shell.join();
-            hal::log(format_args!("VTDM nsh {resultat:?}"));
-            if resultat != Outcome::Exit(0) { return Err("session nsh"); }
+            let role=if crate::hardware::physical_dma::banc_q35::suite_ip() {"application SDK UDP"}else{"nsh"};
+            hal::log(format_args!("VTDM {role} {resultat:?}"));
+            if resultat != Outcome::Exit(0) { return Err("session applicative"); }
         }
         hal::log(format_args!("VTDM Ethernet v1 client={rc:?} service={rs:?}"));
         if rc != Outcome::Exit(0) || rs != Outcome::Exit(0) {
