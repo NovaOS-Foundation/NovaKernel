@@ -74,6 +74,7 @@ pub(super) struct Capture {
     pcie_natif:Vec<(u16,Result<ecam_passif::Inventaire,&'static str>)>,
     pont_natif:Result<(),&'static str>,
     photo: rapport::photo_decodeurs::Photo,
+    fixes: Vec<(u64,u32,u16)>,
     cartes: Option<(bool,usize,usize,usize)>,
     memoire_efi: Option<usize>,
     exclusions_acpi: usize,
@@ -266,6 +267,10 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
         photo,
         memoire_efi,
         exclusions_acpi: exclusions.len(),
+        fixes: inv.fixes_observees.chunks_exact(24).map(|p| (
+            u64::from_le_bytes(p[..8].try_into().unwrap()),
+            u32::from_le_bytes(p[8..12].try_into().unwrap()),
+            u16::from_le_bytes(p[12..14].try_into().unwrap()))).collect(),
         cartes: inv.ressources.map(|r| (r.pi_complet,r.pci.len()/16,r.interdits.len()/16,r.plateforme.len()/16)),
         decodeurs_natifs,
         pcie_natif,
@@ -525,6 +530,7 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
     } else { ligne("PCIEXBAR / MCHBAR EFI non confirmes"); }
     if let Some(d)=inv.diagnostic.filter(|d| d.etape!=0 || d.cause!=0) {
         if d.etape==18 {
+            if d.detail==3 && d.brut.is_some() { ligne("DXE GetMemorySpaceMap non appele"); }
             ligne(&format!("EFI GCD global | controle {} statut {:016x}",d.detail,d.statut));
         } else {
             ligne(&format!("EFI {} / {} BDF {:02x}:{:02x}.{} detail {:04x}",d.operation(),d.descripteur(),d.bus,d.devfn>>3,d.devfn&7,d.detail));
@@ -532,7 +538,18 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
         if let Some([a,b,c])=d.brut {
             if d.etape==16 {
                 ligne(&format!("BAR haut:bas {b:08x}:{a:08x}"));
-                if c>>16==1 { ligne(&format!("Descripteur EFI octets {:02x} {:02x}",c&255,(c>>8)&255)); }
+                if (c>>16)&255==1 { ligne(&format!("Descripteur EFI octets {:02x} {:02x}",c&255,(c>>8)&255)); }
+                if d.cause==15 { ligne(&format!("Revision SPI {:02x}", c>>32)); }
+                if c>>48==1 { ligne(&format!("SPI commande {:04x} MSE {}",(c>>24)&65535,(c>>25)&1)); }
+            } else if d.detail==3 {
+                let motif=match d.cause {17=>"pointeur nul",18=>"hors carte",19=>"geometrie EFI",
+                    20=>"couverture multiple",21=>"type non executable",22=>"protection RP",
+                    23=>"protection XP",_=>"indetermine"};
+                ligne(&format!("DXE entree {a:016x} | {motif}"));
+                ligne(&format!("EFI type {b:08x} attributs {c:016x}"));
+                if let Some([table,local,motif])=d.dxe {
+                    ligne(&format!("Table {table:016x} | service local {local:016x} refus {motif}"));
+                }
             } else {
                 ligne(&format!("GCD A {a:016x} B {b:016x} C {c:016x}"));
             }
@@ -541,7 +558,16 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
     inv.photo.tableau(h.and_then(|f|rapport::decodeurs::famille(f.ident,f.classe).ok()), &mut ligne);
     if let Some((complet,pci,interdits,plateforme))=inv.cartes {
         ligne(&format!("PI complet {} | PCI {pci} exclusions {interdits} plateforme {plateforme}",u8::from(complet)));
-    } else { ligne("Inventaire EFI/PI indisponible"); }
+        if inv.diagnostic.is_some_and(|d| d.detail&8!=0) { ligne("GCD par adresse | deux parcours concordants"); }
+
+    } else { ligne(&format!("Inventaire partiel | {} identites PCI | ressources indeterminees",inv.fonctions.len())); }
+    if let Some([terminees,bornees,attribuees,incertaines])=inv.diagnostic.and_then(|d|d.statistiques) {
+        ligne(&format!("PCI {terminees}/{} fonctions | {bornees} exclusions bornees", inv.fonctions.len()));
+        ligne(&format!("Ressources attribuees {attribuees} | enveloppes indeterminees {incertaines}"));
+    }
+    for (hote,bar,cmd) in &inv.fixes {
+        ligne(&format!("SPI BAR0 {bar:08x} CMD {cmd:04x} MSE {} | CPU {hote:016x} +1000 exclu",(cmd>>1)&1));
+    }
     let cartes=inv.memoire_efi.map_or_else(||"absente".into(),|n|format!("{n} desc."));
     ligne(&format!("Carte EFI {cartes} | exclusions HPET/APIC {} | RMRR {}",inv.exclusions_acpi,
         inv.structures.as_ref().map_or_else(||"?".into(),|s|format!("{}",s.rmrr))));

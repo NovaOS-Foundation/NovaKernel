@@ -45,6 +45,9 @@ impl Observation<'_> {
     }
     fn verifier_page(&self, p: u64, configuration: bool, bar_normalise: Option<(u64,u64)>, gcd_usb: Option<(u64,u64)>) -> Releve<()> {
         let fin = p.checked_add(PAGE).ok_or("fin de page")?;
+        if self.ressources.is_some_and(|r| r.conflit_fixe(p,fin)) {
+            return Err("exclusion fixe PCI");
+        }
         decodeurs::exclure_acpi(p, self.exclusions,
             self.unites.reservations.iter().map(|(_, r)| (r.debut, r.octets)))?;
         if !configuration && self.ressources.and_then(|r|r.pont)
