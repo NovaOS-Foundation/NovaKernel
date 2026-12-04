@@ -26,6 +26,34 @@ pub(crate) struct Constat {
     pub titulaire: u32,
     pub refus: bool,
 }
+// La page ECAM est déjà retirée lors de la conservation. Seuls les
+// mots réellement lus et tracés sont copiés, jamais un pointeur noyau.
+#[derive(PartialEq, Eq)]
+pub(crate) struct Etendue {
+    pub adresse: natives::Adresse,
+    pub canaux: [Option<natives::canaux::Resume>;2],
+    pub mots: alloc::vec::Vec<(u16,u32)>,
+    pub rcrb: alloc::vec::Vec<u64>,
+}
+impl Etendue {
+    pub fn mot(&self,o:u16)->Option<u32>{
+        self.mots.iter().find(|m|m.0==o).map(|m|m.1)
+    }
+    fn liens(&mut self, p:u16, n:u8, ecam:(u64,u64), registre:natives::Registre<'_>)->Releve<()> {
+        for i in 1..=n {
+            let o=p+16*u16::from(i);
+            let lire=|p|self.mot(p).ok_or("RCLD | releve incomplet");
+            let desc=lire(o)?;
+            if desc&5==0 || desc&2!=0 {continue}
+            let base=u64::from(lire(o+8)?) | u64::from(lire(o+12)?)<<32;
+            if (ecam.0..ecam.0+ecam.1).contains(&base) {return Err("RCRB dans PCIEXBAR")}
+            registre.exclure(base,PAGE)?;
+            self.rcrb.try_reserve(1).map_err(|_|"memoire RCRB")?;
+            self.rcrb.push(base);
+        }
+        Ok(())
+    }
+}
 #[derive(Default)]
 pub(crate) struct Traces {
     pub efi: core::cell::Cell<Option<Constat>>,
@@ -39,6 +67,7 @@ pub(crate) struct Traces {
     pub profils:core::cell::RefCell<Option<alloc::vec::Vec<(natives::Adresse,natives::constructeur::Releve)>>>,
     pub profil_refus:core::cell::Cell<Option<(natives::Adresse,natives::constructeur::Releve)>>,
     pub vf_refus:core::cell::Cell<Option<(natives::Adresse,natives::sriov::Releve)>>,
+    pub etendues:core::cell::RefCell<Option<alloc::vec::Vec<Etendue>>>,
     pub capacite:core::cell::Cell<Option<(usize,u32)>>,
     pub collision:core::cell::Cell<Option<(&'static str,u64,u64)>>,
     pub geometrie:core::cell::Cell<Option<(usize,u16,u8,u64)>>,
@@ -447,6 +476,11 @@ impl Observation<'_> {
         let mut inventaire=alloc::vec::Vec::new();
         let mut profils=alloc::vec::Vec::new();
         let mut barres=alloc::vec::Vec::new();
+        let mut etendues=alloc::vec::Vec::new();
+        // Une seule page de travail réutilisée. Aucune croissance sous mapping.
+        let mut tampon=alloc::vec::Vec::new();
+        tampon.try_reserve_exact(4096/4).map_err(|_|"memoire releve PCIe")?;
+        let tampon=core::cell::RefCell::new(tampon);
         let mut capacite=None;
         let detail = core::cell::Cell::new(None);
         let bilan = natives::explorer_plan_detail(
@@ -460,6 +494,7 @@ impl Observation<'_> {
                 let suivant=core::cell::Cell::new(256);
                 let vf=core::cell::Cell::new(None);
                 let profil=core::cell::Cell::new(None);
+                let tronque=core::cell::Cell::new(false);
                 let resultat = self.page_chipset(p, true, |va| {
                     natives::observer_profils(
                         |o| {
@@ -470,7 +505,11 @@ impl Observation<'_> {
                         },
                         |o, v| {
                             dernier.set(Some((o, v)));
-                            if o==0 {suivant.set(256); tete.set(None);}
+                            if o==0 {suivant.set(256); tete.set(None);tampon.borrow_mut().clear();}
+                            if o>=256 {
+                                let mut t=tampon.borrow_mut();
+                                if t.len()==t.capacity() {tronque.set(true)} else {t.push((o as u16,v));}
+                            }
                             if o>=256 && o==suivant.get() {
                                 tete.set(Some((o,v)));
                                 suivant.set((v>>20) as usize);
@@ -480,12 +519,29 @@ impl Observation<'_> {
                         &detail,Some(((seg,bus,devfn),registre)),&vf,&profil,
                     )
                 });
+                position = Some((seg, bus, devfn, dernier.get()));
+                capacite=tete.get();
+                if tronque.get() {return Err("releve PCIe incomplet");}
+                let lus=tampon.borrow();
+                if !lus.is_empty() && dernier.get().is_some() {
+                    let mut mots=alloc::vec::Vec::new();
+                    mots.try_reserve_exact(lus.len()).map_err(|_|"memoire mots PCIe")?;
+                    mots.extend_from_slice(&lus);
+                    let mut e=Etendue{adresse:(seg,bus,devfn),canaux:[None;2],mots,rcrb:alloc::vec::Vec::new()};
+                    if let Ok(Some(v))=&resultat {
+                        e.canaux=v.canaux;
+                        if let Some((p,n))=v.declaration {
+                            e.liens(p,n,apertures::ecam_decode(h.regs.0).ok_or("PCIEXBAR perdu")?,registre)?;
+                        }
+                    }
+                    etendues.try_reserve(1).map_err(|_|"memoire suivi PCIe")?;
+                    etendues.push(e);
+                }
                 // La page a déjà été retirée. Conserver les mots, jamais une adresse virtuelle.
                 if let Ok(Some(v))=&resultat {
                     barres.try_reserve(1).map_err(|_|"memoire suivi BAR")?;
                     barres.push(v.constat((seg,bus,devfn),registre));
                 }
-                capacite=tete.get();
                 if let Some(r)=profil.get() {
                     let vue=((seg,bus,devfn),r);
                     if resultat.is_err() {self.traces.profil_refus.set(Some(vue));}
@@ -502,7 +558,6 @@ impl Observation<'_> {
                         inventaire.push(vue);
                     }
                 }
-                position = Some((seg, bus, devfn, dernier.get()));
                 resultat
             },
             &detail,
@@ -517,6 +572,9 @@ impl Observation<'_> {
                 self.traces.barres.replace(Some(core::mem::take(&mut barres)));
             }
             self.traces.capacite.set(capacite);
+            if self.traces.etendues.borrow().is_none() {
+                self.traces.etendues.replace(Some(core::mem::take(&mut etendues)));
+            }
             if self.traces.profils.borrow().is_none() {
                 self.traces.profils.replace(Some(core::mem::take(&mut profils)));
             }
@@ -551,14 +609,29 @@ impl Observation<'_> {
                 return Err("BAR ou commande modifies entre inventaires");
             }
         } else {*initial=Some(barres);}
+        let mut precedentes=self.traces.etendues.borrow_mut();
+        if let Some(v)=precedentes.as_ref() {
+            if *v!=etendues {return Err("chaine, registres ou table PCIe modifies entre inventaires");}
+        } else {*precedentes=Some(etendues);}
         Ok(bilan)
+    }
+
+    fn exclure_rcrb(&self,(base,n):(u64,u64))->Releve<()> {
+        let fin=base.checked_add(n).ok_or("fin de cible RCRB")?;
+        let e=self.traces.etendues.borrow();
+        for t in e.as_deref().ok_or("inventaire RCRB absent")? {
+            if t.rcrb.iter().any(|&x|x<fin && base<x+PAGE) {
+                return Err("collision avec une page RCRB declaree");
+            }
+        }
+        Ok(())
     }
 
     fn exclure_pci(&self,h:&Pont,cible:(u64,u64))->Releve<()> {
         if let Some(registre)=self.natif {
             registre.exclure(cible.0,cible.1)?;
             self.recenser(h)?;
-            Ok(())
+            self.exclure_rcrb(cible)
         } else {
             self.verifier_pairs(h,cible)
         }
@@ -858,6 +931,7 @@ impl Observation<'_> {
             else {self.verifier_pairs(h,(p,PAGE))?;}
         }
         if self.decodeurs_vtd(h)? != decodeurs { return Err("decodeur change avant lecture"); }
+        if natif {self.exclure_rcrb((p,PAGE))?;}
         self.verifier_dram(h,p,PAGE)?;
         let valeur = self.lire(p, false, |va| unsafe { lecture::lire(va) })?;
         self.verifier_dram(h,p,PAGE)?;

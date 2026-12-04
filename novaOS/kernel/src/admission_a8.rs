@@ -538,6 +538,29 @@ fn nova_a8_identifier_pilote(elf: &'static [u8], ident: u32, classe: u32) -> boo
     process::observer_pci(elf, &[plan::REQUETE, ident.into(), classe.into(), 0]) == Some(0)
 }
 
+// Le détail reste dans le journal paginé, avant la synthèse photographique.
+#[cfg(feature="photo-decodeurs")]
+fn detail_trafic(inv:&Capture,mut ligne:impl FnMut(&str)) {
+    for t in inv.traces.etendues.borrow().as_deref().unwrap_or(&[]) {
+        let (s,b,d)=t.adresse;
+        for r in t.canaux.iter().flatten() {
+            let nom=if r.entete as u16==8 {"MFVC"} else {"VC"};
+            let [a,k,c]=r.port;
+            ligne(&format!("{nom} {s:04x}:{b:02x}:{:02x}.{} +{:03x}={:08x} port {a:08x} {k:08x} {c:08x}",
+                d>>3,d&7,r.pos,r.entete));
+            ligne(&format!(" Masques locaux actifs {:02x} inactifs {:02x} incertains {:02x} | tables lues {}/{} | trafic seul",
+                r.actifs,r.inactifs,r.incertains,r.lues,r.tables));
+            for i in 0..=(a&7) as u16 {
+                let o=r.pos+16+i*12;
+                if let (Some(k),Some(c),Some(z))=(t.mot(o),t.mot(o+4),t.mot(o+8)) {
+                    ligne(&format!(" +{o:03x} ressource {i} cap {k:08x} controle {c:08x} statut {:04x}",z>>16));
+                }
+            }
+        }
+        for p in &t.rcrb {ligne(&format!("RCLD {s:04x}:{b:02x}:{:02x}.{} exclut RCRB {p:016x} +1000",d>>3,d&7));}
+    }
+}
+
 fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
     ligne("NovaOS | Diagnostic passif des decodeurs VT-d");
     let h = inv.fonctions.iter().find(|f| (f.segment,f.bus,f.devfn)==(0,0,0));
@@ -655,6 +678,13 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
     if let Some((source,b,n))=inv.traces.collision.get() {
         ligne(&format!("Exclusion {source} dans PCIEXBAR | {b:016x} +{n:x}"));
     }
+    for t in inv.traces.etendues.borrow().as_deref().unwrap_or(&[]) {
+        let (s,b,d)=t.adresse;
+        for r in t.canaux.iter().flatten() {
+            ligne(&format!("VC {s:04x}:{b:02x}:{:02x}.{} +{:03x}={:08x} local oui/non/? {:02x}/{:02x}/{:02x} tables {}/{}",
+                d>>3,d&7,r.pos,r.entete,r.actifs,r.inactifs,r.incertains,r.lues,r.tables));
+        }
+    }
     let profils=inv.traces.profils.borrow();
     let valides=profils.as_deref().unwrap_or(&[]).iter().copied().map(|x|(x,"lu"));
     for (((s,b,d),r),etat) in valides.chain(inv.traces.profil_refus.get().map(|x|(x,"refus"))) {
@@ -712,6 +742,19 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
     if let Some((seg,bus,d,mot))=inv.traces.pci.get() {
         if let Some((p,x))=inv.traces.capacite.get() {
             ligne(&format!("Derniere capacite PCIe +{p:03x} ID {:04x} v{} brut {x:08x}",x as u16,x>>16&15));
+            if matches!(x as u16,2|8|9) {
+                if let Some(t)=inv.traces.etendues.borrow().as_deref().unwrap_or(&[]).iter().find(|t|t.adresse==(seg,bus,d)) {
+                    // Même en cas de refus, uniquement les mots déjà acquis.
+                    if t.mot(p as u16)==Some(x) {
+                        if let Some(a)=t.mot(p as u16+4) {
+                            let fin=p+16+12*(1+(a&7) as usize);
+                            for &(o,v) in &t.mots {
+                                if (p+4..fin).contains(&(o as usize)) {ligne(&format!(" VC partiel +{o:03x}={v:08x}"));}
+                            }
+                        }
+                    }
+                }
+            }
         }
         let mut detail=format!("Derniere page PCI avant refus {seg:04x}:{bus:02x}:{:02x}.{}",d>>3,d&7);
         if let Some((o,x))=mot {detail.push_str(&format!(" | dernier ID ou lien ECAM +{o:03x}={x:08x}"));}
@@ -873,6 +916,8 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
             }
         }
     }
+    #[cfg(feature="photo-decodeurs")]
+    if let Ok(inv)=&capture { detail_trafic(inv, |s|afficher(&mut console,s)); }
     #[cfg(feature="photo-decodeurs")]
     let debut_photo = console.as_ref().map(|c|c.position_ligne());
     #[cfg(feature="photo-decodeurs")]
