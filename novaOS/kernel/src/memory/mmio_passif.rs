@@ -31,6 +31,8 @@ pub(crate) struct Traces {
     pub efi: core::cell::Cell<Option<Constat>>,
     pub pi: core::cell::Cell<Option<Constat>>,
     pub pci:core::cell::Cell<Option<(u8,u8,Option<(usize,u32)>)>>,
+    pub collision:core::cell::Cell<Option<(&'static str,u64,u64)>>,
+    pub geometrie:core::cell::Cell<Option<(usize,u16,u8,u64)>>,
     pub retraits:core::cell::Cell<usize>,
     pub doute:core::cell::Cell<bool>,
 }
@@ -63,7 +65,7 @@ pub(crate) struct Pont {
     classe_revision: u32,
     famille: Famille,
     regs: (u64, u64),
-    bus_max: u8,
+    plan: apertures::geometrie::Plan,
 }
 
 impl Observation<'_> {
@@ -139,48 +141,126 @@ impl Observation<'_> {
     // Croiser la lecture du pont racine et du handle PCI avant EBS (17)
     // avec la géométrie et toutes les exclusions, avant même la première page.
     // Le demandeur relit ensuite le pont via ECAM. Aucun titre DMA ou IRQ.
-    fn route_ecam(&self, f: apertures::FaitPi, titre:(u64,u64)) -> Releve<()> {
-        let (b,n)=titre;
-        let fin=b.checked_add(n).ok_or("fin ECAM")?;
-        let r=self.ressources.ok_or("inventaire absent")?;
-        if !r.pi_complet || f.titulaire!=17 || f.genre!=3 || (f.base,f.taille)!=titre ||
-            f.capacites&31!=1 || f.attributs&1==0 || f.attributs&!0x8000_0000_0002_5001!=0 ||
-            f.attributs & !f.capacites!=0 {
+    fn route_ecam(&self, f: apertures::FaitPi, titre: (u64, u64)) -> Releve<()> {
+        let (b, n) = titre;
+        let fin = b.checked_add(n).ok_or("fin ECAM")?;
+        let r = self.ressources.ok_or("inventaire absent")?;
+        if !r.pi_complet
+            || f.titulaire != 17
+            || f.genre != 3
+            || (f.base, f.taille) != titre
+            || f.capacites & 31 != 1
+            || f.attributs & 1 == 0
+            || f.attributs & !0x8000_0000_0002_5001 != 0
+            || f.attributs & !f.capacites != 0
+        {
             return Err("route racine ou attributs PI ECAM");
         }
-        let [e]=self.ecam else {return Err("MCFG multiple")};
-        if e.segment!=0 || e.first_bus!=0 || e.base!=b || (u64::from(e.last_bus)+1)<<20!=n ||
-            self.fonctions.iter().any(|v|v.segment!=0 || v.bus>e.last_bus) {
-            return Err("MCFG ne couvre pas PCIEXBAR");
-        }
-        self.natif.ok_or("origines absentes")?.exclure(b,n)?;
-        let touche=|a:u64,z:u64|a<fin && b<z;
-        if r.conflit_fixe(b,fin) ||
-            apertures::plages(r.pci).chain(apertures::plages(r.plateforme))
-                .any(|(a,t)|a.checked_add(t).is_none_or(|z|touche(a,z))) ||
-            self.exclusions.iter().any(|x|touche(x.start,x.end)) ||
-            self.unites.unites.iter().any(|&a|a.checked_add(PAGE).is_none_or(|z|touche(a,z))) ||
-            self.unites.reservations.iter().any(|(_,x)|x.debut.checked_add(x.octets).is_none_or(|z|touche(x.debut,z))) {
-            return Err("conflit sur etendue ECAM");
-        }
+        let touche = |a: u64, z: u64| a < fin && b < z;
         // Un descripteur EFI MMIO exact, sans alias virtuel. Un trou de
         // carte ou un titre Runtime partagé ne confirme pas la réservation.
-        if !(40..=256).contains(&self.pas) || self.pas%8!=0 || self.carte.len()%self.pas!=0 {
+        if !(40..=256).contains(&self.pas) || self.pas % 8 != 0 || self.carte.len() % self.pas != 0 {
             return Err("pas EFI ECAM");
         }
-        let mut vu=false;
+        let mut vu = false;
         for d in self.carte.chunks_exact(self.pas) {
-            let mot=|i:usize|u64::from_le_bytes(d[i..i+8].try_into().unwrap());
-            let a=mot(8);
-            let z=mot(24).checked_mul(PAGE).and_then(|t|a.checked_add(t)).ok_or("fin EFI ECAM")?;
-            if touche(a,z) {
-                if vu || (a,z)!=(b,fin) || mot(0) as u32!=11 || mot(16)!=0 || mot(32)!=f.attributs {
+            let mot = |i: usize| u64::from_le_bytes(d[i..i + 8].try_into().unwrap());
+            let a = mot(8);
+            let z = mot(24)
+                .checked_mul(PAGE)
+                .and_then(|t| a.checked_add(t))
+                .ok_or("fin EFI ECAM")?;
+            if touche(a, z) {
+                if vu
+                    || (a, z) != (b, fin)
+                    || mot(0) as u32 != 11
+                    || mot(16) != 0
+                    || mot(32) != f.attributs
+                {
                     return Err("carte EFI et PI ECAM discordantes");
                 }
-                vu=true;
+                vu = true;
             }
         }
         vu.then_some(()).ok_or("reservation EFI ECAM absente")
+    }
+
+    // Un trou MCFG interdit une lecture mais ne rétrécit jamais la zone
+    // à exclure. Contrôle avant la première page, même sans le fait PI 17.
+    fn exclure_fenetre(&self, b: u64, n: u64) -> Releve<()> {
+        let fin = b.checked_add(n).ok_or("fin ECAM")?;
+        let r = self.ressources.ok_or("inventaire absent")?;
+        // Le plan impose l'appartenance à MCFG AVANT chaque lecture.
+        // La réservation et les exclusions, elles, portent sur tout PCIEXBAR.
+        if let Some(registre) = self.natif {
+            registre.exclure(b, n)?;
+        }
+        let touche = |a: u64, z: u64| a < fin && b < z;
+        let veto = |source: &'static str, a, t| {
+            self.traces.collision.set(Some((source, a, t)));
+            Err("conflit sur etendue ECAM")
+        };
+        if r.conflit_fixe(b, fin) {
+            return Err("exclusion fixe sur etendue ECAM");
+        }
+        for (source, a, t) in apertures::plages(r.pci)
+            .map(|(a, t)| ("PCI", a, t))
+            .chain(apertures::plages(r.plateforme).map(|(a, t)| ("plateforme", a, t)))
+            .chain(
+                apertures::plages(r.interdits)
+                    .filter(|x| *x != (b, n))
+                    .map(|(a, t)| ("PI", a, t)),
+            )
+            .chain(self.unites.unites.iter().map(|&a| ("DRHD", a, PAGE)))
+            .chain(
+                self.unites
+                    .reservations
+                    .iter()
+                    .map(|(_, x)| ("RMRR", x.debut, x.octets)),
+            )
+        {
+            if touche(a, a.checked_add(t).ok_or("fin exclusion ECAM")?) {
+                return veto(source, a, t);
+            }
+        }
+        for x in self.exclusions {
+            let n = x
+                .end
+                .checked_sub(x.start)
+                .ok_or("exclusion ACPI inversee")?;
+            if touche(x.start, x.end) {
+                return veto("ACPI", x.start, n);
+            }
+        }
+        if !(40..=256).contains(&self.pas) || self.pas % 8 != 0 || self.carte.len() % self.pas != 0 {
+            return Err("pas EFI ECAM");
+        }
+        for d in self.carte.chunks_exact(self.pas) {
+            let mot = |i: usize| u64::from_le_bytes(d[i..i + 8].try_into().unwrap());
+            let a = mot(8);
+            let z = mot(24)
+                .checked_mul(PAGE)
+                .and_then(|t| a.checked_add(t))
+                .ok_or("fin EFI ECAM")?;
+            if touche(a, z) {
+                if (a, z) != (b, fin) {
+                    return veto("EFI", a, z - a);
+                }
+                self.efi_native(b, "ECAM", (b, n), natives::Nature::Pci)?;
+            }
+        }
+        crate::heap::with_pages(|m| {
+            for r in m.frames.regions() {
+                let Some(z) = r.base.checked_add(r.length) else {
+                    return Ok(Err("fin Limine ECAM"));
+                };
+                if r.length != 0 && touche(r.base, z) && r.entry_type != EntryType::RESERVED {
+                    return Ok(veto("Limine", r.base, r.length));
+                }
+            }
+            Ok(Ok(()))
+        })
+        .map_err(|_| "carte Limine ECAM")?
     }
 
     fn verifier_page(&self, p: u64, configuration: bool, bar_normalise: Option<(u64,u64)>, gcd_usb: Option<(u64,u64)>, drhd:bool) -> Releve<()> {
@@ -340,25 +420,41 @@ impl Observation<'_> {
 
     // Aucun service EFI ni accès CF8 après EBS. Chaque page ECAM est
     // retirée avant l'allocation de la file de bus ou le mapping suivant.
-    pub(crate) fn recenser(&self,h:&Pont)->Releve<natives::Bilan> {
-        let registre=self.natif.ok_or("provenance PCI native absente")?;
-        if self.ecam.len()!=1 || self.fonctions.iter().any(|f|f.segment!=0) {
-            return Err("autre domaine sans decodeur ECAM prouve");
-        }
+    pub(crate) fn recenser(&self, h: &Pont) -> Releve<natives::Bilan> {
+        let registre = self.natif.ok_or("provenance PCI native absente")?;
         self.verifier_pont(h)?;
-        let bilan=natives::explorer(0,h.bus_max,registre,self.fonctions,|(_,bus,devfn)| {
-            let off=(u64::from(bus)<<20)|(u64::from(devfn)<<12);
-            let p=h.config.checked_add(off).ok_or("fin ECAM")?;
-            let dernier=core::cell::Cell::new(None);
-            let resultat=self.page_chipset(p,true,|va|natives::observer_liens(|o| {
-                if o>4092 || o%4!=0 {return u32::MAX}
-                unsafe {((va+o) as *const u32).read_volatile()}
-            },|o,v|dernier.set(Some((o,v)))));
-            if resultat.is_err() && self.traces.pci.get().is_none(){
-                self.traces.pci.set(Some((bus,devfn,dernier.get())));
-            }
-            resultat
-        })?;
+        // Ce producteur ne connaît qu'une racine. Le parcours commun
+        // refuse les autres segments sans preuve de leur propre route.
+        let mut position = None;
+        let bilan = natives::explorer_plan(
+            &[(0, 0, h.plan.couverture(0).2)],
+            &h.plan,
+            registre,
+            self.fonctions,
+            |(_, bus, devfn), p| {
+                let dernier = core::cell::Cell::new(None);
+                let resultat = self.page_chipset(p, true, |va| {
+                    natives::observer_liens(
+                        |o| {
+                            if o > 4092 || o % 4 != 0 {
+                                return u32::MAX;
+                            }
+                            unsafe { ((va + o) as *const u32).read_volatile() }
+                        },
+                        |o, v| dernier.set(Some((o, v))),
+                    )
+                });
+                position = Some((bus, devfn, dernier.get()));
+                resultat
+            },
+        );
+        // Le rapprochement du BAR ou du pont peut aussi refuser après
+        // la lecture de la page. Garder la dernière position, sans lui
+        // attribuer la cause si la population entière est incomplète.
+        if bilan.is_err() && self.traces.pci.get().is_none() {
+            self.traces.pci.set(position);
+        }
+        let bilan = bilan?;
         self.verifier_pont(h)?;
         Ok(bilan)
     }
@@ -384,8 +480,16 @@ impl Observation<'_> {
             .ok_or("PCIEXBAR indisponible")?;
         let famille = decodeurs::famille(f.ident, f.classe)?;
         let (config, n) = apertures::ecam_decode(regs.0).ok_or("geometrie PCIEXBAR")?;
-        let bus_max=apertures::bus_annonces(config,n,self.ecam.iter()
+        // Ce System Agent fournit exactement un décodeur indépendant.
+        // Une autre racine nécessite son propre producteur avant observation.
+        let plan=apertures::geometrie::Plan::nouveau(&[(0,regs.0)], self.ecam.iter()
             .map(|e|(e.base,e.segment,e.first_bus,e.last_bus)))?;
+        let (plages,bus,dernier)=plan.couverture(0);
+        self.traces.geometrie.set(Some((plages,bus,dernier,n>>20)));
+        if plan.page(0,0,0)? != config {return Err("base du pont hors MCFG");}
+        if !plan.complet() {return Err("autre domaine sans decodeur ECAM prouve")}
+        for f in fs {plan.page(f.segment,f.bus,f.devfn)?;}
+        if famille!=Famille::Q35 {self.exclure_fenetre(config,n)?;}
         let mch = famille.mch(regs.1);
         if mch.is_some_and(|b| b<config+n && config<b+famille.etendue_mch()) {
             return Err("alias PCIEXBAR/MCHBAR");
@@ -397,7 +501,7 @@ impl Observation<'_> {
             classe_revision: f.classe,
             famille,
             regs,
-            bus_max,
+            plan,
         };
         self.verifier_pont(&pont)?;
         Ok(pont)
@@ -446,11 +550,7 @@ impl Observation<'_> {
         f: &Fonction,
         lire: impl FnOnce(&dyn Fn(usize) -> Option<u32>) -> Releve<T>,
     ) -> Releve<T> {
-        if f.segment != 0 || f.bus > h.bus_max {
-            return Err("hors segment ou bus ECAM");
-        }
-        let off = (u64::from(f.bus) << 20) | (u64::from(f.devfn) << 12);
-        let page = h.config.checked_add(off).ok_or("debordement ECAM")?;
+        let page = h.plan.page(f.segment, f.bus, f.devfn)?;
         self.page_chipset(page, true, |va| {
             let d = |o: usize| {
                 (o <= 4092 && o % 4 == 0)
@@ -532,7 +632,7 @@ impl Observation<'_> {
         for devfn in 0..=u8::MAX {
             let attendu = pairs.binary_search_by_key(&u32::from(devfn), |a| a[0])
                 .ok().map(|i| &pairs[i]);
-            let page = pont.config.checked_add(u64::from(devfn)<<12).ok_or("geometrie ECAM")?;
+            let page = pont.plan.page(0,0,devfn)?;
             self.page_chipset(page, true, |va| crate::admission_a8::registres_usb::verifier_pair(
                 devfn, attendu, cible, |off| {
                     if off <= 4092 && off % 4 == 0 { unsafe { ((va + off) as *const u32).read_volatile() } }

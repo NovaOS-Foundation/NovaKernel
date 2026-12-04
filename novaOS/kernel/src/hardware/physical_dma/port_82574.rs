@@ -108,6 +108,9 @@ struct Port {
     negocie: bool,
     irq_initial: u64,
     prochain: u32,
+    rx: u32,
+    offert: bool,
+    causes: u32,
     taille_tx: usize,
 }
 fn exige(ok: bool) -> Result<()> {
@@ -250,6 +253,9 @@ pub(super) fn installer(
         msix,
         etat: Etat::Ferme,
         prochain: 0,
+        rx: 0,
+        offert: false,
+        causes: 0,
         taille_tx: 0,
         negocie: false,
         irq_initial: IRQ.load(Ordering::Acquire),
@@ -313,20 +319,26 @@ impl Port {
         let suivant = (index + 1) % 8; // 128 octets par anneau, 16 par descripteur.
         natif::avec_buffers(self.token, !reprise, |pages, ligne| {
             if reprise {
-                // Le DD des deux descripteurs a déjà été consommé. Aucune
-                // autre entrée offerte, même au retour à l'indice zéro.
-                for b in [0x2800, 0x3800] {
-                    exige(self.bar.r32(b + 16) == index && self.bar.r32(b + 24) == index)?;
-                }
+                // TX a rendu son crédit. Un RX encore offert reste la
+                // propriété exclusive du périphérique, même après une perte.
+                exige(self.bar.r32(0x3810) == index && self.bar.r32(0x3818) == index)?;
                 exige(!INCIDENT.load(Ordering::Acquire) && ATTENDUE.load(Ordering::Acquire))?;
             }
-            self.irq_initial = IRQ.load(Ordering::Acquire);
-            pages[0].mem.put(index as usize * 16, tx);
-            pages[1].mem.put(index as usize * 16, rx);
-            pages[2].mem.put(0, frame);
-            for f in pages {
-                natif::publier(f, ligne);
+            if !reprise {
+                self.irq_initial = IRQ.load(Ordering::Acquire);
             }
+            pages[0].mem.put(index as usize * 16, tx);
+            if !self.offert {
+                if reprise {
+                    self.verifier_rx_libre()?;
+                }
+                pages[1].mem.put(self.rx as usize * 16, rx);
+                natif::publier(pages[1], ligne);
+                natif::publier(pages[3], ligne);
+            }
+            pages[2].mem.put(0, frame);
+            natif::publier(pages[0], ligne);
+            natif::publier(pages[2], ligne);
             if !reprise {
                 cfg(self.rid, 4, 2, u32::from(self.commande) | 0x400)?;
                 self.masquer()?;
@@ -384,7 +396,10 @@ impl Port {
                 let _ = self.bar.r32(8);
             }
             barrier();
-            self.bar.w32(0x2818, suivant);
+            if !self.offert {
+                self.bar.w32(0x2818, (self.rx + 1) % 8);
+                self.offert = true;
+            }
             self.bar.w32(0x3818, suivant);
             Ok(())
         })?;
@@ -395,6 +410,97 @@ impl Port {
         self.etat = Etat::Actif;
         Ok(())
     }
+    fn verifier_rx_libre(&self) -> Result<()> {
+        exige(!self.offert && self.bar.r32(0x2810) == self.rx && self.bar.r32(0x2818) == self.rx)
+    }
+
+    // ICR acquitte les deux sens à la lecture. Une même MSI peut annoncer
+    // les deux DD. Ne consommer que la cause du crédit effectivement rendu.
+    fn notifie(&mut self, masque: u32) -> bool {
+        let irq = IRQ.load(Ordering::Acquire);
+        if irq > self.irq_initial {
+            self.causes |= self.bar.r32(0xc0) & 0x81;
+            self.irq_initial = irq;
+        }
+        self.causes & masque != 0
+    }
+
+    fn direction(&mut self, w: &mut [u8], tx: bool) -> Result<()> {
+        exige(
+            w.len() == 1560
+                && self.msix.is_none()
+                && !INCIDENT.load(Ordering::Acquire)
+                && ATTENDUE.load(Ordering::Acquire)
+                && w[1..].iter().all(|x| *x == 0)
+                && self.etat == if tx { Etat::Actif } else { Etat::Termine },
+        )?;
+        self.etat = Etat::Incertain;
+        w.fill(0);
+        let (index, anneau, reg, masque) = if tx {
+            (self.prochain, 0, 0x3800, 1)
+        } else {
+            (self.rx, 1, 0x2800, 0x80)
+        };
+        let off = index as usize * 16;
+        let suivant = (index + 1) % 8;
+        natif::avec_buffers(self.token, false, |pages, ligne| {
+            let desc = pages[anneau];
+            if !tx && !self.offert {
+                self.verifier_rx_libre()?;
+                let mut rx = [0; 16];
+                rx[..8].copy_from_slice(&0x4000u64.to_le_bytes());
+                desc.mem.put(off, &rx);
+                natif::publier(desc, ligne);
+                natif::publier(pages[3], ligne);
+                barrier();
+                self.bar.w32(reg + 24, suivant);
+                self.offert = true;
+            }
+            if tx {
+                wait(|| self.notifie(masque) || INCIDENT.load(Ordering::Acquire))
+                    .map_err(|_| Error::Quarantined)?;
+            } else if !self.notifie(masque) {
+                // Aucun crédit rendu. Le pilote pourra réessayer pendant
+                // que le transport traite ses échéances et les autres flux.
+                return exige(!INCIDENT.load(Ordering::Acquire));
+            }
+            natif::publier(desc, ligne);
+            barrier();
+            exige(
+                !INCIDENT.load(Ordering::Acquire)
+                    && self.bar.r32(reg + 16) == suivant
+                    && self.bar.r32(reg + 24) == suivant
+                    && self.causes & masque != 0,
+            )?;
+            let n = if tx {
+                exige(desc.mem.r8(off + 12) & 15 == 1)?;
+                desc.mem.bytes(off, &mut w[8..24]);
+                self.prochain = suivant;
+                self.taille_tx
+            } else {
+                exige(desc.mem.r32(off + 8) & 0xff00_0003 == 3)?;
+                let n = usize::from(desc.mem.r16(off + 12));
+                exige((60..=1514).contains(&n))?;
+                natif::publier(pages[3], ligne);
+                desc.mem.bytes(off, &mut w[24..40]);
+                pages[3].mem.bytes(0, &mut w[40..40 + n]);
+                exige(trame_admise(&w[40..40 + n], self.token, false))?;
+                self.rx = suivant;
+                self.offert = false;
+                n
+            };
+            self.causes &= !masque;
+            crate::hal::log(format_args!(
+                "VTDM 82574 DD {} octets={n} IRQ={} cause={masque:x} index={index}",
+                if tx { "TX" } else { "RX" },
+                self.irq_initial
+            ));
+            Ok(())
+        })?;
+        self.etat = Etat::Termine;
+        Ok(())
+    }
+
     fn recevoir(&mut self, w: &mut [u8]) -> Result<()> {
         exige(
             self.etat == Etat::Actif
@@ -461,6 +567,8 @@ impl Port {
             Ok(())
         })?;
         self.prochain = suivant;
+        self.rx = suivant;
+        self.offert = false;
         self.etat = Etat::Termine;
         Ok(())
     }
@@ -468,9 +576,12 @@ impl Port {
         exige(self.etat == Etat::Termine && crate::smp::index() == 0)?;
         self.etat = Etat::Incertain;
         self.couper()?;
-        for b in [0x2800, 0x3800] {
-            exige(self.bar.r32(b + 16) == self.prochain && self.bar.r32(b + 24) == self.prochain)?;
-        }
+        self.verifier_rx_libre()?;
+        exige(
+            self.causes == 0
+                && self.bar.r32(0x3810) == self.prochain
+                && self.bar.r32(0x3818) == self.prochain,
+        )?;
         wait(|| pci(self.rid, self.pcie + 10, 2) & 32 == 0).map_err(|_| Error::Quarantined)?;
         let _ = self.bar.r32(0xc0);
         if let Some(x) = self.msix {
@@ -582,10 +693,14 @@ pub(crate) fn commande(pid: u64, cle: u64, w: &mut [u8]) -> Result<()> {
             Ok(())
         }
         2 => p.soumettre(w),
+        3 | 6 if super::banc_q35::suite_ip() => p.direction(w, op == 3),
         3 => p.recevoir(w),
         4 => p.fermer(),
         _ => Err(Error::Denied),
     };
+    if op == 6 && resultat.is_ok() && w[32] == 0 && w[33] == 0 {
+        return resultat;
+    }
     crate::hal::log(format_args!(
         "VTDM port pid={pid} op={op} resultat={resultat:?}"
     ));

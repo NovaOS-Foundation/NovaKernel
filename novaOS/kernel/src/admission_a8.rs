@@ -597,6 +597,9 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
         if inv.diagnostic.is_some_and(|d| d.detail&16!=0) { ligne("SPI interne DMI | exclusion seule | aucun acces SPI"); }
 
     } else { ligne(&format!("Inventaire partiel | {} identites PCI | ressources indeterminees",inv.fonctions.len())); }
+    if let Some((plages,bus,dernier,mio))=inv.traces.geometrie.get() {
+        ligne(&format!("PCIEXBAR {mio} Mio | MCFG seg0 {plages} plages {bus} bus | dernier {dernier} decimal"));
+    }
     match &inv.inventaire_natif {
         Some(Ok(b))=>{
             ligne(&format!("ECAM natif {} fonctions | ponts {} MSI {} MSI-X {}",b.fonctions,b.ponts,b.msi,b.msix));
@@ -649,8 +652,11 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
             }
         }
     }
+    if let Some((source,b,n))=inv.traces.collision.get() {
+        ligne(&format!("Exclusion {source} dans PCIEXBAR | {b:016x} +{n:x}"));
+    }
     if let Some((bus,d,mot))=inv.traces.pci.get() {
-        let mut detail=format!("Lecture PCI refusee 0000:{bus:02x}:{:02x}.{}",d>>3,d&7);
+        let mut detail=format!("Derniere page PCI avant refus 0000:{bus:02x}:{:02x}.{}",d>>3,d&7);
         if let Some((o,x))=mot {detail.push_str(&format!(" | dernier mot de chaine +{o:03x}={x:08x}"));}
         ligne(&detail);
     }
