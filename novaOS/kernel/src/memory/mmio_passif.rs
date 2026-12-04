@@ -30,7 +30,9 @@ pub(crate) struct Constat {
 pub(crate) struct Traces {
     pub efi: core::cell::Cell<Option<Constat>>,
     pub pi: core::cell::Cell<Option<Constat>>,
-    pub pci:core::cell::Cell<Option<(u8,u8,Option<(usize,u32)>)>>,
+    pub pci:core::cell::Cell<Option<(u16,u8,u8,Option<(usize,u32)>)>>,
+    pub refus_pci:core::cell::Cell<Option<&'static str>>,
+    pub bar:core::cell::Cell<Option<natives::Detail>>,
     pub collision:core::cell::Cell<Option<(&'static str,u64,u64)>>,
     pub geometrie:core::cell::Cell<Option<(usize,u16,u8,u64)>>,
     pub retraits:core::cell::Cell<usize>,
@@ -421,20 +423,30 @@ impl Observation<'_> {
     // Aucun service EFI ni accès CF8 après EBS. Chaque page ECAM est
     // retirée avant l'allocation de la file de bus ou le mapping suivant.
     pub(crate) fn recenser(&self, h: &Pont) -> Releve<natives::Bilan> {
+        // Une seconde passe réussie ne réhabilite jamais un inventaire qui
+        // a déjà divergé pendant cette observation.
+        if let Some(e)=self.traces.refus_pci.get() {return Err(e)}
+        let r=self.parcourir(h);
+        if let Err(e)=r {self.traces.refus_pci.set(Some(e));}
+        r
+    }
+
+    fn parcourir(&self, h: &Pont) -> Releve<natives::Bilan> {
         let registre = self.natif.ok_or("provenance PCI native absente")?;
         self.verifier_pont(h)?;
         // Ce producteur ne connaît qu'une racine. Le parcours commun
         // refuse les autres segments sans preuve de leur propre route.
         let mut position = None;
-        let bilan = natives::explorer_plan(
+        let detail = core::cell::Cell::new(None);
+        let bilan = natives::explorer_plan_detail(
             &[(0, 0, h.plan.couverture(0).2)],
             &h.plan,
             registre,
             self.fonctions,
-            |(_, bus, devfn), p| {
+            |(seg, bus, devfn), p| {
                 let dernier = core::cell::Cell::new(None);
                 let resultat = self.page_chipset(p, true, |va| {
-                    natives::observer_liens(
+                    natives::observer_detail(
                         |o| {
                             if o > 4092 || o % 4 != 0 {
                                 return u32::MAX;
@@ -442,17 +454,21 @@ impl Observation<'_> {
                             unsafe { ((va + o) as *const u32).read_volatile() }
                         },
                         |o, v| dernier.set(Some((o, v))),
+                        Some(self.fonctions.iter().find(|f| (f.segment,f.bus,f.devfn)==(seg,bus,devfn))),
+                        &detail,
                     )
                 });
-                position = Some((bus, devfn, dernier.get()));
+                position = Some((seg, bus, devfn, dernier.get()));
                 resultat
             },
+            &detail,
         );
         // Le rapprochement du BAR ou du pont peut aussi refuser après
         // la lecture de la page. Garder la dernière position, sans lui
         // attribuer la cause si la population entière est incomplète.
         if bilan.is_err() && self.traces.pci.get().is_none() {
             self.traces.pci.set(position);
+            self.traces.bar.set(detail.get());
         }
         let bilan = bilan?;
         self.verifier_pont(h)?;

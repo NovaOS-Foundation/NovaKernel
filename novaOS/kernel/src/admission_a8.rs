@@ -602,7 +602,7 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
     }
     match &inv.inventaire_natif {
         Some(Ok(b))=>{
-            ligne(&format!("ECAM natif {} fonctions | ponts {} MSI {} MSI-X {}",b.fonctions,b.ponts,b.msi,b.msix));
+            ligne(&format!("ECAM natif {} fonctions | ponts {} MSI {} MSI-X {} | slots simples {}",b.fonctions,b.ponts,b.msi,b.msix,b.monofonctions));
             if let Some(((s,bus,d),p,q))=b.retour {
                 ligne(&format!("Lien PCIe descendant {s:04x}:{bus:02x}:{:02x}.{} {p:03x} -> {q:03x}",d>>3,d&7));
             }
@@ -655,10 +655,20 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
     if let Some((source,b,n))=inv.traces.collision.get() {
         ligne(&format!("Exclusion {source} dans PCIEXBAR | {b:016x} +{n:x}"));
     }
-    if let Some((bus,d,mot))=inv.traces.pci.get() {
-        let mut detail=format!("Derniere page PCI avant refus 0000:{bus:02x}:{:02x}.{}",d>>3,d&7);
-        if let Some((o,x))=mot {detail.push_str(&format!(" | dernier mot de chaine +{o:03x}={x:08x}"));}
+    if let Some((seg,bus,d,mot))=inv.traces.pci.get() {
+        let mut detail=format!("Derniere page PCI avant refus {seg:04x}:{bus:02x}:{:02x}.{}",d>>3,d&7);
+        if let Some((o,x))=mot {detail.push_str(&format!(" | dernier ID ou lien ECAM +{o:03x}={x:08x}"));}
         ligne(&detail);
+        if let Some(b)=inv.traces.bar.get() {
+            let label=if b.offset==12 {"Entete".into()} else if b.offset>=256 {format!("ReBAR index {}",b.bas&7)}
+                else if b.entete&127==1 && b.offset>=32 {"Fenetre pont".into()}
+                else {format!("BAR{}",(b.offset-16)/4)};
+            ligne(&format!("{label} +{:03x} ID {:08x} entete {:02x} CMD {:04x} brut {:08x} haut {}",
+                b.offset,b.ident,b.entete,b.commande,b.bas,b.haut.map_or_else(||"-".into(),|v|format!("{v:08x}"))));
+            if let Some((lo,hi))=b.limites {ligne(&format!("Pont hauts base {lo:08x} limite {hi:08x}"));}
+            if let Some((base,n))=b.efi {ligne(&format!("Titre EFI bus {base:016x} +{n:x}"));}
+            if let Some((o,cap,ctrl))=b.rebar {ligne(&format!("ReBAR controle +{o:03x} cap {cap:08x} ctrl {ctrl:08x}"));}
+        }
     }
     ligne(&format!("Retraits verifies RO/NX/UC {} | retrait incertain {}",inv.traces.retraits.get(),u8::from(inv.traces.doute.get())));
     let obstacle=inv.pont_natif.err()
