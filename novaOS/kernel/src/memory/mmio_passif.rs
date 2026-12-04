@@ -34,6 +34,8 @@ pub(crate) struct Traces {
     pub refus_pci:core::cell::Cell<Option<&'static str>>,
     pub bar:core::cell::Cell<Option<natives::Detail>>,
     pub vf:core::cell::RefCell<Option<alloc::vec::Vec<(natives::Adresse,natives::sriov::Releve)>>>,
+    pub profils:core::cell::RefCell<Option<alloc::vec::Vec<(natives::Adresse,natives::constructeur::Releve)>>>,
+    pub profil_refus:core::cell::Cell<Option<(natives::Adresse,natives::constructeur::Releve)>>,
     pub vf_refus:core::cell::Cell<Option<(natives::Adresse,natives::sriov::Releve)>>,
     pub capacite:core::cell::Cell<Option<(usize,u32)>>,
     pub collision:core::cell::Cell<Option<(&'static str,u64,u64)>>,
@@ -441,6 +443,7 @@ impl Observation<'_> {
         // refuse les autres segments sans preuve de leur propre route.
         let mut position = None;
         let mut inventaire=alloc::vec::Vec::new();
+        let mut profils=alloc::vec::Vec::new();
         let mut capacite=None;
         let detail = core::cell::Cell::new(None);
         let bilan = natives::explorer_plan_detail(
@@ -453,8 +456,9 @@ impl Observation<'_> {
                 let tete=core::cell::Cell::new(None);
                 let suivant=core::cell::Cell::new(256);
                 let vf=core::cell::Cell::new(None);
+                let profil=core::cell::Cell::new(None);
                 let resultat = self.page_chipset(p, true, |va| {
-                    natives::observer_attribue(
+                    natives::observer_profils(
                         |o| {
                             if o > 4092 || o % 4 != 0 {
                                 return u32::MAX;
@@ -470,10 +474,18 @@ impl Observation<'_> {
                             }
                         },
                         Some(self.fonctions.iter().find(|f| (f.segment,f.bus,f.devfn)==(seg,bus,devfn))),
-                        &detail,Some(((seg,bus,devfn),registre)),&vf,
+                        &detail,Some(((seg,bus,devfn),registre)),&vf,&profil,
                     )
                 });
                 capacite=tete.get();
+                if let Some(r)=profil.get() {
+                    let vue=((seg,bus,devfn),r);
+                    if resultat.is_err() {self.traces.profil_refus.set(Some(vue));}
+                    else {
+                        profils.try_reserve(1).map_err(|_|"memoire suivi VSEC")?;
+                        profils.push(vue);
+                    }
+                }
                 if let Some(r)=vf.get() {
                     let vue=((seg,bus,devfn),r);
                     if resultat.is_err() {self.traces.vf_refus.set(Some(vue));}
@@ -494,6 +506,9 @@ impl Observation<'_> {
             self.traces.pci.set(position);
             self.traces.bar.set(detail.get());
             self.traces.capacite.set(capacite);
+            if self.traces.profils.borrow().is_none() {
+                self.traces.profils.replace(Some(core::mem::take(&mut profils)));
+            }
             // Conserver les PF déjà lues si le premier parcours échoue
             // plus loin. Le veto de recenser reste définitif.
             if self.traces.vf.borrow().is_none() {
@@ -504,6 +519,13 @@ impl Observation<'_> {
         self.verifier_pont(h)?;
         // Comparer aussi les passages successifs avant toute autre
         // aperture. La disparition d'une capacité est un changement.
+        let mut connus=self.traces.profils.borrow_mut();
+        if let Some(v)=connus.as_ref() {
+            if *v!=profils {
+                self.traces.profil_refus.set(profils.iter().find(|x|!v.contains(x)).copied());
+                return Err("VSEC modifiee entre inventaires");
+            }
+        } else {*connus=Some(profils);}
         let mut precedent=self.traces.vf.borrow_mut();
         if let Some(v)=precedent.as_ref() {
             if *v!=inventaire {return Err("SR-IOV modifie entre inventaires");}

@@ -655,6 +655,24 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
     if let Some((source,b,n))=inv.traces.collision.get() {
         ligne(&format!("Exclusion {source} dans PCIEXBAR | {b:016x} +{n:x}"));
     }
+    let profils=inv.traces.profils.borrow();
+    let valides=profils.as_deref().unwrap_or(&[]).iter().copied().map(|x|(x,"lu"));
+    for (((s,b,d),r),etat) in valides.chain(inv.traces.profil_refus.get().map(|x|(x,"refus"))) {
+        let genre=if r.dvsec() {"DVSEC"} else {"VSEC"};
+        ligne(&format!("{genre} {s:04x}:{b:02x}:{:02x}.{} PCI {:08x} rev {:02x} +{:03x}={:08x} {etat}",
+            d>>3,d&7,r.fonction,r.classe as u8,r.pos,r.entete));
+        if let Some(x)=r.definition {
+            let id=r.id().map_or_else(||"????".into(),|v|format!("{v:04x}"));
+            ligne(&format!(" +{:03x}={x:08x} constructeur {:04x} ID {id} rev {} longueur {} octets",
+                r.pos+4,r.constructeur().unwrap_or(0),x>>16&15,x>>20));
+        }
+        if let Some([ltr,ptr,lat])=r.dev_idle {
+            ligne(&format!(" Intel CNVi DevIdle | +16c={ltr:08x} +170={ptr:08x} +174={lat:08x} | aucun acces cible"));
+            if let Some((bus,cpu,n))=r.bar {
+                ligne(&format!(" Titre BAR0 bus {bus:016x} CPU {cpu:016x} taille {n:x} | offset annonce {:03x}",ptr>>20));
+            }
+        }
+    }
     let precedent=inv.traces.vf.borrow();
     for ((s,b,d),r) in precedent.as_deref().unwrap_or(&[]).iter().copied().chain(inv.traces.vf_refus.get()) {
         let m=r.mots;
@@ -717,7 +735,7 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
     let cpu = crate::smp::count();
     let cal = crate::arch::releve_journal();
     let mut console = crate::live_video::prendre_surface().and_then(Rapport::new);
-    afficher(&mut console,"Console paginee Spleen compacte | journal RAM");
+    afficher(&mut console,"Console paginee Spleen fine | journal RAM");
     if let Some(c)=&console {
         let (w,h,cols,rows)=c.surface();
         afficher(&mut console,&format!("Surface {w}x{h} | {cols} colonnes {rows} lignes dont 1 de statut"));
