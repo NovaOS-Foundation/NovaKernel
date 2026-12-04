@@ -4,6 +4,11 @@ Rebuild with kernel/src/hardware/framebuffer/extraire.py and the upstream BDF di
 c7c604cd669ae881427e633d790592bc4fd07b16044464b64c54f254397684a2  spleen-12x24.bdf
 f74bbf03d508791629f3b0ba37926851a7c5cd78f4fc069e7a270447d82c48dd  spleen-8x16.bdf
 
+NovaOS also ships a local 10x20 strike derived from these designs under
+the same license. This size is not an upstream release. Rebuild the
+adjusted stems, diagonals and accents with compacte.py next to extraire.py.
+Keep this notice with distributions containing the bitmap data.
+
 Copyright (c) 2018-2026, Frederic Cambus
 All rights reserved.
 

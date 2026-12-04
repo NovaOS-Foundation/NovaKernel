@@ -655,7 +655,33 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
     if let Some((source,b,n))=inv.traces.collision.get() {
         ligne(&format!("Exclusion {source} dans PCIEXBAR | {b:016x} +{n:x}"));
     }
+    let precedent=inv.traces.vf.borrow();
+    for ((s,b,d),r) in precedent.as_deref().unwrap_or(&[]).iter().copied().chain(inv.traces.vf_refus.get()) {
+        let m=r.mots;
+        let etat=match r.etat {
+            rapport::natives::sriov::Etat::Inactives=>"inactives",
+            rapport::natives::sriov::Etat::Actives=>"actives | refus",
+            rapport::natives::sriov::Etat::Indetermine=>"indetermine | refus",
+        };
+        ligne(&format!("SR-IOV v1 {s:04x}:{b:02x}:{:02x}.{} +{:03x} {etat} | cap {:08x} ctrl {:04x} etat {:04x}",
+            d>>3,d&7,r.pos,m[1],m[2] as u16,m[2]>>16));
+        ligne(&format!("VF init/total/num {}/{}/{} | DID {:04x} lien {:02x} offset {} pas {} | pages {:08x}/{:08x}",
+            m[3] as u16,m[3]>>16,m[4] as u16,m[6]>>16,m[4]>>16,m[5] as u16,m[5]>>16,m[7],m[8]));
+        if let Some((a,z))=r.rid {ligne(&format!("RID potentiels {a:04x}..{z:04x} | aucun droit"));}
+        ligne(&format!("VF BAR bruts {:08x?} | migration {:08x}",&m[9..15],m[15]));
+        for (i,t) in r.rebar.iter().enumerate() {
+            if let Some((c,v))=t {
+                ligne(&format!("VF ReBAR{i} cap {c:08x} ctrl {v:08x}"));
+                if let Some(p)=r.plages[i] {
+                    ligne(&format!(" Bus {:x} pas {:x?} fin exclue {:x?}",p.base,p.pas,p.fin));
+                }
+            }
+        }
+    }
     if let Some((seg,bus,d,mot))=inv.traces.pci.get() {
+        if let Some((p,x))=inv.traces.capacite.get() {
+            ligne(&format!("Derniere capacite PCIe +{p:03x} ID {:04x} v{} brut {x:08x}",x as u16,x>>16&15));
+        }
         let mut detail=format!("Derniere page PCI avant refus {seg:04x}:{bus:02x}:{:02x}.{}",d>>3,d&7);
         if let Some((o,x))=mot {detail.push_str(&format!(" | dernier ID ou lien ECAM +{o:03x}={x:08x}"));}
         ligne(&detail);
@@ -691,7 +717,7 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
     let cpu = crate::smp::count();
     let cal = crate::arch::releve_journal();
     let mut console = crate::live_video::prendre_surface().and_then(Rapport::new);
-    afficher(&mut console,"Console paginee Spleen | journal RAM");
+    afficher(&mut console,"Console paginee Spleen compacte | journal RAM");
     if let Some(c)=&console {
         let (w,h,cols,rows)=c.surface();
         afficher(&mut console,&format!("Surface {w}x{h} | {cols} colonnes {rows} lignes dont 1 de statut"));

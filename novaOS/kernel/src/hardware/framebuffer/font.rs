@@ -11,21 +11,17 @@ pub(crate) struct Police {
 
 impl Police {
     pub fn automatique(w: usize, h: usize) -> Self {
-        // Viser environ 105 colonnes et 36 lignes. Chaque dessin est natif,
-        // avec un agrandissement entier identique sur les deux axes.
-        let petit = (w / 960).min(h / 680).max(1);
-        let grand = (w / 1440).min(h / 960);
-        if 12 * grand >= 8 * petit {
-            Self {
-                largeur: 12,
-                facteur: grand,
-            }
-        } else {
-            Self {
-                largeur: 8,
-                facteur: petit,
+        // Choisir la plus grande matrice entière qui laisse environ
+        // 150 colonnes et 46 lignes. À égalité préférer le dessin natif
+        // le plus détaillé. Le minimum reste le 8×16, sans réduction.
+        let mut choix = Self::petite();
+        for largeur in [8, 10, 12] {
+            let facteur = (w / (150 * largeur)).min(h / (46 * (2 * largeur + 2)));
+            if largeur * facteur >= choix.largeur * choix.facteur {
+                choix = Self { largeur, facteur };
             }
         }
+        choix
     }
     pub fn petite() -> Self {
         Self {
@@ -52,6 +48,8 @@ impl Police {
         let z = self.facteur;
         let (donnees, pas): (&[u8], usize) = if self.largeur == 8 {
             (include_bytes!("spleen-8x16.bin"), 1)
+        } else if self.largeur == 10 {
+            (include_bytes!("spleen-10x20.bin"), 2)
         } else {
             (include_bytes!("spleen-12x24.bin"), 2)
         };

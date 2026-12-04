@@ -33,6 +33,9 @@ pub(crate) struct Traces {
     pub pci:core::cell::Cell<Option<(u16,u8,u8,Option<(usize,u32)>)>>,
     pub refus_pci:core::cell::Cell<Option<&'static str>>,
     pub bar:core::cell::Cell<Option<natives::Detail>>,
+    pub vf:core::cell::RefCell<Option<alloc::vec::Vec<(natives::Adresse,natives::sriov::Releve)>>>,
+    pub vf_refus:core::cell::Cell<Option<(natives::Adresse,natives::sriov::Releve)>>,
+    pub capacite:core::cell::Cell<Option<(usize,u32)>>,
     pub collision:core::cell::Cell<Option<(&'static str,u64,u64)>>,
     pub geometrie:core::cell::Cell<Option<(usize,u16,u8,u64)>>,
     pub retraits:core::cell::Cell<usize>,
@@ -437,6 +440,8 @@ impl Observation<'_> {
         // Ce producteur ne connaît qu'une racine. Le parcours commun
         // refuse les autres segments sans preuve de leur propre route.
         let mut position = None;
+        let mut inventaire=alloc::vec::Vec::new();
+        let mut capacite=None;
         let detail = core::cell::Cell::new(None);
         let bilan = natives::explorer_plan_detail(
             &[(0, 0, h.plan.couverture(0).2)],
@@ -445,19 +450,38 @@ impl Observation<'_> {
             self.fonctions,
             |(seg, bus, devfn), p| {
                 let dernier = core::cell::Cell::new(None);
+                let tete=core::cell::Cell::new(None);
+                let suivant=core::cell::Cell::new(256);
+                let vf=core::cell::Cell::new(None);
                 let resultat = self.page_chipset(p, true, |va| {
-                    natives::observer_detail(
+                    natives::observer_attribue(
                         |o| {
                             if o > 4092 || o % 4 != 0 {
                                 return u32::MAX;
                             }
                             unsafe { ((va + o) as *const u32).read_volatile() }
                         },
-                        |o, v| dernier.set(Some((o, v))),
+                        |o, v| {
+                            dernier.set(Some((o, v)));
+                            if o==0 {suivant.set(256); tete.set(None);}
+                            if o>=256 && o==suivant.get() {
+                                tete.set(Some((o,v)));
+                                suivant.set((v>>20) as usize);
+                            }
+                        },
                         Some(self.fonctions.iter().find(|f| (f.segment,f.bus,f.devfn)==(seg,bus,devfn))),
-                        &detail,
+                        &detail,Some(((seg,bus,devfn),registre)),&vf,
                     )
                 });
+                capacite=tete.get();
+                if let Some(r)=vf.get() {
+                    let vue=((seg,bus,devfn),r);
+                    if resultat.is_err() {self.traces.vf_refus.set(Some(vue));}
+                    else {
+                        inventaire.try_reserve(1).map_err(|_|"memoire suivi VF")?;
+                        inventaire.push(vue);
+                    }
+                }
                 position = Some((seg, bus, devfn, dernier.get()));
                 resultat
             },
@@ -469,9 +493,21 @@ impl Observation<'_> {
         if bilan.is_err() && self.traces.pci.get().is_none() {
             self.traces.pci.set(position);
             self.traces.bar.set(detail.get());
+            self.traces.capacite.set(capacite);
+            // Conserver les PF déjà lues si le premier parcours échoue
+            // plus loin. Le veto de recenser reste définitif.
+            if self.traces.vf.borrow().is_none() {
+                self.traces.vf.replace(Some(core::mem::take(&mut inventaire)));
+            }
         }
         let bilan = bilan?;
         self.verifier_pont(h)?;
+        // Comparer aussi les passages successifs avant toute autre
+        // aperture. La disparition d'une capacité est un changement.
+        let mut precedent=self.traces.vf.borrow_mut();
+        if let Some(v)=precedent.as_ref() {
+            if *v!=inventaire {return Err("SR-IOV modifie entre inventaires");}
+        } else {*precedent=Some(inventaire);}
         Ok(bilan)
     }
 
