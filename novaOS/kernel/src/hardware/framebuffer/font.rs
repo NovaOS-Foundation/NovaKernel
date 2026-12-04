@@ -21,6 +21,12 @@ impl Police {
                 choix = Self { largeur, facteur };
             }
         }
+        // Sur la grille intermédiaire sans zoom, privilégier les 60
+        // lignes du dessin natif 8×16 si le 9×18 laisse moins de 60 lignes,
+        // pied de page compris. Conserver les grandes matrices et zooms entiers.
+        if choix.largeur == 9 && choix.facteur == 1 && h / choix.ligne() < 60 {
+            return Self::petite();
+        }
         choix
     }
     pub fn petite() -> Self {

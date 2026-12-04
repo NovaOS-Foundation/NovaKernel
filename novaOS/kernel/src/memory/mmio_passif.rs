@@ -33,6 +33,8 @@ pub(crate) struct Traces {
     pub pci:core::cell::Cell<Option<(u16,u8,u8,Option<(usize,u32)>)>>,
     pub refus_pci:core::cell::Cell<Option<&'static str>>,
     pub bar:core::cell::Cell<Option<natives::Detail>>,
+    pub barres:core::cell::RefCell<Option<alloc::vec::Vec<natives::bar::Constat>>>,
+    pub changement:core::cell::Cell<Option<natives::bar::Constat>>,
     pub vf:core::cell::RefCell<Option<alloc::vec::Vec<(natives::Adresse,natives::sriov::Releve)>>>,
     pub profils:core::cell::RefCell<Option<alloc::vec::Vec<(natives::Adresse,natives::constructeur::Releve)>>>,
     pub profil_refus:core::cell::Cell<Option<(natives::Adresse,natives::constructeur::Releve)>>,
@@ -444,6 +446,7 @@ impl Observation<'_> {
         let mut position = None;
         let mut inventaire=alloc::vec::Vec::new();
         let mut profils=alloc::vec::Vec::new();
+        let mut barres=alloc::vec::Vec::new();
         let mut capacite=None;
         let detail = core::cell::Cell::new(None);
         let bilan = natives::explorer_plan_detail(
@@ -477,6 +480,11 @@ impl Observation<'_> {
                         &detail,Some(((seg,bus,devfn),registre)),&vf,&profil,
                     )
                 });
+                // La page a déjà été retirée. Conserver les mots, jamais une adresse virtuelle.
+                if let Ok(Some(v))=&resultat {
+                    barres.try_reserve(1).map_err(|_|"memoire suivi BAR")?;
+                    barres.push(v.constat((seg,bus,devfn),registre));
+                }
                 capacite=tete.get();
                 if let Some(r)=profil.get() {
                     let vue=((seg,bus,devfn),r);
@@ -505,6 +513,9 @@ impl Observation<'_> {
         if bilan.is_err() && self.traces.pci.get().is_none() {
             self.traces.pci.set(position);
             self.traces.bar.set(detail.get());
+            if self.traces.barres.borrow().is_none() {
+                self.traces.barres.replace(Some(core::mem::take(&mut barres)));
+            }
             self.traces.capacite.set(capacite);
             if self.traces.profils.borrow().is_none() {
                 self.traces.profils.replace(Some(core::mem::take(&mut profils)));
@@ -530,6 +541,16 @@ impl Observation<'_> {
         if let Some(v)=precedent.as_ref() {
             if *v!=inventaire {return Err("SR-IOV modifie entre inventaires");}
         } else {*precedent=Some(inventaire);}
+        // Le changement de BME seul ou le retour à une ancienne base
+        // est significatif même quand les deux vues sont admissibles.
+        let mut initial=self.traces.barres.borrow_mut();
+        if let Some(v)=initial.as_ref() {
+            if *v!=barres {
+                self.traces.changement.set(barres.iter().enumerate()
+                    .find(|(i,x)|v.get(*i)!=Some(*x)).map(|(_,x)|*x));
+                return Err("BAR ou commande modifies entre inventaires");
+            }
+        } else {*initial=Some(barres);}
         Ok(bilan)
     }
 

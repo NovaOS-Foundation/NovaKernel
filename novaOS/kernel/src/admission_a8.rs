@@ -613,7 +613,7 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
     }
     if let Some([terminees,bornees,attribuees,incertaines])=inv.diagnostic.and_then(|d|d.statistiques) {
         ligne(&format!("PCI {terminees}/{} fonctions | {bornees} exclusions bornees", inv.fonctions.len()));
-        ligne(&format!("Ressources attribuees {attribuees} | enveloppes indeterminees {incertaines}"));
+        ligne(&format!("Ressources attribuees {attribuees} (releve EFI) | enveloppes indeterminees {incertaines}"));
     }
     for (hote,bar,cmd) in &inv.fixes {
         ligne(&format!("SPI BAR0 {bar:08x} CMD {cmd:04x} MSE {} | CPU {hote:016x} +1000 exclu",(cmd>>1)&1));
@@ -696,6 +696,19 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
             }
         }
     }
+    let barres=inv.traces.barres.borrow();
+    let changement=inv.traces.changement.get();
+    for v in barres.as_deref().unwrap_or(&[]).iter().filter(|v|v.exclusion.is_some() ||
+            changement.is_some_and(|c|c.adresse==v.adresse)).chain(changement.iter()) {
+        let (s,b,d)=v.adresse;
+        ligne(&format!("Vue CPU {s:04x}:{b:02x}:{:02x}.{} ID {:08x} entete {:02x} CMD {:04x} MSE={} BME={} BAR0 {:08x} haut {:08x}",
+            d>>3,d&7,v.ident,v.entete,v.commande,v.commande>>1&1,v.commande>>2&1,v.mots[0],v.mots[1]));
+        if let Some((base,n))=v.exclusion {
+            ligne(&format!("Base non assignee | exclusion EFI conservee {base:016x} +{n:x} | aucun droit DMA/IRQ"));
+            ligne(&format!("Serial IO PM {:08x} descripteurs 09 {:x?} | aucune cible suivie",v.pm.unwrap_or(0),v.veille));
+        }
+    }
+    if let Some(e)=inv.traces.refus_pci.get() {ligne(&format!("Inventaire PCI bloque | {e}"));}
     if let Some((seg,bus,d,mot))=inv.traces.pci.get() {
         if let Some((p,x))=inv.traces.capacite.get() {
             ligne(&format!("Derniere capacite PCIe +{p:03x} ID {:04x} v{} brut {x:08x}",x as u16,x>>16&15));
@@ -716,6 +729,7 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
     }
     ligne(&format!("Retraits verifies RO/NX/UC {} | retrait incertain {}",inv.traces.retraits.get(),u8::from(inv.traces.doute.get())));
     let obstacle=inv.pont_natif.err()
+        .or(inv.traces.refus_pci.get())
         .or(inv.inventaire_natif.as_ref().and_then(|r|r.as_ref().err().copied()))
         .or(inv.decodeurs_natifs.err()).or(premier);
     ligne(&format!("Premier obstacle | {}",obstacle.unwrap_or("aucun pour la lecture passive")));
@@ -735,7 +749,7 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
     let cpu = crate::smp::count();
     let cal = crate::arch::releve_journal();
     let mut console = crate::live_video::prendre_surface().and_then(Rapport::new);
-    afficher(&mut console,"Console paginee Spleen fine | journal RAM");
+    afficher(&mut console,"Console paginee Spleen native | journal RAM");
     if let Some(c)=&console {
         let (w,h,cols,rows)=c.surface();
         afficher(&mut console,&format!("Surface {w}x{h} | {cols} colonnes {rows} lignes dont 1 de statut"));

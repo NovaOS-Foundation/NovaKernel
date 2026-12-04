@@ -74,6 +74,16 @@ static ATTENDUE: AtomicBool = AtomicBool::new(false);
 static INCIDENT: AtomicBool = AtomicBool::new(false);
 static IRQ: AtomicU64 = AtomicU64::new(0);
 
+// Modèle 82574L Q35 uniquement. Chaque première cause arme EITR[0].
+// QEMU 11.1.4 appelle msix_notify à son échéance, même après IMC.
+// Séparer les causes permet de compter chaque rappel sur la même IRTE.
+const TXQ0: u32 = 1 << 22;
+const RXQ0: u32 = 1 << 20;
+const EITR0: usize = 0xe8;
+// Espacer les deux livraisons pour limiter leur fusion par le LAPIC.
+// Seule leur observation permet de continuer, jamais le délai écoulé.
+const INTERVALLE: u32 = 8192;
+
 /// Seul le courtier construit ce reçu : DD de chaque descripteur offert,
 /// têtes et queues égales, source masquée, BME fermé, aucune requête pendante.
 pub(super) struct Drainage(());
@@ -350,6 +360,8 @@ impl Port {
                         x.table.w32(o, v);
                         exige(x.table.r32(o) == v)?;
                     }
+                    self.bar.w32(EITR0, INTERVALLE);
+                    exige(self.bar.r32(EITR0) == INTERVALLE)?;
                     self.bar.w32(0xe4, 0x80080808);
                     exige(self.bar.r32(0xe4) == 0x80080808)?;
                 } else {
@@ -383,7 +395,7 @@ impl Port {
                         2,
                         (u32::from(x.origine) & !0x4000) | 0x8000,
                     )?;
-                    0x0050_0000
+                    TXQ0
                 } else {
                     cfg(self.rid, self.msi + 2, 2, u32::from(self.controle) | 1)?;
                     0x81
@@ -501,6 +513,35 @@ impl Port {
         Ok(())
     }
 
+    fn nombre_irq(&self) -> Option<u64> {
+        IRQ.load(Ordering::Acquire).checked_sub(self.irq_initial)
+    }
+
+    // Une seule paire de descripteurs, une seule cause démasquée à la fois.
+    // Une RX précoce reste mémorisée dans ICR. Ne pas l’acquitter avant
+    // d’avoir armé RXQ0. Une IRQ perdue, fusionnée ou excédentaire interdit
+    // le retrait. Garder le vecteur et le domaine jusqu’au drainage complet.
+    fn drainer_msix(&self, x: Msix) -> Result<()> {
+        for (cause, total) in [(TXQ0, 2), (RXQ0, 4)] {
+            if cause == RXQ0 {
+                self.bar.w32(0xd0, RXQ0);
+            }
+            exige(self.bar.r32(0xd0) == cause)?;
+            wait(|| {
+                self.nombre_irq().is_none_or(|n| n >= total) || INCIDENT.load(Ordering::Acquire)
+            })
+            .map_err(|_| Error::Quarantined)?;
+            exige(!INCIDENT.load(Ordering::Acquire) && self.nombre_irq() == Some(total))?;
+            self.bar.w32(0xd8, cause);
+            exige(self.bar.r32(0xd0) == 0)?;
+            exige((0..x.n.div_ceil(64)).all(|i| x.pba.r64(i * 8) == 0))?;
+            crate::hal::log(format_args!(
+                "VTDM MSI-X cause={cause:x} IRQ={total} IMS=0 PBA=0"
+            ));
+        }
+        Ok(())
+    }
+
     fn recevoir(&mut self, w: &mut [u8]) -> Result<()> {
         exige(
             self.etat == Etat::Actif
@@ -515,6 +556,9 @@ impl Port {
         let suivant = (self.prochain + 1) % 8;
         self.etat = Etat::Incertain;
         natif::avec_buffers(self.token, false, |pages, ligne| {
+            if let Some(x) = self.msix {
+                self.drainer_msix(x)?;
+            }
             wait(|| {
                 IRQ.load(Ordering::Acquire) > self.irq_initial || INCIDENT.load(Ordering::Acquire)
             })
@@ -552,8 +596,7 @@ impl Port {
             exige(trame_admise(&w[40..40 + n], self.token, false))?;
             let cause = self.bar.r32(0xc0);
             if let Some(x) = self.msix {
-                // Une notification MSI-X peut acquitter automatiquement sa cause.
-                // L'ISR et les deux DD constituent des preuves indépendantes.
+                exige((cause & (TXQ0 | RXQ0)) == (TXQ0 | RXQ0) && self.nombre_irq() == Some(4))?;
                 exige((0..x.n.div_ceil(64)).all(|i| x.pba.r64(i * 8) == 0))?;
             } else {
                 exige(cause & 0x81 != 0)?;
@@ -597,6 +640,10 @@ impl Port {
         }
         ATTENDUE.store(false, Ordering::Release);
         exige(!INCIDENT.load(Ordering::Acquire))?;
+        if let Some(x) = self.msix {
+            exige(self.nombre_irq() == Some(4))?;
+            exige((0..x.n.div_ceil(64)).all(|i| x.pba.r64(i * 8) == 0))?;
+        }
         natif::confirme_drainage(self.token, Drainage(()))?;
         natif::retirer_ferme(self.token)?;
         self.etat = Etat::Retire;
