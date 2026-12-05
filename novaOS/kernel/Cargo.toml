@@ -14,7 +14,7 @@ bench = false
 photo-decodeurs = ["novalogs-usb-natif"]
 novalogs-usb-natif = ["collecte-pci"]
 novalogs-diagnostic-q35 = ["collecte-pci", "live-logs-6c-qemu"]
-collecte-pci = ["live-admission-a8", "dep:qrcodegen-no-heap"]
+collecte-pci = ["live-admission-a8", "dep:qrcodegen-no-heap", "dep:ruzstd"]
 vtd-natif-q35 = ["materiel-lab"]
 vtd-nsh-q35 = ["vtd-natif-q35"]
 live-admission-a8 = ["live-apic-6b1"]
@@ -80,6 +80,7 @@ systeme-gpt = ["dma-sequentiel"]
 installation-gpt = ["systeme-gpt"]
 
 [dependencies]
+ruzstd = { version = "=0.9.1", default-features = false, optional = true }
 qrcodegen-no-heap = { version = "=1.8.1", optional = true }
 limine = "=0.5.0"
 ed25519-dalek = { version = "=2.2.0", optional = true, default-features = false }

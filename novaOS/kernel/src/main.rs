@@ -146,7 +146,7 @@ fn main_thread() {
     #[cfg(all(target_arch = "x86_64", feature = "live-admission-a8"))]
     let admission = (boot::scenario() == b"smp-test").then(admission_a8::capturer);
     #[cfg(all(target_arch = "x86_64", feature = "collecte-pci"))]
-    let collecte = (!boot::sans_collecte()).then(|| boot::collecte_pci().ok_or("remise de collecte absente"));
+    let collecte = (boot::qr_brut(), (!boot::sans_collecte()).then(|| boot::collecte_pci().ok_or("remise de collecte absente")));
     #[cfg(all(target_arch="x86_64",feature="vtd-natif-q35"))]
     let remise_vtd=boot::scenario().starts_with(b"vtd-natif-").then(hardware::physical_dma::banc_q35::capturer_dmar);
     smp_stage!(Launch);

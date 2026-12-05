@@ -54,11 +54,11 @@ pub(crate) mod usb;
 #[path = "../../boot/novalogs/usb/registres.rs"]
 pub(crate) mod registres_usb;
 
-#[cfg(feature="photo-decodeurs")]
+#[cfg(any(feature="photo-decodeurs",feature="novalogs-diagnostic-q35"))]
 #[path = "../../boot/preparation-a8/annexe_optique.rs"]
 mod annexe_optique;
 
-#[cfg(feature="photo-decodeurs")]
+#[cfg(any(feature="photo-decodeurs",feature="novalogs-diagnostic-q35"))]
 fn interruption(t:&firmware::mmio::Traces)->alloc::string::String {
     match (t.arret.get(),t.interruption.get()) {
         (Some(m),Some((s,b,d)))=>format!("dernier acces {s:04x}:{b:02x}:{:02x}.{} | {m}",d>>3,d&7),
@@ -67,8 +67,8 @@ fn interruption(t:&firmware::mmio::Traces)->alloc::string::String {
     }
 }
 
-#[cfg(feature="photo-decodeurs")]
-fn completer_qr(inv:&Capture,data:&mut Vec<u8>)->Result<(),&'static str> {
+#[cfg(any(feature="photo-decodeurs",feature="novalogs-diagnostic-q35"))]
+fn completer_collecte(inv:&Capture,data:&mut Vec<u8>)->Result<(),&'static str> {
     let veto=match inv.inventaire_natif.as_ref() {
         Some(Ok(_))=>"",
         Some(Err(e))=>*e,
@@ -855,7 +855,7 @@ fn afficher(console: &mut Option<Rapport>, texte: &str) {
     }
 }
 
-pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="collecte-pci")] collecte: Option<Result<Vec<u8>, &'static str>>) -> ! {
+pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="collecte-pci")] (qr_brut, collecte): (bool, Option<Result<Vec<u8>, &'static str>>)) -> ! {
     use core::sync::atomic::Ordering;
     let online = crate::smp::ONLINE.load(Ordering::Acquire);
     let cpu = crate::smp::count();
@@ -942,10 +942,35 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
             afficher(&mut console, &format!("NOVALOGS REFUS | {m} | continuite du port non prouvee | secours QR"));
         }
     }
+    // Un seul instantané post-EBS pour les deux transports. Une extension
+    // impossible laisse le préfixe EFI intact pour le secours optique.
+    #[cfg(any(feature="photo-decodeurs",feature="novalogs-diagnostic-q35"))]
+    let (collecte, annexe) = match collecte {
+        Some(Ok(mut data)) => {
+            let r = capture.as_ref().map_err(|e| *e)
+                .and_then(|inv| completer_collecte(inv, &mut data));
+            if let Err(e) = r {
+                afficher(&mut console, &format!("Annexe native indisponible | {e}"));
+            }
+            (Some(Ok(data)), r)
+        }
+        autre => (autre, Err("collecte native indisponible")),
+    };
+    #[cfg(feature="photo-decodeurs")]
+    let mode = match (&collecte, annexe) {
+        (None, _) => "STANDARD | diagnostic passif",
+        (Some(Err(_)), _) => "QR | collecte indisponible",
+        (_, Ok(())) => "QR | EFI et observations natives",
+        (_, Err(_)) => "QR | EFI seul | annexe absente",
+    };
     #[cfg(feature = "novalogs-diagnostic-q35")]
     let enregistre = {
         let tentative = (|| {
             let brut = collecte.as_ref().ok_or("collecte desactivee")?.as_ref().map_err(|e| *e)?;
+            annexe?;
+            if brut.get(12..16) != Some(&[0,0,0,0][..]) {
+                return Err("collecte EFI tronquee");
+            }
             let journal = console.as_ref().and_then(|c| c.journal_export()).ok_or("journal absent ou sature")?;
             let mut copie = alloc::string::String::new();
             copie.try_reserve(journal.len() + 128).map_err(|_| "memoire insuffisante")?;
@@ -973,56 +998,50 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
     #[cfg(all(feature = "collecte-pci", not(feature = "novalogs-diagnostic-q35")))]
     let enregistre = false;
     #[cfg(feature="photo-decodeurs")]
-    let mut mode="STANDARD | diagnostic passif";
-    #[cfg(feature="photo-decodeurs")]
-    let collecte=collecte.map(|r|{
-        mode="QR | collecte indisponible";
-        r.map(|mut data|{
-            match capture.as_ref().map_err(|e|*e).and_then(|inv|completer_qr(inv,&mut data)) {
-                Ok(())=>mode="QR | EFI et observations natives",
-                Err(e)=>{
-                    mode="QR | EFI seul | annexe absente";
-                    afficher(&mut console,&format!("Annexe native indisponible | {e}"));
-                }
-            }
-            data
-        })
-    });
-    #[cfg(feature="collecte-pci")]
-    if let (false, Some(c), Some(collecte)) = (enregistre, &mut console, collecte) {
-        crate::smp_stage!(Optical);
-        match collecte.and_then(|data| c.exporter_qr(&data, cal[11])) {
-            Ok(()) => afficher(&mut console,"Collecte PCI QR terminee"),
-            Err(e) => {
-                #[cfg(feature = "novalogs-diagnostic-q35")]
-                afficher(&mut console, &format!("Secours QR indisponible | {e}"));
-                #[cfg(not(feature = "novalogs-diagnostic-q35"))]
-                { resultat=Err(e); }
-            }
-        }
-    }
-    #[cfg(feature="photo-decodeurs")]
     if let Ok(inv)=&capture { detail_trafic(inv, |s|afficher(&mut console,s)); }
     #[cfg(feature="photo-decodeurs")]
     let debut_photo = console.as_ref().map(|c|c.position_ligne());
     #[cfg(feature="photo-decodeurs")]
     {
         if let Ok(inv)=&capture { photographie(inv, |s|afficher(&mut console,s)); }
-        afficher(&mut console,&format!("Mode {mode} | lot DPC-VSEC"));
+        afficher(&mut console,&format!("Mode {mode} | lot COLLECTE"));
     }
     let ok = "VERDICT PASSIF OK | arret local | A8 ferme";
     if resultat.is_ok() && !console.as_mut().is_some_and(|c| c.place(ok)) {
         resultat = Err("journal RAM plein");
     }
+    #[cfg(feature="collecte-pci")]
+    let optique = if let (false,Some(c),Some(collecte))=(enregistre,&mut console,collecte) {
+        crate::smp_stage!(Optical);
+        match collecte.and_then(|data| c.exporter_qr(&data,qr_brut)) {
+            Ok(()) => {
+                hal::log(format_args!("A8 Collecte PCI QR terminee"));
+                true
+            }
+            Err(e) => {
+                afficher(&mut console,&format!("Secours QR indisponible | {e}"));
+                #[cfg(not(feature = "novalogs-diagnostic-q35"))]
+                { resultat=Err(e); }
+                false
+            }
+        }
+    } else {false};
+    #[cfg(not(feature="collecte-pci"))]
+    let optique=false;
     crate::smp_stage!(Complete);
     let succes = resultat.is_ok();
     let terminal = resultat.err().map(|m| format!("REFUS {m} | arret local"));
     let texte = terminal.as_deref().unwrap_or(ok);
-    afficher(&mut console, texte);
+    if optique {hal::log(format_args!("A8 {texte}"));} else {afficher(&mut console, texte);}
     if let Some(c)=&mut console {
-        c.terminer(succes);
-        #[cfg(feature="photo-decodeurs")]
-        if let Some(debut)=debut_photo {c.cadrer(debut); }
+        if optique {
+            #[cfg(feature="collecte-pci")]
+            c.verdict_qr(texte);
+        } else {
+            c.terminer(succes);
+            #[cfg(feature="photo-decodeurs")]
+            if let Some(debut)=debut_photo {c.cadrer(debut); }
+        }
         let (utilise,alloue)=c.memoire();
         hal::log(format_args!("Console RAM UTF-8 {utilise}/{alloue} octets"));
     }

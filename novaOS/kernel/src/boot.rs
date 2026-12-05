@@ -214,9 +214,14 @@ pub(crate) fn sans_collecte() -> bool {
     ligne_amorcage() == b"smp-test sans-qr"
 }
 
+#[cfg(all(target_arch = "x86_64", feature = "collecte-pci"))]
+pub(crate) fn qr_brut() -> bool {
+    ligne_amorcage() == b"smp-test qr-brut"
+}
+
 pub fn scenario() -> &'static [u8] {
     #[cfg(all(target_arch = "x86_64", feature = "collecte-pci"))]
-    if sans_collecte() {
+    if sans_collecte() || qr_brut() {
         return b"smp-test";
     }
     ligne_amorcage()
