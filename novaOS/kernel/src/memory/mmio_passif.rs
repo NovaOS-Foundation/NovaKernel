@@ -86,7 +86,12 @@ pub(crate) struct Traces {
     pub efi: core::cell::Cell<Option<Constat>>,
     pub pi: core::cell::Cell<Option<Constat>>,
     pub pci:core::cell::Cell<Option<(u16,u8,u8,Option<(usize,u32)>)>>,
+    // Erreur globale et veto d'affectation sont deux décisions distinctes.
     pub refus_pci:core::cell::Cell<Option<&'static str>>,
+    pub limite:core::cell::Cell<Option<natives::lecture_cpu::Frontiere>>,
+    pub obstacle_lien:core::cell::Cell<Option<&'static str>>,
+    veto_local:core::cell::Cell<Option<&'static str>>,
+    voisins_cpu:core::cell::Cell<Option<(u32,u64,u64)>>,
     pub arret:core::cell::Cell<Option<&'static str>>,
     pub interruption:core::cell::Cell<Option<natives::Adresse>>,
     pub bar:core::cell::Cell<Option<natives::Detail>>,
@@ -104,6 +109,13 @@ pub(crate) struct Traces {
     pub doute:core::cell::Cell<bool>,
 }
 impl Traces {
+    pub(crate) fn veto_materiel(&self)->Option<&'static str> {
+        self.refus_pci.get().or(self.veto_local.get())
+    }
+    pub(crate) fn lecture_seule(&self)->bool {
+        self.limite.get().is_some() && self.veto_local.get().is_some()
+            && self.refus_pci.get().is_none() && !self.doute.get() && self.arret.get().is_none()
+    }
     fn noter(case: &core::cell::Cell<Option<Constat>>, fait: Constat) {
         if case.get().is_none_or(|v| !v.refus && fait.refus) {
             case.set(Some(fait));
@@ -593,6 +605,13 @@ impl Observation<'_> {
     // Aucun service EFI ni accès CF8 après EBS. Chaque page ECAM est
     // retirée avant l'allocation de la file de bus ou le mapping suivant.
     pub(crate) fn recenser(&self, h: &Pont) -> Releve<natives::Bilan> {
+        let b=self.inventorier_cpu(h)?;
+        if let Some(e)=self.traces.veto_materiel(){return Err(e)}
+        Ok(b)
+    }
+
+    // Ce résultat privé ne sort que vers le contrôle de la lecture chipset.
+    fn inventorier_cpu(&self,h:&Pont)->Releve<natives::Bilan> {
         // Une seconde passe réussie ne réhabilite jamais un inventaire qui
         // a déjà divergé pendant cette observation.
         if let Some(e)=self.traces.refus_pci.get() {return Err(e)}
@@ -624,6 +643,10 @@ impl Observation<'_> {
         let mut en_cours=None;
         let mut mf=false;
         let mut zero_refuse=false;
+        let mut port=None;
+        let mut borne=None;
+        let mut veto_local=None;
+        let hote=(h.ident,h.classe_revision);
         let bilan = natives::collecter_plan(
             &[(0, 0, h.plan.couverture(0).2)],
             &h.plan,
@@ -648,6 +671,14 @@ impl Observation<'_> {
                 let dpc=core::cell::Cell::new(None);
                 let tronque=core::cell::Cell::new(false);
                 tampon.borrow_mut().clear();
+                let limite=port.filter(|l:&natives::lecture_cpu::Frontiere|l.feuille==a && premier.is_none());
+                let precedentes=self.traces.etendues.borrow();
+                let fige=precedentes.as_deref().and_then(|v|v.iter().find(|t|t.adresse==a && t.refus.is_some()));
+                let derive=core::cell::Cell::new(false);
+                if limite.is_some() {
+                    // Revalider les fenêtres, bus et contrôle avant toute suite de VSEC.
+                    self.route_independante(h,bus,&etendues)?;
+                }
                 let lecture = self.page_chipset(p, true, |va| {
                     let lire=|o:usize| {
                             if o > 4092 || o % 4 != 0 {
@@ -660,14 +691,24 @@ impl Observation<'_> {
                     // Garder aussi un second échantillon divergent. Ne jamais
                     // sonder un trou pour compléter la photographie.
                     let relever=|o:usize| {
+                        if let Some(t)=fige {
+                            if derive.get() || t.unique(o as u16).is_none() {
+                                derive.set(true);
+                                return u32::MAX;
+                            }
+                        }
                         let v=lire(o);
+                        if fige.is_some_and(|t|t.unique(o as u16)!=Some(v)) {
+                            derive.set(true);
+                            return u32::MAX;
+                        }
                         let mut t=tampon.borrow_mut();
                         if !t.contains(&(o as u16,v)) {
                             if t.len()==t.capacity() {tronque.set(true)} else {t.push((o as u16,v));}
                         }
                         v
                     };
-                    let vue=natives::observer_dpc(relever,|o, v| {
+                    let vue=natives::observer_cpu(relever,|o, v| {
                             dernier.set(Some((o, v)));
                             if o==0 {suivant.set(256); tete.set(None);}
                             if o>=256 && o==suivant.get() {
@@ -675,8 +716,14 @@ impl Observation<'_> {
                                 suivant.set((v>>20) as usize);
                             }
                         },
-                        Some(f),&detail,Some((a,registre)),&vf,&profil,&dpc,
+                        Some(f),&detail,Some((a,registre)),&vf,&profil,&dpc,limite,
                     );
+                    if vue.as_ref().is_ok_and(Option::is_some) &&
+                        f.is_some_and(|f|natives::lecture_cpu::peg(hote,a,f.ident,f.classe)) {
+                        let x=relever(0x3c);
+                        if x==u32::MAX || relever(0x3c)!=x {return Err("controle de pont instable");}
+                    }
+                    if derive.get(){return Err("feuille modifiee entre inventaires");}
                     if avant!=f.map(|f|natives::Route::lire(f,lire)).transpose()? {
                         return Err("route ECAM instable");
                     }
@@ -705,6 +752,20 @@ impl Observation<'_> {
                     let mut e=Etendue{adresse:(seg,bus,devfn),canaux:[None;2],dpc:dpc.get(),refus:resultat.as_ref().err().copied(),detail:detail.get(),mots,rcrb:alloc::vec::Vec::new()};
                     if let Ok(Some(v))=&resultat {
                         e.canaux=v.canaux;
+                        if let Some(x)=e.unique(0x3c).filter(|_|f.is_some_and(|f|
+                            natives::lecture_cpu::peg(hote,a,f.ident,f.classe))) {
+                            match natives::lecture_cpu::Frontiere::etablir(hote,a,v,x,self.fonctions,registre) {
+                                Ok(l)=>port=Some(l),
+                                Err(m)=>self.traces.obstacle_lien.set(Some(m)),
+                            }
+                        }
+                        if let Some(m)=v.opaque {
+                            let l=limite.ok_or("VSEC sans frontiere")?;
+                            if borne.replace(l).is_some(){return Err("plusieurs liens opaques");}
+                            l.exclure(h.config,apertures::ecam_decode(h.regs.0).ok_or("ECAM perdu")?.1)?;
+                            veto_local=Some(m);
+                            e.refus=Some(m);
+                        }
                         if let Some((p,n))=v.declaration {
                             // Un conflit touchant ECAM demeure fatal au parcours.
                             if let Err(m)=e.liens(p,n,apertures::ecam_decode(h.regs.0).ok_or("PCIEXBAR perdu")?,registre) {
@@ -725,7 +786,9 @@ impl Observation<'_> {
                 }
                 if let Some(r)=profil.get() {
                     let vue=((seg,bus,devfn),r);
-                    if resultat.is_err() {if premier.is_none(){self.traces.profil_refus.set(Some(vue));}}
+                    if resultat.is_err() || resultat.as_ref().ok().and_then(|v|v.as_ref()).is_some_and(|v|v.opaque.is_some()) {
+                        if premier.is_none(){self.traces.profil_refus.set(Some(vue));}
+                    }
                     else {
                         profils.try_reserve(1).map_err(|_|"memoire suivi VSEC")?;
                         profils.push(vue);
@@ -819,10 +882,17 @@ impl Observation<'_> {
                 return Err("BAR ou commande modifies entre inventaires");
             }
         } else {*initial=Some(barres);}
+        // Seule une énumération intégrale, sans Passage écarté, arrive ici.
+        // Ne jamais utiliser un état partiel pour autoriser un autre mapping.
+        if let Some(l)=borne {self.route_independante(h,l.feuille.1,&etendues)?;}
         let mut precedentes=self.traces.etendues.borrow_mut();
         if let Some(v)=precedentes.as_ref() {
-            if *v!=etendues {return Err("chaine, registres ou table PCIe modifies entre inventaires");}
+            if *v!=etendues || borne!=self.traces.limite.get() || veto_local!=self.traces.veto_local.get() {
+                return Err("chaine, registres ou table PCIe modifies entre inventaires");
+            }
         } else {*precedentes=Some(etendues);}
+        self.traces.limite.set(borne);
+        self.traces.veto_local.set(veto_local);
         Ok(bilan)
     }
 
@@ -861,7 +931,19 @@ impl Observation<'_> {
         Ok(())
     }
 
+    fn confirmer_lien(&self,h:&Pont)->Releve<()> {
+        if let Some(l)=self.traces.limite.get() {
+            let vues=self.traces.etendues.borrow();
+            if let Err(e)=self.route_independante(h,l.feuille.1,vues.as_deref().unwrap_or(&[])) {
+                self.traces.refus_pci.set(Some(e));
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
     fn exclure_rcrb(&self,(base,n):(u64,u64))->Releve<()> {
+        if let Some(l)=self.traces.limite.get(){l.exclure(base,n)?;}
         let fin=base.checked_add(n).ok_or("fin de cible RCRB")?;
         let e=self.traces.etendues.borrow();
         for t in e.as_deref().ok_or("inventaire RCRB absent")? {
@@ -875,7 +957,7 @@ impl Observation<'_> {
     fn exclure_pci(&self,h:&Pont,cible:(u64,u64))->Releve<()> {
         if let Some(registre)=self.natif {
             registre.exclure(cible.0,cible.1)?;
-            self.recenser(h)?;
+            self.inventorier_cpu(h)?;
             self.exclure_rcrb(cible)
         } else {
             self.verifier_pairs(h,cible)
@@ -936,6 +1018,12 @@ impl Observation<'_> {
                 let observe=|| (d(0xbc),paire(0x40),paire(0x68));
                 let (t,ep,dmi)=observe();
                 if (t,ep,dmi)!=observe(){return Err("voisin ECAM instable")}
+                if self.traces.limite.get().is_some() && self.traces.voisins_cpu.replace(Some((t,ep,dmi)))
+                    .is_some_and(|avant|avant!=(t,ep,dmi)) {
+                    let m="TOLUD ou voisin change durant lecture CPU";
+                    self.traces.refus_pci.set(Some(m));
+                    return Err(m);
+                }
                 decodeurs::hors_dram_basse(t,b,n)?;
                 for v in [ep,dmi] {
                     if decodeurs::voisin(v)?.is_some_and(|p|(b..b+n).contains(&p)){
@@ -963,7 +1051,7 @@ impl Observation<'_> {
     // ne demande qu'un mot de contrôle après ces quatre types connus.
     pub(crate) fn decrire_pcie(&self,h:&Pont,f:&Fonction)
         -> Releve<natives::capacites::Inventaire> {
-        if let Some(e)=self.traces.refus_pci.get() {return Err(e);}
+        if let Some(e)=self.traces.veto_materiel() {return Err(e);}
         let vues=self.traces.etendues.borrow();
         let t=vues.as_deref().unwrap_or(&[]).iter()
             .find(|t|t.adresse==(f.segment,f.bus,f.devfn));
@@ -1000,6 +1088,7 @@ impl Observation<'_> {
         f: &Fonction,
         lire: impl FnOnce(&dyn Fn(usize) -> Option<u32>) -> Releve<T>,
     ) -> Releve<T> {
+        if let Some(m)=self.traces.veto_materiel(){return Err(m)}
         let page = h.plan.page(f.segment, f.bus, f.devfn)?;
         self.page_chipset(page, true, |va| {
             let d = |o: usize| {
@@ -1024,7 +1113,7 @@ impl Observation<'_> {
     pub(crate) fn obstacle_usb(&self,f:&Fonction,o:&crate::admission_a8::usb::Origine,
         unite:u64,v:&lecture::Capacites)->Releve<&'static str>{
         if self.traces.doute.get(){return Err("retrait incertain")}
-        if let Some(e)=self.traces.refus_pci.get(){return Err(e)}
+        if let Some(e)=self.traces.veto_materiel(){return Err(e)}
         if f.segment!=0 || f.bus!=0 || f.classe_pci()!=0x0c0330 ||
             (o.segment,o.bus,o.devfn,o.ident,o.classe_revision)!=(0,0,f.devfn,f.ident,f.classe) {
             return Err("xHCI | chemin non recoupe")
@@ -1060,6 +1149,7 @@ impl Observation<'_> {
     pub(crate) fn xhci(&self, pont: &Pont, f: &Fonction, o: &crate::admission_a8::usb::Origine)
         -> Releve<crate::admission_a8::registres_usb::Etat> {
         use crate::admission_a8::registres_usb;
+        if let Some(m)=self.traces.veto_materiel(){return Err(m)}
         let avant = o.etat_xhci.ok_or("BAR non normalise avant EBS")?;
         let bar = o.bar.ok_or("etendue BAR0 absente")?;
         if f.bus != 0 { return Err("fenetres de pont a revalider"); }
@@ -1161,6 +1251,7 @@ impl Observation<'_> {
         }
         self.verifier_dram(pont,mch,pont.famille.etendue_mch())?;
         self.exclure_pci(pont, (mch, pont.famille.etendue_mch()))?;
+        self.confirmer_lien(pont)?;
         let offsets = pont.famille.offsets();
         let mut relever = |passage:usize| -> Releve<([u64;7], [u64;3])> {
             let mut valeurs = [0;7];
@@ -1208,6 +1299,7 @@ impl Observation<'_> {
         }
         if lire_hote()? != hote { return Err("decodeurs voisins instables"); }
         self.verifier_pont(pont)?;
+        self.confirmer_lien(pont)?;
         Ok(d)
     }
 
@@ -1355,6 +1447,7 @@ impl Observation<'_> {
         if natif {
             self.traces.versions.borrow_mut().try_reserve(1).map_err(|_|"memoire VER")?;
         }
+        if natif {self.confirmer_lien(h)?;}
         let valeur = self.lire(p, false, |va| {
             let _temps=self.traces.temps.vtd.debut();
             if !natif {return unsafe { lecture::lire(va) }}

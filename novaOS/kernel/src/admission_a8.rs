@@ -85,7 +85,7 @@ fn completer_collecte(inv: &Capture, data: &mut Vec<u8>) -> Result<(), &'static 
             .unwrap_or("inventaire non etabli"),
     };
     let t = &inv.traces;
-    let veto = t.refus_pci.get().unwrap_or(veto);
+    let veto = t.veto_materiel().unwrap_or(veto);
     let vues = t.etendues.borrow();
     annexe_optique::ajouter(
         data,
@@ -112,7 +112,7 @@ fn completer_collecte(inv: &Capture, data: &mut Vec<u8>) -> Result<(), &'static 
                 for &(seg, p, _) in &s.drhd {
                     let verdict = if t.doute.get() {
                         Err("retrait incertain")
-                    } else if !veto.is_empty() {
+                    } else if !veto.is_empty() && !t.lecture_seule() {
                         Err(veto)
                     } else if seg != 0 {
                         Err("segment non admis")
@@ -169,6 +169,7 @@ fn completer_collecte(inv: &Capture, data: &mut Vec<u8>) -> Result<(), &'static 
                     )?;
                 }
             }
+            if t.lecture_seule() {a.lecture_cpu()?;}
             Ok(())
         },
     )
@@ -390,7 +391,7 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
                     if inv.origines.is_some() {inventaire_natif=Some(obs.recenser(h));}
                     #[cfg(feature = "novalogs-usb-natif")]
                     if let Ok((o,i)) = &usb {
-                        xhci = if let Some(m)=traces.refus_pci.get() {
+                        xhci = if let Some(m)=traces.veto_materiel() {
                             Err(m)
                         } else if traces.doute.get() {
                             Err("retrait incertain")
@@ -828,6 +829,7 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
             }
             if b.incertitudes!=0 {ligne(&format!("Indices DMA/IRQ incomplets ou discordants {}",b.incertitudes));}
         },
+        Some(Err(_)) if inv.traces.lecture_seule()=>ligne("Inventaire ECAM borne pour les seules lectures CPU"),
         Some(Err(e))=>ligne(&format!("ECAM natif refuse | {e}")),
         None=>{}
     }
@@ -920,7 +922,12 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
                 r.pos+4,r.constructeur().unwrap_or(0),x>>16&15,x>>20));
         }
         if r.fonction==0x139b10de && !r.dvsec() && r.definition==Some(0x02410001) {
-            ligne(&format!(" GM107 | lien +{:03x} non suivi | corps et miroir BAR0 non lus",r.entete>>20));
+            let suivant=(r.entete>>20) as u16;
+            let vues=inv.traces.etendues.borrow();
+            let mot=vues.as_deref().unwrap_or(&[]).iter().find(|e|e.adresse==(s,b,d))
+                .and_then(|e|e.unique(suivant));
+            let suite=mot.map_or_else(||"non etabli".into(),|x|format!("{x:08x}"));
+            ligne(&format!(" GM107 | lien PCIe +{suivant:03x} {suite} | corps et miroir BAR0 non lus"));
         }
         if let Some([ltr,ptr,lat])=r.dev_idle {
             ligne(&format!(" Intel CNVi DevIdle | +16c={ltr:08x} +170={ptr:08x} +174={lat:08x} | aucun acces cible"));
@@ -964,7 +971,16 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
             ligne(&format!("Serial IO PM {:08x} descripteurs 09 {:x?} | aucune cible suivie",v.pm.unwrap_or(0),v.veille));
         }
     }
-    if let Some(e)=inv.traces.refus_pci.get() {
+    if inv.traces.lecture_seule() {
+        if let Some(l)=inv.traces.limite.get() {
+            let [(a,b),(c,d)]=l.fenetres;
+            ligne(&format!("Lecture CPU seule | pont {:02x}:{:02x}.{} hors [{a:x},{b:x}) [{c:x},{d:x}) | veto DMA/IRQ et USB",
+                l.port.1,l.port.2>>3,l.port.2&7));
+        }
+    } else if let Some(e)=inv.traces.obstacle_lien.get().filter(|_|inv.traces.refus_pci.get().is_some()) {
+        ligne(e);
+    }
+    if let Some(e)=inv.traces.veto_materiel() {
         let vues=inv.traces.etendues.borrow();
         let toutes=vues.as_deref().unwrap_or(&[]);
         ligne(&format!("Admission PCI bloquee | {e} | collecte {}/{} fonctions",toutes.len(),inv.fonctions.len()));
@@ -1012,7 +1028,12 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
         .or(inv.traces.refus_pci.get())
         .or(inv.inventaire_natif.as_ref().and_then(|r|r.as_ref().err().copied()))
         .or(inv.decodeurs_natifs.err()).or(premier);
-    ligne(&format!("Premier obstacle | {}",obstacle.unwrap_or("aucun pour la lecture passive")));
+    if inv.traces.lecture_seule() {
+        ligne(&format!("Obstacle lecture DRHD | {}",inv.decodeurs_natifs.err().or(premier).unwrap_or("aucun")));
+        ligne(&format!("Activation interdite | {}",inv.traces.veto_materiel().unwrap_or("PCI non attribue")));
+    } else {
+        ligne(&format!("Premier obstacle | {}",obstacle.unwrap_or("aucun pour la lecture passive")));
+    }
     ligne("Pilotes actifs 0 | DMA non attribue");
 }
 
@@ -1101,6 +1122,7 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
             }
             let drhd = c.unites.as_ref().and_then(|u| u.affectations.get(*i)).ok_or("DRHD non resolue")?;
             afficher(&mut console, &format!("xHCI DRHD declaree {drhd:x}"));
+            if let Some(e)=c.traces.veto_materiel(){return Err(e);}
             let (_, regs) = c.registres.iter().find(|(p, _)| p == drhd).ok_or("DRHD non observee")?;
             let (_, regs) = regs.as_ref().map_err(|e| *e)?;
             if regs.gsts & (1 << 31) == 0 { return Err("traduction DMA inactive"); }
