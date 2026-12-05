@@ -30,16 +30,21 @@ impl<'a> Plan<'a> {
         largeur: usize,
         hauteur: usize,
     ) -> Result<Self, &'static str> {
+        Self::mesurer(source,brut,largeur,hauteur,||{})
+    }
+    pub fn mesurer(source:&'a [u8],brut:bool,largeur:usize,hauteur:usize,mut borne:impl FnMut())->Result<Self,&'static str>{
         if !(16..=MAX).contains(&source.len()) {
             return Err("taille collecte hors contrat");
         }
         let mut zip = Vec::new();
         if !brut {
             // Source bornée, fenêtre du mode Fastest 128 Kio. Aucun dictionnaire.
+            borne();
             let z = ruzstd::encoding::compress_to_vec(
                 source,
                 ruzstd::encoding::CompressionLevel::Fastest,
             );
+            borne();
             if !z.is_empty() && z.len() < source.len() {
                 zip = z;
             }

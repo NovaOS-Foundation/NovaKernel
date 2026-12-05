@@ -111,8 +111,28 @@ pub(crate) unsafe fn lire(base: usize) -> Result<Capacites, &'static str> {
 }
 
 pub(crate) fn observer(r32: impl Fn(usize) -> u32, r64: impl Fn(usize) -> u64) -> Result<Capacites, &'static str> {
-    let version = r32(0usize);
-    if version >> 4 != 1 && version >> 4 != 2 {
+    lire_commun(r32,r64,false, &mut None)
+}
+
+// Intel VT-d D51397-017 §11.4.1, compatibilité ascendante du préfixe.
+// Profil descriptif uniquement. Aucune extension du lecteur du courtier actif.
+// Deux lectures avant tout autre offset, même en cas de refus. Ne jamais
+// attribuer les capacités d'une unité voisine. RsvdZ et révisions inconnues
+// hors enveloppe restent bloquants.
+pub(crate) fn sonder(r32: impl Fn(usize)->u32, r64: impl Fn(usize)->u64,
+    brut: &mut Option<(u32,u32)>) -> Result<Capacites, &'static str> {
+    lire_commun(r32,r64,true,brut)
+}
+
+fn lire_commun(r32: impl Fn(usize)->u32, r64: impl Fn(usize)->u64,
+    passif:bool, brut:&mut Option<(u32,u32)>) -> Result<Capacites, &'static str> {
+    let version = r32(0);
+    if passif {
+        let seconde = r32(0);
+        *brut=Some((version,seconde));
+        if version != seconde {return Err("VER instable")}
+    }
+    if !matches!(version>>4,1|2) && !(passif && matches!(version,0x30|0x40|0x50|0x60)) {
         return Err("version VT-d non reconnue");
     }
     let gsts = r32(0x1cusize);

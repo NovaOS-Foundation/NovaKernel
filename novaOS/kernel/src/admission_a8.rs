@@ -12,6 +12,8 @@ use alloc::{format, vec::Vec};
 use core::arch::x86_64::__cpuid;
 #[path = "../../boot/preparation-a8/plan.rs"]
 mod plan;
+#[path = "../../boot/preparation-a8/perimetre.rs"]
+mod perimetre;
 #[path = "../../boot/preparation-a8/rapport.rs"]
 pub(crate) mod rapport;
 
@@ -122,6 +124,14 @@ fn completer_collecte(inv: &Capture, data: &mut Vec<u8>) -> Result<(), &'static 
                             .and_then(|(_, r)| r.as_ref().map_err(|e| *e))
                             .map(|(_, v)| (v.version, v.cap, v.ecap, v.gsts, v.fsts))
                     };
+                    let detail;
+                    let verdict=match (verdict,inv.version_brute(seg,p)) {
+                        (Err(e),Some((x,y)))=>{
+                            detail=format!("{e} | VER {x:08x}/{y:08x}");
+                            Err(detail.as_str())
+                        }
+                        (v,_)=>v,
+                    };
                     a.unite(seg, p, verdict)?;
                 }
             }
@@ -129,13 +139,23 @@ fn completer_collecte(inv: &Capture, data: &mut Vec<u8>) -> Result<(), &'static 
             #[cfg(feature = "novalogs-usb-natif")]
             match &inv.usb {
                 Err(e) => a.origine(None, e)?,
-                Ok((o, _)) => {
+                Ok((o, i)) => {
                     let rid =
                         (u32::from(o.segment) << 16) | (u32::from(o.bus) << 8) | u32::from(o.devfn);
                     let motif = match &inv.xhci {
                         Ok(v) => v.obstacle(),
                         Err(e) => *e,
                     };
+                    // Compléter le motif ASCII existant. Aucune adresse de
+                    // table héritée, aucune donnée temporelle variable.
+                    let detail;
+                    let motif=if let Some(v)=inv.unites.as_ref().and_then(|c|c.affectations.get(*i))
+                        .and_then(|p|inv.registres.iter().find(|x|x.0==*p))
+                        .and_then(|x|x.1.as_ref().ok()).map(|x|&x.1) {
+                        detail=format!("{motif} | RT {} mode {} IQ {:?} IR {:?} | LUN confirme {}",
+                            v.racine,v.mode_racine,v.file,v.interruptions,o.lun.is_some());
+                        detail.as_str()
+                    }else{motif};
                     a.origine(
                         Some((
                             rid,
@@ -188,6 +208,54 @@ pub(super) struct Capture {
     ticks_avant_apic: u64,
     ticks_capture: u64,
     cycles_capture: u64,
+}
+
+impl Capture {
+    // Diagnostic indépendant de la décision MMIO globale. Aucun appel au
+    // courtier et aucune consultation des tables héritées, même en succès.
+    fn perimetres(&self,mut ligne:impl FnMut(&str))->Result<(),&'static str>{
+        let c=self.unites.as_ref().ok_or("affectations DMAR absentes")?;
+        if self.traces.doute.get() || c.affectations.len()!=self.fonctions.len(){
+            return Err("retrait ou population incertain")
+        }
+        let vues=self.traces.etendues.borrow();
+        let vues=vues.as_deref().ok_or("vues PCI absentes")?;
+        let mut fs=Vec::new();
+        fs.try_reserve_exact(self.fonctions.len()).map_err(|_|"memoire perimetres")?;
+        for (i,f) in self.fonctions.iter().enumerate(){
+            let rid=(u32::from(f.segment)<<16)|u32::from(u16::from_be_bytes([f.bus,f.devfn]));
+            let v=vues.iter().find(|e|e.adresse==(f.segment,f.bus,f.devfn));
+            let commande=v.and_then(|e|e.unique(4)).map(|x|x as u16);
+            let acs=v.filter(|e|e.refus.is_none()).and_then(|e|e.acs(f.ident));
+            if rapport::natives::acs_separe(f.ident) {
+                match acs {
+                    Some((a,b))=>ligne(&format!("Pont {rid:08x} ACS DWORD +4/+8 CAP {a:04x} CTL {b:04x}")),
+                    None=>ligne(&format!("Pont {rid:08x} ACS DWORD +8 indetermine")),
+                }
+            }
+            fs.push(perimetre::Fonction{rid,unite:c.affectations[i],pont:f.pont,commande,acs,
+                opaque:v.is_none_or(|e|e.refus.is_some()),stockage:f.est_stockage(),
+                rmrr:c.reservations.iter().any(|(masque,_)|masque.contient(i))});
+        }
+        fs.sort_unstable_by_key(|f|f.rid);
+        for f in self.fonctions.iter().filter(|f|f.classe_pci()>>8==0x0200 || f.classe_pci()==0x0c0330) {
+            let rid=(u32::from(f.segment)<<16)|u32::from(u16::from_be_bytes([f.bus,f.devfn]));
+            let cible=fs.iter().find(|x|x.rid==rid).ok_or("cible absente")?;
+            // Aucune preuve de coupe physique ni inventaire exhaustif
+            // des alias. Conserver tous les chemins possibles.
+            let p=perimetre::analyser(&fs,rid,&[],&[])?;
+            ligne(&format!("RID {rid:08x} DRHD {:x} partage {} dont stockage {} | cible BME {:?} RMRR {} amont {:x?}",
+                cible.unite,p.meme_unite,p.stockage_unite,cible.commande.map(|x|x>>2&1),cible.rmrr,p.amont));
+            ligne(&format!(" Perimetre prudent {} | opaques {} BME actifs/? {} RID RMRR {} | alias/P2P non clos | DMA/IRQ interdits",
+                p.membres.len(),p.opaques,p.actifs_ou_inconnus,p.reserves));
+        }
+        Ok(())
+    }
+
+    fn version_brute(&self,seg:u16,p:u64)->Option<(u32,u32)> {
+        if seg!=0{return None}
+        self.traces.versions.borrow().iter().find(|v|v.0==p).map(|&(_,a,b)|(a,b))
+    }
 }
 
 // Le mappeur firmware temporaire est exclusivement utilisable sur le BSP.
@@ -294,6 +362,8 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
     });
     #[cfg(feature = "novalogs-usb-natif")]
     let mut xhci = Err("ECAM ou DMAR indisponible");
+    #[cfg(feature = "novalogs-usb-natif")]
+    let mut prevol_usb=false;
     let carte = if unites.is_some() || cfg!(feature = "novalogs-diagnostic-q35") {
         boot::carte_mmio_a8()
     } else { Err("DMAR indisponible") };
@@ -325,6 +395,7 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
                         } else if traces.doute.get() {
                             Err("retrait incertain")
                         } else if inv.diagnostic.is_some_and(|d|d.etape==0 && d.detail&48!=0) {
+                            prevol_usb=true;
                             Err("exclusions natives sans droit xHCI")
                         } else {
                             // Une attribution chipset ne vaut jamais pour l'observation USB.
@@ -353,17 +424,29 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
                     .any(|(f,&a)|a==p && f.classe_pci()>>8==0x0200);
                 for &p in c.unites.iter().filter(|&&p|reseau(p))
                     .chain(c.unites.iter().filter(|&&p|!reseau(p))) {
-                    let lire = || {
-                        let desc = structures.as_ref().ok_or("declarations DRHD manquantes")?;
-                        obs.drhd_portees(p, pont.as_ref().ok(), decodeurs?, |p| {
-                            let (_, _, defaut) = desc.drhd.iter().find(|&&(seg, b, _)| seg == 0 && b == p)
-                                .ok_or("DRHD non attribuee au segment zero")?;
-                            let portee = desc.directes.iter().find(|x| x.0 == p)
-                                .map(|&(_, genre, dev, f)| (genre, dev, f));
-                            Ok(rapport::decodeurs::portee(*defaut, portee))
-                        })
-                    };
-                    registres.push((p, lire()));
+                    registres.push((p, Err("unite non examinee")));
+                }
+                obs.lot_drhd(pont.as_ref().ok(),decodeurs,&mut registres,|p|{
+                    let desc=structures.as_ref().ok_or("declarations DRHD manquantes")?;
+                    let (_,_,defaut)=desc.drhd.iter().find(|&&(seg,b,_)|seg==0 && b==p)
+                        .ok_or("DRHD non attribuee au segment zero")?;
+                    let portee=desc.directes.iter().find(|x|x.0==p)
+                        .map(|&(_,genre,dev,f)|(genre,dev,f));
+                    Ok(rapport::decodeurs::portee(*defaut,portee))
+                });
+                #[cfg(feature="novalogs-usb-natif")]
+                if prevol_usb {
+                    // Le chemin natif reste fermé. Localiser la première
+                    // dépendance accessible pour le seul contrôleur amorcé.
+                    if let Ok((o,i))=&usb {
+                        let diagnostic=||{
+                            let p=*c.affectations.get(*i).ok_or("xHCI | RID sans DRHD")?;
+                            let (_,v)=registres.iter().find(|x|x.0==p).ok_or("xHCI | DRHD absente")?
+                                .1.as_ref().map_err(|e|*e)?;
+                            obs.obstacle_usb(&inv.fonctions[*i],o,p,v)
+                        };
+                        xhci=Err(diagnostic().unwrap_or_else(|e|e));
+                    }
                 }
                 #[cfg(any(feature="photo-decodeurs",feature="novalogs-diagnostic-q35"))]
                 { cartes_detail=collecte_pi::copier(&obs,&photo); }
@@ -759,6 +842,9 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
     ligne(&format!("Carte EFI {cartes} | exclusions HPET/APIC {} | RMRR {}",inv.exclusions_acpi,
         inv.structures.as_ref().map_or_else(||"?".into(),|s|format!("{}",s.rmrr))));
     if let Some((motif,pos))=inv.refus { ligne(&format!("Resolution DMAR refusee {motif:?} {pos:?}")); }
+    if let Err(e)=inv.perimetres(&mut ligne){ligne(&format!("Perimetres indetermines | {e}"))}
+    #[cfg(feature="novalogs-usb-natif")]
+    if let Err(e)=inv.xhci {ligne(&format!("Prevol USB | {e} | aucun transfert"));}
     let mut premier=None;
     if let Some(s)=&inv.structures {
         let reseau=|p:u64|inv.unites.as_ref().is_some_and(|c|inv.fonctions.iter().zip(&c.affectations)
@@ -771,10 +857,20 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
             let r=if seg!=0 {Err("segment non admis")} else {inv.registres.iter().find(|(b,_)|*b==p)
                 .map_or(Err("couverture DMAR non resolue"),|(_,r)|r.as_ref().map(|_|()).map_err(|&e|e))};
             if let Err(e)=r {premier.get_or_insert(e);}
-            ligne(&inv.photo.unite(p,role,r));
+            let verdict=inv.photo.unite(p,role,r);
+            if inv.version_brute(seg,p).is_some() && r.is_err(){
+                ligne(&verdict.replace("exclusions non validees","lecture tentee"));
+            }else{ligne(&verdict)}
+            if let (Err(_),Some((a,b)))=(r,inv.version_brute(seg,p)){
+                ligne(&format!(" VER brut {a:08x}/{b:08x} | majeur {} mineur {} | refus maintenu",a>>4&15,a&15));
+            }
             if let Some((_,Ok((_,v))))=inv.registres.iter().find(|(b,_)|seg==0 && *b==p) {
                 ligne(&format!(" VER {:x} CAP {:016x} ECAP {:016x} GSTS {:08x} FSTS {:08x}",v.version,v.cap,v.ecap,v.gsts,v.fsts));
                 ligne(&format!(" RTADDR present {} mode {} | IQA {:?} IRTA {:?} (presence)",v.racine,v.mode_racine,v.file,v.interruptions));
+                if reseau(p) {
+                    ligne(&format!(" TES {} RTPS {} QIES {} IRES {} | capacites QI {} IR {} EIM {} | transfert non prouve",
+                        v.gsts>>31,v.gsts>>30&1,v.gsts>>26&1,v.gsts>>25&1,v.ecap>>1&1,v.ecap>>3&1,v.ecap>>4&1));
+                }
             }
         }
     }
@@ -1075,7 +1171,7 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
     let debut_photo = console.as_ref().map(|c|c.position_ligne());
     #[cfg(feature="photo-decodeurs")]
     {
-        if let Ok(inv)=&capture { photographie(inv, |s|afficher(&mut console,s)); }
+        if let Ok(inv)=&capture { inv.traces.temps.lignes(cal[11],|s|afficher(&mut console,s)); photographie(inv, |s|afficher(&mut console,s)); }
         afficher(&mut console,&format!("Mode {mode} | lot COLLECTE"));
     }
     let ok = "VERDICT PASSIF OK | arret local | A8 ferme";
@@ -1085,7 +1181,7 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
     #[cfg(feature="collecte-pci")]
     let optique = if let (false,Some(c),Some(collecte))=(enregistre,&mut console,collecte) {
         crate::smp_stage!(Optical);
-        match collecte.and_then(|data| c.exporter_qr(&data,qr_brut)) {
+        match collecte.and_then(|data| c.exporter_qr(&data,qr_brut,cal[11])) {
             Ok(()) => {
                 hal::log(format_args!("A8 Collecte PCI QR terminee"));
                 true

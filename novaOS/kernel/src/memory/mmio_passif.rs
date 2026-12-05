@@ -39,6 +39,26 @@ pub(crate) struct Etendue {
     pub rcrb: alloc::vec::Vec<u64>,
 }
 impl Etendue {
+    pub(crate) fn unique(&self,o:u16)->Option<u32>{
+        let mut mots=self.mots.iter().filter(|m|m.0==o);
+        let x=mots.next()?.1;
+        (mots.next().is_none() && x!=u32::MAX).then_some(x)
+    }
+    pub(crate) fn acs(&self,id:u32)->Option<(u16,u16)>{
+        if self.refus.is_some(){return None}
+        let mut p=256;
+        for _ in 0..960 { // Nombre normatif de DWORD étendus
+            if p<256 || p>4092 || p%4!=0 {return None}
+            let h=self.unique(p)?;
+            if h&0xfffff==0x1000d {
+                let cap=self.unique(p+4)?;
+                let mot=if natives::acs_separe(id){natives::joindre_acs(cap,self.unique(p+8)?)?}else{cap};
+                return Some((mot as u16,(mot>>16) as u16))
+            }
+            p=(h>>20) as u16;
+        }
+        None
+    }
     pub fn mot(&self,o:u16)->Option<u32>{
         self.mots.iter().find(|m|m.0==o).map(|m|m.1)
     }
@@ -57,8 +77,12 @@ impl Etendue {
         Ok(())
     }
 }
+#[path="temps_passif.rs"]
+pub(crate) mod temps;
 #[derive(Default)]
 pub(crate) struct Traces {
+    pub temps:temps::Mesures,
+    pub versions:core::cell::RefCell<alloc::vec::Vec<(u64,u32,u32)>>,
     pub efi: core::cell::Cell<Option<Constat>>,
     pub pi: core::cell::Cell<Option<Constat>>,
     pub pci:core::cell::Cell<Option<(u16,u8,u8,Option<(usize,u32)>)>>,
@@ -402,6 +426,7 @@ impl Observation<'_> {
     }
 
     fn verifier_page(&self, p: u64, configuration: bool, bar_normalise: Option<(u64,u64)>, gcd_usb: Option<(u64,u64)>, drhd:Option<(u64,u64)>) -> Releve<()> {
+        let _temps=self.traces.temps.exclusions.debut();
         let fin = p.checked_add(PAGE).ok_or("fin de page")?;
         if self.ressources.is_some_and(|r| r.conflit_fixe(p,fin)) {
             return Err("exclusion fixe PCI");
@@ -494,6 +519,7 @@ impl Observation<'_> {
             let Ok(uc) = paging::device_cache() else {
                 return Ok(Err("UC CPU indisponible"));
             };
+            let alias=self.traces.temps.alias.debut();
             if p > PHYS_MASK
                 || p % PAGE != 0
                 || crate::smp::ONLINE.load(core::sync::atomic::Ordering::Acquire) != 1
@@ -501,16 +527,21 @@ impl Observation<'_> {
             {
                 return Ok(Err("alias CPU present ou indetermine"));
             }
+            drop(alias);
+            let pose=self.traces.temps.pose.debut();
             let leaf = paging::leaf(p, Access::ReadOnly, uc);
             if self.traces.doute.get(){return Ok(Err("retrait precedent incertain"))}
             self.traces.doute.set(true);
             m.space.insert(&mut m.frames, SCRATCH, leaf)?;
             paging::publish();
             paging::invalidate(SCRATCH);
-            let valeur = match m.space.descriptor(&m.frames, SCRATCH) {
+            let descriptor=m.space.descriptor(&m.frames, SCRATCH);
+            drop(pose);
+            let valeur = match descriptor {
                 Ok(reel) if paging::matches(reel, leaf) => lecture(SCRATCH as usize),
                 _ => Err("permissions du mapping temporaire"),
             };
+            let _retrait=self.traces.temps.retrait.debut();
             if m.space.remove(&mut m.frames, SCRATCH)? != p
                 || !matches!(m.space.descriptor(&m.frames, SCRATCH), Err(Error::Missing))
             {
@@ -565,6 +596,7 @@ impl Observation<'_> {
         // Une seconde passe réussie ne réhabilite jamais un inventaire qui
         // a déjà divergé pendant cette observation.
         if let Some(e)=self.traces.refus_pci.get() {return Err(e)}
+        let _temps=self.traces.temps.pci.debut();
         let r=self.parcourir(h);
         if let Err(e)=r {self.traces.refus_pci.set(Some(e));}
         r
@@ -939,7 +971,17 @@ impl Observation<'_> {
         self.config(h,f,|lire| {
             let controle=core::cell::Cell::new(None);
             natives::capacites::lire(&|p| {
-                if controle.take()==Some(p) {return lire(p);}
+                if controle.take()==Some(p) {
+                    let cap=lire(p)?;
+                    if natives::acs_separe(f.ident) && t?.mot((p-4) as u16)? as u16==13 {
+                        // Aucune lecture à +8 sans le relevé natif complet.
+                        let v=t?;
+                        let ctl=v.mot((p+4) as u16)?;
+                        if v.mot(p as u16)!=Some(cap) || lire(p+4)?!=ctl {return None}
+                        return natives::joindre_acs(cap,ctl)
+                    }
+                    return Some(cap)
+                }
                 let attendu=match t {Some(t)=>Some(t.mot(p as u16)?),None=>None};
                 let mot=lire(p)?;
                 if attendu.is_some_and(|x|x!=mot) {return None;}
@@ -973,6 +1015,45 @@ impl Observation<'_> {
             }
             Ok(res)
         })
+    }
+
+    // Prévol sur les faits du même démarrage. Aucun déréférencement du
+    // BAR, de RTADDR ou des structures USB. Même le dernier résultat est
+    // un obstacle, sans conversion en jeton de lecture ni en autorisation.
+    #[cfg(feature = "novalogs-usb-natif")]
+    pub(crate) fn obstacle_usb(&self,f:&Fonction,o:&crate::admission_a8::usb::Origine,
+        unite:u64,v:&lecture::Capacites)->Releve<&'static str>{
+        if self.traces.doute.get(){return Err("retrait incertain")}
+        if let Some(e)=self.traces.refus_pci.get(){return Err(e)}
+        if f.segment!=0 || f.bus!=0 || f.classe_pci()!=0x0c0330 ||
+            (o.segment,o.bus,o.devfn,o.ident,o.classe_revision)!=(0,0,f.devfn,f.ident,f.classe) {
+            return Err("xHCI | chemin non recoupe")
+        }
+        let bar=o.bar.ok_or("xHCI | BAR0 EFI absent")?;
+        let a=(0,0,f.devfn);
+        let t=self.traces.etendues.borrow();
+        let e=t.as_deref().unwrap_or(&[]).iter().find(|x|x.adresse==a && x.refus.is_none())
+            .ok_or("xHCI | fonction non corroboree")?;
+        let base=crate::admission_a8::registres_usb::bar_vif(&|off|e.unique(off as u16),bar)?;
+        self.natif.ok_or("xHCI | titres absents")?.bar_usb(a,base,bar.2)?;
+        let fin=base.checked_add(bar.2).ok_or("xHCI | fin BAR0")?;
+        self.exclure_rcrb((base,bar.2))?;
+        if !self.unites.unites.contains(&unite) || self.unites.unites.iter().any(|&p|base<=p && p<fin) {
+            return Err("xHCI | conflit DRHD")
+        }
+        let r=self.ressources.ok_or("xHCI | ressources absentes")?;
+        if !r.pi_complet {return Err("xHCI | PI incomplet")}
+        r.verifier_faits()?;
+        if !matches!(o.gcd,29|31) || o.producteur!=Some((base,bar.2)) {
+            return Err("xHCI | proprietaire PI exact du BAR0 non recoupe")
+        }
+        self.verifier_page(base,false,Some((base,bar.2)),o.producteur,None)?;
+        lecture::description_efi(self.carte,self.pas,base)?;
+        if o.etat_xhci.is_none(){return Err("xHCI | etat EFI inconnu")}
+        if v.racine || v.gsts & 0xc7000000!=0 {
+            return Ok("xHCI | contexte DRHD herite sans transfert prouve")
+        }
+        Ok("xHCI | exclusion integrale, arret et provenance continue non prouves")
     }
 
     #[cfg(feature = "novalogs-usb-natif")]
@@ -1190,8 +1271,35 @@ impl Observation<'_> {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn drhd_portees(&self, p:u64, pont:Option<&Pont>, decodeurs:Decodeurs,
         role:impl Fn(u64)->Releve<Portee>) -> Releve<(&'static str,lecture::Capacites)> {
+        self.encadree(p,pont,decodeurs,&role,&mut None)
+    }
+
+    /// Dans cette boucle exclusivement BSP, le recensement complet de
+    /// sortie de A peut aussi encadrer l'entrée de B. Même pont, mêmes
+    /// titres, même carte et aucune autre lecture matérielle intermédiaire.
+    /// La résolution de portée consulte seulement les déclarations copiées.
+    /// Ne jamais conserver cette frontière entre deux lots.
+    pub(crate) fn lot_drhd(&self,pont:Option<&Pont>,d:Releve<Decodeurs>,
+        lot:&mut [(u64,Releve<(&'static str,lecture::Capacites)>)],
+        role:impl Fn(u64)->Releve<Portee>) {
+        let mut frontiere=None;
+        for (p,v) in lot.iter_mut() {
+            *v=d.and_then(|d|self.encadree(*p,pont,d,&role,&mut frontiere));
+            if v.is_err(){frontiere=None}
+        }
+        if let Some(e)=self.traces.refus_pci.get().or(self.traces.doute.get().then_some("retrait incertain")) {
+            for (_,v) in lot {if v.is_ok(){*v=Err(e)}}
+        }
+    }
+
+    fn encadree(&self,p:u64,pont:Option<&Pont>,decodeurs:Decodeurs,
+        role:&impl Fn(u64)->Releve<Portee>,frontiere:&mut Option<usize>)
+        ->Releve<(&'static str,lecture::Capacites)> {
+        let precedente=frontiere.take();
+        let _temps=self.traces.temps.attribution.debut();
         let portee=role(p)?;
         if let Some(e)=self.traces.refus_pci.get() {return Err(e);}
         if self.traces.doute.get() {return Err("retrait precedent incertain");}
@@ -1218,7 +1326,7 @@ impl Observation<'_> {
         };
         let source = source?;
         let natif=self.natif.is_some() && h.famille!=Famille::Q35 && decodeurs.contient(p);
-        let titre=if natif {self.enveloppe_drhd(p,decodeurs,&role)?} else {(p,PAGE)};
+        let titre=if natif {self.enveloppe_drhd(p,decodeurs,role)?} else {(p,PAGE)};
         self.verifier_page(p,false,None,None,Some(titre))?;
         let efi=if let Some((nom,_))=self.titre(p,false,true).filter(|_|natif) {
             self.efi_native(p,nom,titre,natives::Nature::Vtd)?
@@ -1234,12 +1342,36 @@ impl Observation<'_> {
             if let Some(registre)=self.natif {registre.exclure(p,PAGE)?;}
             else {self.verifier_pairs(h,(p,PAGE))?;}
         }
-        if self.decodeurs_vtd(h)? != decodeurs { return Err("decodeur change avant lecture"); }
+        let commun=natif && precedente.is_some_and(|n|n!=usize::MAX && n==self.traces.retraits.get());
+        if !commun && self.decodeurs_vtd(h)? != decodeurs {
+            self.traces.refus_pci.set(Some("decodeur change avant lecture"));
+            return Err("decodeur change avant lecture");
+        }
         if natif {self.exclure_rcrb((p,PAGE))?;}
         self.verifier_dram(h,p,PAGE)?;
-        let valeur = self.lire(p, false, |va| unsafe { lecture::lire(va) })?;
-        self.verifier_dram(h,p,PAGE)?;
-        if self.decodeurs_vtd(h)? != decodeurs { return Err("decodeur change apres lecture"); }
+        // Réserver hors verrou du mappeur. La paire brute reste descriptive
+        // même si le retrait ou le rapprochement final échoue.
+        let mut brut=None;
+        if natif {
+            self.traces.versions.borrow_mut().try_reserve(1).map_err(|_|"memoire VER")?;
+        }
+        let valeur = self.lire(p, false, |va| {
+            let _temps=self.traces.temps.vtd.debut();
+            if !natif {return unsafe { lecture::lire(va) }}
+            // Mêmes offsets alignés de la seule page attribuée RO/NX/UC.
+            lecture::sonder(|o|unsafe{((va+o) as *const u32).read_volatile()},
+                |o|unsafe{((va+o) as *const u64).read_volatile()},&mut brut)
+        });
+        if let Some((a,b))=brut {self.traces.versions.borrow_mut().push((p,a,b));}
+        if self.traces.doute.get(){return Err("retrait incertain")}
+        let apres=self.verifier_dram(h,p,PAGE).and_then(|_|self.decodeurs_vtd(h));
+        if apres!=Ok(decodeurs) {
+            let e=apres.err().unwrap_or("decodeur change apres lecture");
+            self.traces.refus_pci.set(Some(e));
+            return Err(e);
+        }
+        let valeur=valeur?;
+        if natif {*frontiere=Some(self.traces.retraits.get());}
         if decodeurs.contient(p) && self.natif.is_none() { self.verifier_pairs(h, (p, PAGE))?; }
         Ok((source, valeur))
     }

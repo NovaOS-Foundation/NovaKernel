@@ -208,23 +208,33 @@ mod optique;
 impl Rapport {
     /// La planche remplace la synthèse uniquement dans l'entrée optique.
     /// Garder les codes visibles au parcage, sans clavier ni minuterie.
-    pub(crate) fn exporter_qr(&mut self, data: &[u8], brut: bool) -> Result<(), &'static str> {
+    pub(crate) fn exporter_qr(&mut self, data: &[u8], brut: bool,hz:u64) -> Result<(), &'static str> {
         use alloc::format;
         let (w,h)=(self.screen.width,self.screen.height);
         let hauteur=h.saturating_sub(2*self.police.ligne());
         let pile=crate::sched::check_optical_stack();
-        let plan=optique::Plan::nouveau(data,brut,w,hauteur)?;
+        use crate::memory::firmware::mmio::temps::{tic,us};
+        let mut bornes=(0,0);
+        let plan=optique::Plan::mesurer(data,brut,w,hauteur,||bornes=(bornes.1,tic()))?;
         let noir=self.screen.rgb(0,0,0);
         let blanc=self.screen.rgb(255,255,255);
         let x=(w-plan.colonnes*plan.cote)/2;
         let y=(hauteur-plan.total.div_ceil(plan.colonnes)*plan.cote)/2;
+        let debut=tic();
         self.screen.fill(0,0,w,h,blanc);
         if let Err(e)=plan.dessiner(|a,b,p|self.screen.fill(x+a,y+b,p,p,noir)){
             self.recomposer();
             return Err(e);
         }
+        let temps=format!("Zstd {} us | rendu {} us",
+            us(bornes.1.checked_sub(bornes.0).unwrap_or(u64::MAX),hz),
+            us(tic().checked_sub(debut).unwrap_or(u64::MAX),hz));
+        crate::hal::log(format_args!("NVCHRONO {temps}"));
         let codec=if plan.compresse(){"Zstd"}else{"brut"};
         let titre=format!("NovaOS QR fixes | {codec} {} -> {} octets | {} codes a photographier",data.len(),plan.flux().len(),plan.total);
+        let complet=format!("{titre} | {temps}");
+        let court=format!("NovaOS {codec} {} QR | {temps}",plan.total);
+        let titre=if complet.len()<=self.surface().2 {complet} else if court.len()<=self.surface().2 {court} else {titre};
         dessiner(&mut self.screen,&titre,hauteur,self.police,noir);
         if crate::sched::check_optical_stack()!=pile {return Err("pile optique modifiee");}
         crate::hal::log(format_args!("NVPILE {pile} temoin intact"));
