@@ -32,6 +32,9 @@ pub(crate) struct Constat {
 pub(crate) struct Etendue {
     pub adresse: natives::Adresse,
     pub canaux: [Option<natives::canaux::Resume>;2],
+    pub dpc: Option<natives::extensions::Dpc>,
+    pub refus: Option<&'static str>,
+    pub detail: Option<natives::Detail>,
     pub mots: alloc::vec::Vec<(u16,u32)>,
     pub rcrb: alloc::vec::Vec<u64>,
 }
@@ -60,6 +63,8 @@ pub(crate) struct Traces {
     pub pi: core::cell::Cell<Option<Constat>>,
     pub pci:core::cell::Cell<Option<(u16,u8,u8,Option<(usize,u32)>)>>,
     pub refus_pci:core::cell::Cell<Option<&'static str>>,
+    pub arret:core::cell::Cell<Option<&'static str>>,
+    pub interruption:core::cell::Cell<Option<natives::Adresse>>,
     pub bar:core::cell::Cell<Option<natives::Detail>>,
     pub barres:core::cell::RefCell<Option<alloc::vec::Vec<natives::bar::Constat>>>,
     pub changement:core::cell::Cell<Option<natives::bar::Constat>>,
@@ -483,55 +488,101 @@ impl Observation<'_> {
         let tampon=core::cell::RefCell::new(tampon);
         let mut capacite=None;
         let detail = core::cell::Cell::new(None);
-        let bilan = natives::explorer_plan_detail(
+        let mut premier=None;
+        let mut divergences=0;
+        let mut bus_verifie=None;
+        let mut en_cours=None;
+        let mut mf=false;
+        let mut zero_refuse=false;
+        let bilan = natives::collecter_plan(
             &[(0, 0, h.plan.couverture(0).2)],
             &h.plan,
-            registre,
             self.fonctions,
-            |(seg, bus, devfn), p| {
+            |a @ (seg, bus, devfn), p| {
+                en_cours=Some(a);
+                if devfn&7==0 {mf=false;zero_refuse=false;}
+                detail.set(None);
+                let f=self.fonctions.iter().find(|f|(f.segment,f.bus,f.devfn)==a);
+                // Après un veto local, vérifier de nouveau le décodeur
+                // et le chemin des ponts avant de changer de bus. Le retrait
+                // et les exclusions restent obligatoires sur chaque page.
+                if premier.is_some() && bus_verifie!=Some(bus) {
+                    self.route_independante(h,bus,&etendues)?;
+                    bus_verifie=Some(bus);
+                }
                 let dernier = core::cell::Cell::new(None);
                 let tete=core::cell::Cell::new(None);
                 let suivant=core::cell::Cell::new(256);
                 let vf=core::cell::Cell::new(None);
                 let profil=core::cell::Cell::new(None);
+                let dpc=core::cell::Cell::new(None);
                 let tronque=core::cell::Cell::new(false);
-                let resultat = self.page_chipset(p, true, |va| {
-                    natives::observer_profils(
-                        |o| {
+                tampon.borrow_mut().clear();
+                let lecture = self.page_chipset(p, true, |va| {
+                    let lire=|o:usize| {
                             if o > 4092 || o % 4 != 0 {
                                 return u32::MAX;
                             }
                             unsafe { ((va + o) as *const u32).read_volatile() }
-                        },
-                        |o, v| {
+                    };
+                    let avant=f.map(|f|natives::Route::lire(f,lire)).transpose()?;
+                    // Enregistrer les seules lectures autorisées par le lecteur.
+                    // Garder aussi un second échantillon divergent. Ne jamais
+                    // sonder un trou pour compléter la photographie.
+                    let relever=|o:usize| {
+                        let v=lire(o);
+                        let mut t=tampon.borrow_mut();
+                        if !t.contains(&(o as u16,v)) {
+                            if t.len()==t.capacity() {tronque.set(true)} else {t.push((o as u16,v));}
+                        }
+                        v
+                    };
+                    let vue=natives::observer_dpc(relever,|o, v| {
                             dernier.set(Some((o, v)));
-                            if o==0 {suivant.set(256); tete.set(None);tampon.borrow_mut().clear();}
-                            if o>=256 {
-                                let mut t=tampon.borrow_mut();
-                                if t.len()==t.capacity() {tronque.set(true)} else {t.push((o as u16,v));}
-                            }
+                            if o==0 {suivant.set(256); tete.set(None);}
                             if o>=256 && o==suivant.get() {
                                 tete.set(Some((o,v)));
                                 suivant.set((v>>20) as usize);
                             }
                         },
-                        Some(self.fonctions.iter().find(|f| (f.segment,f.bus,f.devfn)==(seg,bus,devfn))),
-                        &detail,Some(((seg,bus,devfn),registre)),&vf,&profil,
-                    )
+                        Some(f),&detail,Some((a,registre)),&vf,&profil,&dpc,
+                    );
+                    if avant!=f.map(|f|natives::Route::lire(f,lire)).transpose()? {
+                        return Err("route ECAM instable");
+                    }
+                    // Distinguer une erreur de lecture locale du résultat
+                    // du mappeur. Une erreur externe interdit toute poursuite.
+                    Ok((avant,vue))
                 });
                 position = Some((seg, bus, devfn, dernier.get()));
                 capacite=tete.get();
+                let (route,mut resultat)=lecture?;
+                if let Ok(Some(v))=&resultat {
+                    let variante=if zero_refuse && v.canaux.iter().any(Option::is_some) {
+                        Err("VC | fonction zero refusee")
+                    } else {natives::variante_vc(devfn,v,&mut mf)};
+                    match variante.and_then(|_|natives::corroborer(registre,self.fonctions,a,v,&detail)) {
+                        Ok(incertain)=>divergences+=usize::from(incertain),
+                        Err(e)=>resultat=Err(e),
+                    }
+                }
                 if tronque.get() {return Err("releve PCIe incomplet");}
                 let lus=tampon.borrow();
-                if !lus.is_empty() && dernier.get().is_some() {
+                if f.is_some() {
                     let mut mots=alloc::vec::Vec::new();
                     mots.try_reserve_exact(lus.len()).map_err(|_|"memoire mots PCIe")?;
                     mots.extend_from_slice(&lus);
-                    let mut e=Etendue{adresse:(seg,bus,devfn),canaux:[None;2],mots,rcrb:alloc::vec::Vec::new()};
+                    let mut e=Etendue{adresse:(seg,bus,devfn),canaux:[None;2],dpc:dpc.get(),refus:resultat.as_ref().err().copied(),detail:detail.get(),mots,rcrb:alloc::vec::Vec::new()};
                     if let Ok(Some(v))=&resultat {
                         e.canaux=v.canaux;
                         if let Some((p,n))=v.declaration {
-                            e.liens(p,n,apertures::ecam_decode(h.regs.0).ok_or("PCIEXBAR perdu")?,registre)?;
+                            // Un conflit touchant ECAM demeure fatal au parcours.
+                            if let Err(m)=e.liens(p,n,apertures::ecam_decode(h.regs.0).ok_or("PCIEXBAR perdu")?,registre) {
+                                e.refus=Some(m);
+                                etendues.try_reserve(1).map_err(|_|"memoire suivi PCIe")?;
+                                etendues.push(e);
+                                return Err(m);
+                            }
                         }
                     }
                     etendues.try_reserve(1).map_err(|_|"memoire suivi PCIe")?;
@@ -544,7 +595,7 @@ impl Observation<'_> {
                 }
                 if let Some(r)=profil.get() {
                     let vue=((seg,bus,devfn),r);
-                    if resultat.is_err() {self.traces.profil_refus.set(Some(vue));}
+                    if resultat.is_err() {if premier.is_none(){self.traces.profil_refus.set(Some(vue));}}
                     else {
                         profils.try_reserve(1).map_err(|_|"memoire suivi VSEC")?;
                         profils.push(vue);
@@ -552,16 +603,44 @@ impl Observation<'_> {
                 }
                 if let Some(r)=vf.get() {
                     let vue=((seg,bus,devfn),r);
-                    if resultat.is_err() {self.traces.vf_refus.set(Some(vue));}
+                    if resultat.is_err() {if premier.is_none(){self.traces.vf_refus.set(Some(vue));}}
                     else {
                         inventaire.try_reserve(1).map_err(|_|"memoire suivi VF")?;
                         inventaire.push(vue);
                     }
                 }
-                resultat
+                match (route,resultat) {
+                    (_,Ok(Some(v)))=>Ok(Some(natives::Passage::Complet(v))),
+                    (None,Ok(None))=>Ok(None),
+                    (Some(route),Err(e)) if a!=(0,0,0)=>{
+                        if devfn&7==0 {zero_refuse=true;mf=false;}
+                        premier.get_or_insert((position,capacite,detail.get(),e));
+                        let f=f.ok_or("fonction sans reference")?;
+                        self.verifier_pont(h)?;
+                        self.page_chipset(p,true,|va|{
+                            let lire=|o:usize|unsafe{((va+o) as *const u32).read_volatile()};
+                            if natives::Route::lire(f,lire)?!=route {return Err("route modifiee apres refus");}
+                            natives::independance(f,registre,lire)?;
+                            if natives::Route::lire(f,lire)?!=route {return Err("route perdue apres refus");}
+                            Ok(())
+                        })?;
+                        bus_verifie=None;
+                        Ok(Some(route.ecarter(e)))
+                    }
+                    (_,Err(e))=>Err(e),
+                    _=>Err("fonction attendue disparue"),
+                }
             },
-            &detail,
         );
+        let bilan=bilan.unwrap_or_else(|e| {
+            self.traces.arret.set(Some(e));
+            self.traces.interruption.set(en_cours);
+            Err(e)
+        });
+        let bilan=if let Some((a,c,d,motif))=premier {
+            position=a; capacite=c; detail.set(d);
+            Err(motif)
+        } else {bilan};
         // Le rapprochement du BAR ou du pont peut aussi refuser après
         // la lecture de la page. Garder la dernière position, sans lui
         // attribuer la cause si la population entière est incomplète.
@@ -584,7 +663,8 @@ impl Observation<'_> {
                 self.traces.vf.replace(Some(core::mem::take(&mut inventaire)));
             }
         }
-        let bilan = bilan?;
+        let mut bilan = bilan?;
+        bilan.incertitudes+=divergences;
         self.verifier_pont(h)?;
         // Comparer aussi les passages successifs avant toute autre
         // aperture. La disparition d'une capacité est un changement.
@@ -614,6 +694,41 @@ impl Observation<'_> {
             if *v!=etendues {return Err("chaine, registres ou table PCIe modifies entre inventaires");}
         } else {*precedentes=Some(etendues);}
         Ok(bilan)
+    }
+
+    // Seulement après un échec de contenu. La file de découverte a déjà
+    // exclu les fenêtres concurrentes et interdit toute descente derrière
+    // un pont écarté. Revalider du haut vers le bas les liens conventionnels
+    // (dont le contrôle ARI) des seuls ascendants déjà observés.
+    fn route_independante(&self,h:&Pont,bus:u8,vues:&[Etendue])->Releve<()> {
+        self.verifier_pont(h)?;
+        let mut chaine=alloc::vec::Vec::new();
+        let mut b=bus;
+        while b!=0 {
+            let mut candidats=self.fonctions.iter().filter(|f|f.segment==0 &&
+                f.pont.is_some_and(|(x,fin)|x==b && bus<=fin));
+            let f=candidats.next().ok_or("pont independant absent")?;
+            if candidats.next().is_some() || f.bus>=b {return Err("ascendance ECAM ambigue");}
+            let t=vues.iter().find(|e|e.adresse==(0,f.bus,f.devfn) && e.refus.is_none())
+                .ok_or("ancetre sans preuve ECAM")?;
+            chaine.try_reserve(1).map_err(|_|"memoire ascendance")?;
+            chaine.push((f,t));
+            b=f.bus;
+        }
+        for (f,t) in chaine.into_iter().rev() {
+            let p=h.plan.page(0,f.bus,f.devfn)?;
+            self.page_chipset(p,true,|va|{
+                let lire=|o:usize|unsafe{((va+o) as *const u32).read_volatile()};
+                let avant=natives::Route::lire(f,lire)?;
+                if (lire(4)&(1<<20)!=0)!=t.mot(52).is_some() ||
+                    t.mots.iter().any(|&(o,v)|o<256 && lire(usize::from(o))!=v) ||
+                    avant!=natives::Route::lire(f,lire)? {
+                    return Err("ascendance ECAM modifiee");
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     fn exclure_rcrb(&self,(base,n):(u64,u64))->Releve<()> {
@@ -712,6 +827,33 @@ impl Observation<'_> {
         })
     }
 
+    // La seconde observation ACS/ATS/PRI/PASID ne peut pas ouvrir un
+    // chemin refusé par le lecteur de ressources. Vérifier chaque lien
+    // en direct contre la vue complète avant de le suivre. Le lecteur
+    // ne demande qu'un mot de contrôle après ces quatre types connus.
+    pub(crate) fn decrire_pcie(&self,h:&Pont,f:&Fonction)
+        -> Releve<natives::capacites::Inventaire> {
+        if let Some(e)=self.traces.refus_pci.get() {return Err(e);}
+        let vues=self.traces.etendues.borrow();
+        let t=vues.as_deref().unwrap_or(&[]).iter()
+            .find(|t|t.adresse==(f.segment,f.bus,f.devfn));
+        if self.natif.is_some() && t.is_none() {return Err("chaine PCIe non validee");}
+        self.config(h,f,|lire| {
+            let controle=core::cell::Cell::new(None);
+            natives::capacites::lire(&|p| {
+                if controle.take()==Some(p) {return lire(p);}
+                let attendu=match t {Some(t)=>Some(t.mot(p as u16)?),None=>None};
+                let mot=lire(p)?;
+                if attendu.is_some_and(|x|x!=mot) {return None;}
+                if t.is_none() && matches!(mot as u16,0xb|0x1d|0x23) && mot>>20!=0 {
+                    return None;
+                }
+                if matches!(mot as u16,13|15|19|27) {controle.set(Some(p+4));}
+                Some(mot)
+            })
+        })
+    }
+
     pub(crate) fn config<T>(
         &self,
         h: &Pont,
@@ -721,7 +863,7 @@ impl Observation<'_> {
         let page = h.plan.page(f.segment, f.bus, f.devfn)?;
         self.page_chipset(page, true, |va| {
             let d = |o: usize| {
-                (o <= 4092 && o % 4 == 0)
+                (o <= 4092 && o % 4 == 0 && !natives::extensions::interdit(f.ident,o))
                     .then(|| unsafe { ((va + o) as *const u32).read_volatile() })
             };
             if d(0) != Some(f.ident) || d(8) != Some(f.classe) {
@@ -892,6 +1034,8 @@ impl Observation<'_> {
 
     pub(crate) fn drhd(&self, p: u64, pont: Option<&Pont>, decodeurs: Decodeurs, portee: Portee)
         -> Releve<(&'static str, lecture::Capacites)> {
+        if let Some(e)=self.traces.refus_pci.get() {return Err(e);}
+        if self.traces.doute.get() {return Err("retrait precedent incertain");}
         let r = self.ressources.ok_or("inventaire des ressources PCI incomplet")?;
         if !r.pi_complet && self.natif.is_none() { return Err("inventaire PI incomplet"); }
         if self.unites.unites.iter().filter(|x| **x == p).count() != 1 {

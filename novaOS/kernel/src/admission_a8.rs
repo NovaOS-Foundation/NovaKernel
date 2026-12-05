@@ -54,6 +54,52 @@ pub(crate) mod usb;
 #[path = "../../boot/novalogs/usb/registres.rs"]
 pub(crate) mod registres_usb;
 
+#[cfg(feature="photo-decodeurs")]
+#[path = "../../boot/preparation-a8/annexe_optique.rs"]
+mod annexe_optique;
+
+#[cfg(feature="photo-decodeurs")]
+fn interruption(t:&firmware::mmio::Traces)->alloc::string::String {
+    match (t.arret.get(),t.interruption.get()) {
+        (Some(m),Some((s,b,d)))=>format!("dernier acces {s:04x}:{b:02x}:{:02x}.{} | {m}",d>>3,d&7),
+        (Some(m),None)=>m.into(),
+        _=>alloc::string::String::new(),
+    }
+}
+
+#[cfg(feature="photo-decodeurs")]
+fn completer_qr(inv:&Capture,data:&mut Vec<u8>)->Result<(),&'static str> {
+    let veto=match inv.inventaire_natif.as_ref() {
+        Some(Ok(_))=>"",
+        Some(Err(e))=>*e,
+        None=>inv.pont_natif.as_ref().err().copied().unwrap_or("inventaire non etabli"),
+    };
+    let t=&inv.traces;
+    let veto=t.refus_pci.get().unwrap_or(veto);
+    let vues=t.etendues.borrow();
+    annexe_optique::ajouter(data,t.retraits.get(),t.doute.get(),veto,&interruption(t),|a|{
+        for f in &inv.fonctions {
+            let id=(f.segment,f.bus,f.devfn);
+            let v=vues.as_deref().unwrap_or(&[]).iter().find(|e|e.adresse==id);
+            a.fonction(id,f.ident,f.classe,v.map(|e|(e.refus,e.mots.as_slice())))?;
+        }
+        if let Some(s)=&inv.structures {
+            for &(seg,p,_) in &s.drhd {
+                let verdict=if t.doute.get() {Err("retrait incertain")}
+                else if !veto.is_empty() {Err(veto)}
+                else if seg!=0 {Err("segment non admis")} else {
+                    inv.registres.iter().find(|(base,_)|*base==p)
+                        .ok_or("couverture DMAR non resolue")
+                        .and_then(|(_,r)|r.as_ref().map_err(|e|*e))
+                        .map(|(_,v)|(v.version,v.cap,v.ecap,v.gsts,v.fsts))
+                };
+                a.unite(seg,p,verdict)?;
+            }
+        }
+        Ok(())
+    })
+}
+
 pub(super) struct Capture {
     #[cfg(feature = "novalogs-usb-natif")]
     xhci: Result<registres_usb::Etat, &'static str>,
@@ -229,7 +275,7 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
                     decodeurs_natifs = decodeurs.map(|d| d.nombre());
                     for f in inv.fonctions.iter().filter(|f|f.pcie.is_some_and(|o|o.etat>=2)) {
                         pcie_natif.try_reserve(1).map_err(|_|"memoire ECAM")?;
-                        let r=obs.config(h,f,ecam_passif::lire).and_then(|v|{
+                        let r=obs.decrire_pcie(h,f).and_then(|v|{
                             let o=f.pcie.unwrap();
                             if o.etat==2 && (v.acs,v.supports,v.actifs)!=(o.acs,o.disponibles,o.actifs) {
                                 return Err("contradiction EFI/ECAM");
@@ -680,6 +726,15 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
     }
     for t in inv.traces.etendues.borrow().as_deref().unwrap_or(&[]) {
         let (s,b,d)=t.adresse;
+        if let Some(r)=t.dpc {
+            ligne(&format!("DPC {s:04x}:{b:02x}:{:02x}.{} PCI {:08x} rev {:02x} +{:03x}={:08x} +04={:08x}",
+                d>>3,d&7,r.ident,r.revision,r.pos,r.entete,r.brut));
+            ligne(&format!(" PCIe {:04x} FLIT support {} | taille annoncee {} DW | aucun journal lu",
+                r.flags,u8::from(r.flit()),r.annonce()));
+            if r.opaque {
+                ligne(" Intel 9a23 | taille reelle inconnue | suffixe ECAM exclu jusqu'a +1000 | aucun droit");
+            }
+        }
         for r in t.canaux.iter().flatten() {
             ligne(&format!("VC {s:04x}:{b:02x}:{:02x}.{} +{:03x}={:08x} local oui/non/? {:02x}/{:02x}/{:02x} tables {}/{}",
                 d>>3,d&7,r.pos,r.entete,r.actifs,r.inactifs,r.incertains,r.lues,r.tables));
@@ -695,6 +750,9 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
             let id=r.id().map_or_else(||"????".into(),|v|format!("{v:04x}"));
             ligne(&format!(" +{:03x}={x:08x} constructeur {:04x} ID {id} rev {} longueur {} octets",
                 r.pos+4,r.constructeur().unwrap_or(0),x>>16&15,x>>20));
+        }
+        if r.fonction==0x139b10de && !r.dvsec() && r.definition==Some(0x02410001) {
+            ligne(&format!(" GM107 | lien +{:03x} non suivi | corps et miroir BAR0 non lus",r.entete>>20));
         }
         if let Some([ltr,ptr,lat])=r.dev_idle {
             ligne(&format!(" Intel CNVi DevIdle | +16c={ltr:08x} +170={ptr:08x} +174={lat:08x} | aucun acces cible"));
@@ -738,7 +796,18 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
             ligne(&format!("Serial IO PM {:08x} descripteurs 09 {:x?} | aucune cible suivie",v.pm.unwrap_or(0),v.veille));
         }
     }
-    if let Some(e)=inv.traces.refus_pci.get() {ligne(&format!("Inventaire PCI bloque | {e}"));}
+    if let Some(e)=inv.traces.refus_pci.get() {
+        let vues=inv.traces.etendues.borrow();
+        let toutes=vues.as_deref().unwrap_or(&[]);
+        ligne(&format!("Admission PCI bloquee | {e} | collecte {}/{} fonctions",toutes.len(),inv.fonctions.len()));
+        for t in toutes {
+            if let Some(m)=t.refus {
+                let (s,b,d)=t.adresse;
+                ligne(&format!(" REFUS {s:04x}:{b:02x}:{:02x}.{} | {m}",d>>3,d&7));
+            }
+        }
+        if inv.traces.arret.get().is_some(){ligne(&format!("Arret de la collecte | {}",interruption(&inv.traces)));}
+    }
     if let Some((seg,bus,d,mot))=inv.traces.pci.get() {
         if let Some((p,x))=inv.traces.capacite.get() {
             ligne(&format!("Derniere capacite PCIe +{p:03x} ID {:04x} v{} brut {x:08x}",x as u16,x>>16&15));
@@ -903,6 +972,22 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
     };
     #[cfg(all(feature = "collecte-pci", not(feature = "novalogs-diagnostic-q35")))]
     let enregistre = false;
+    #[cfg(feature="photo-decodeurs")]
+    let mut mode="STANDARD | diagnostic passif";
+    #[cfg(feature="photo-decodeurs")]
+    let collecte=collecte.map(|r|{
+        mode="QR | collecte indisponible";
+        r.map(|mut data|{
+            match capture.as_ref().map_err(|e|*e).and_then(|inv|completer_qr(inv,&mut data)) {
+                Ok(())=>mode="QR | EFI et observations natives",
+                Err(e)=>{
+                    mode="QR | EFI seul | annexe absente";
+                    afficher(&mut console,&format!("Annexe native indisponible | {e}"));
+                }
+            }
+            data
+        })
+    });
     #[cfg(feature="collecte-pci")]
     if let (false, Some(c), Some(collecte)) = (enregistre, &mut console, collecte) {
         crate::smp_stage!(Optical);
@@ -921,7 +1006,10 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
     #[cfg(feature="photo-decodeurs")]
     let debut_photo = console.as_ref().map(|c|c.position_ligne());
     #[cfg(feature="photo-decodeurs")]
-    if let Ok(inv)=&capture { photographie(inv, |s|afficher(&mut console,s)); }
+    {
+        if let Ok(inv)=&capture { photographie(inv, |s|afficher(&mut console,s)); }
+        afficher(&mut console,&format!("Mode {mode} | lot DPC-VSEC"));
+    }
     let ok = "VERDICT PASSIF OK | arret local | A8 ferme";
     if resultat.is_ok() && !console.as_mut().is_some_and(|c| c.place(ok)) {
         resultat = Err("journal RAM plein");
