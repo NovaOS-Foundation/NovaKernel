@@ -14,6 +14,10 @@ mod fermeture;
 mod contention_q35;
 #[cfg(all(target_os="none",target_arch="x86_64",feature="vtd-natif-q35"))]
 mod port_82574;
+#[cfg(all(target_os="none",target_arch="x86_64"))]
+#[allow(dead_code)]
+#[path="physical_dma/port_oem.rs"]
+mod port_oem;
 #[path = "physical_dma/interruptions.rs"]
 pub(crate) mod interruptions;
 #[cfg(any(test, all(target_arch = "x86_64", feature = "live-admission-a8")))]

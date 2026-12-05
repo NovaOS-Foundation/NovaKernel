@@ -1474,3 +1474,6 @@ impl Observation<'_> {
         Ok((source, valeur))
     }
 }
+
+#[path="mac_passif.rs"]
+mod mac_passif;

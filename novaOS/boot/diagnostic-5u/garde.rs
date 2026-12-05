@@ -133,3 +133,79 @@ fn bme_sans_modification_collaterale() {
         assert_eq!(commande_emission(0x402 ^ (1 << bit), 0x402, 0x402), None);
     }
 }
+
+/// Condition nécessaire de la voie froide. Le titre exclusif et le drainage
+/// de toutes les sources restent des préconditions distinctes de l'appelant.
+/// Deux passages encadrés par GSTS. Aucun pointeur n'est suivi ni effacé.
+pub fn vierge(
+    p: ProfilUnite,
+    mut d: impl FnMut(usize) -> u32,
+    mut q: impl FnMut(usize) -> u64,
+) -> bool {
+    if p.version != 0x10 || p.ecap & 10 != 10 || p.ecap == u64::MAX || p.cap == u64::MAX {
+        return false;
+    }
+    // Un RTPS isolé (TES nul), une file arrêtée mais programmée, ou
+    // une table IRQ encore désignée suffisent chacun à interdire SRTP.
+    let mots = [0x20, 0x80, 0x88, 0x90, 0xb8];
+    for tour in 0..2 {
+        if d(0x1c) != 0 || d(0x34) != 0 || (p.cap & (3 << 5) != 0 && d(0x64) & 0x80000001 != 0) {
+            return false;
+        }
+        for i in 0..mots.len() {
+            if q(mots[if tour == 0 { i } else { mots.len() - 1 - i }]) != 0 {
+                return false;
+            }
+        }
+        if d(0x34) != 0 || d(0x1c) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+fn heritage_independant_de_tes_et_changement_entre_passages() {
+    let p = ProfilUnite {
+        version: 0x10,
+        cap: 0xd2008c40660462,
+        ecap: 0xf050da,
+    };
+    assert!(vierge(p, |_| 0, |_| 0));
+    for bit in [31, 30, 26, 25, 24] {
+        assert!(!vierge(
+            p,
+            |o| if o == 0x1c { 1 << bit } else { 0 },
+            |_| panic!("lecture après refus")
+        ));
+    }
+    for off in [0x20, 0x80, 0x88, 0x90, 0xb8] {
+        let mut vu = false;
+        assert!(!vierge(
+            p,
+            |_| 0,
+            |o| if o == off && core::mem::replace(&mut vu, true) {
+                4096
+            } else {
+                0
+            }
+        ));
+    }
+    let mut n = 0;
+    assert!(!vierge(
+        p,
+        |o| {
+            if o == 0x1c {
+                n += 1;
+            }
+            u32::from(n == 4)
+        },
+        |_| 0
+    ));
+    assert!(!vierge(
+        ProfilUnite { ecap: 2, ..p },
+        |_| panic!(),
+        |_| panic!()
+    ));
+    assert!(!vierge(p, |o| u32::from(o == 0x34), |_| panic!()));
+}

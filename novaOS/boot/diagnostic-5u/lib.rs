@@ -16,7 +16,7 @@ mod pcie;
 mod ponts;
 mod groupes;
 mod garde;
-pub use garde::{Perimetre, ProfilUnite, commande_emission};
+pub use garde::{Perimetre, ProfilUnite, commande_emission, vierge};
 pub use ponts::PontIsole;
 pub use pcie::{CapacitesEndpoint, configuration_pci_conventionnelle};
 

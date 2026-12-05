@@ -534,6 +534,27 @@ pub(crate) fn observer_io(pa: u64, va: u64) -> Result<()> {
     map_io_acces(pa, va, Access::ReadOnly)
 }
 
+/// Vérifier une feuille préexistante du courtier sans créer de mapping.
+/// La garde externe interdit son remplacement pendant toute la séquence.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn vue_io_exacte(pa: u64, va: usize) -> bool {
+    let va = va as u64;
+    if (pa | va) % PAGE != 0
+        || pa > frames::PHYS_MASK
+        || !(IO_BASE..IO_BASE + 0x100_0000).contains(&va)
+    {
+        return false;
+    }
+    crate::heap::with_pages(|m| {
+        let desc = paging::leaf(pa, Access::ReadWrite, paging::device_cache()?);
+        if !paging::matches(m.space.descriptor(&m.frames, va)?, desc) {
+            return Err(Error::Occupied);
+        }
+        Ok(())
+    })
+    .is_ok()
+}
+
 fn map_io_acces(pa: u64, va: u64, acces: Access) -> Result<()> {
     if (pa | va) % PAGE != 0
         || pa > frames::PHYS_MASK

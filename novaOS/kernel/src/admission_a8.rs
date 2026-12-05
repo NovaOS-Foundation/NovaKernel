@@ -170,6 +170,15 @@ fn completer_collecte(inv: &Capture, data: &mut Vec<u8>) -> Result<(), &'static 
                 }
             }
             if t.lecture_seule() {a.lecture_cpu()?;}
+            for (rid,s) in &inv.ethernet {
+                use core::fmt::Write;
+                let mut detail=s.clone();
+                match inv.population(|_|{}).and_then(|fs|perimetre::obstacles(&fs,*rid)) {
+                    Ok(g)=>detail.push_str(&g),
+                    Err(e)=>{let _=write!(detail,"\nGroupe indetermine | {e}");}
+                }
+                a.ethernet(*rid,&detail)?;
+            }
             Ok(())
         },
     )
@@ -197,6 +206,7 @@ pub(super) struct Capture {
     traces:firmware::mmio::Traces,
     pont_natif:Result<(),&'static str>,
     inventaire_natif:Option<Result<rapport::natives::Bilan,&'static str>>,
+    ethernet: Vec<(u32,alloc::string::String)>,
     photo: rapport::photo_decodeurs::Photo,
     fixes: Vec<(u64,u32,u16)>,
     cartes: Option<(bool,usize,usize,usize)>,
@@ -214,7 +224,7 @@ pub(super) struct Capture {
 impl Capture {
     // Diagnostic indépendant de la décision MMIO globale. Aucun appel au
     // courtier et aucune consultation des tables héritées, même en succès.
-    fn perimetres(&self,mut ligne:impl FnMut(&str))->Result<(),&'static str>{
+    fn population(&self,mut ligne:impl FnMut(&str))->Result<Vec<perimetre::Fonction>,&'static str>{
         let c=self.unites.as_ref().ok_or("affectations DMAR absentes")?;
         if self.traces.doute.get() || c.affectations.len()!=self.fonctions.len(){
             return Err("retrait ou population incertain")
@@ -239,6 +249,11 @@ impl Capture {
                 rmrr:c.reservations.iter().any(|(masque,_)|masque.contient(i))});
         }
         fs.sort_unstable_by_key(|f|f.rid);
+        Ok(fs)
+    }
+
+    fn perimetres(&self,mut ligne:impl FnMut(&str))->Result<(),&'static str>{
+        let fs=self.population(&mut ligne)?;
         for f in self.fonctions.iter().filter(|f|f.classe_pci()>>8==0x0200 || f.classe_pci()==0x0c0330) {
             let rid=(u32::from(f.segment)<<16)|u32::from(u16::from_be_bytes([f.bus,f.devfn]));
             let cible=fs.iter().find(|x|x.rid==rid).ok_or("cible absente")?;
@@ -354,6 +369,7 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
     let traces=firmware::mmio::Traces::default();
     let mut pont_natif=Err("DMAR indisponible");
     let mut inventaire_natif=None;
+    let mut ethernet = Vec::new();
     let mut photo = Default::default();
     let mut decodeurs_natifs=Err("pont hote non attribue");
     #[cfg(feature = "novalogs-usb-natif")]
@@ -435,6 +451,37 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
                         .map(|&(_,genre,dev,f)|(genre,dev,f));
                     Ok(rapport::decodeurs::portee(*defaut,portee))
                 });
+                if let Ok(h)=&pont {
+                    let complet=matches!(&inventaire_natif,Some(Ok(b)) if b.fonctions==inv.fonctions.len());
+                    obs.relever_mac(h,decodeurs,&photo,complet,&mut ethernet)?;
+                    use core::fmt::Write;
+                    for (rid,s) in &mut ethernet {
+                        let bdf=|f:&rapport::Fonction| (u32::from(f.segment)<<16)|(u32::from(f.bus)<<8)|u32::from(f.devfn);
+                        let i=inv.fonctions.iter().position(|f|bdf(f)==*rid).ok_or("RID Ethernet absent")?;
+                        let p=*c.affectations.get(i).ok_or("DRHD Ethernet absente")?;
+                        if let Some(v)=registres.iter().find(|x|x.0==p).and_then(|x|x.1.as_ref().ok()).map(|x|&x.1) {
+                            let heritage=v.racine || v.mode_racine!=0 || v.gsts!=0 || v.file==Some(true) || v.interruptions==Some(true);
+                            let _=write!(s,"\nDRHD {p:x} GSTS {:08x} RT {} mode {} IQ {:?} IR {:?} | {}",
+                                v.gsts,v.racine,v.mode_racine,v.file,v.interruptions,
+                                if heritage {"heritage | titulaire inconnu, remplacement interdit"}
+                                else {"absence de remise exclusive"});
+                        } else {s.push_str("\nDRHD non observee");}
+                        // La portée de la racine et le groupe P2P sont deux
+                        // ensembles différents. Aucune table héritée suivie.
+                        // Les BME et les affectations sont déjà dans les
+                        // enregistrements 13 et 15. N'ajouter que les RMRR.
+                        for (j,(f,&u)) in inv.fonctions.iter().zip(&c.affectations).enumerate() {
+                            if u!=p {continue}
+                            let rmrr=c.reservations.iter().filter(|(m,_)|m.contient(j)).count();
+                            if rmrr!=0 {let _=write!(s,"\nSID {:08x} RMRR {rmrr}",bdf(f));}
+                        }
+                        for irq in c.sources_irq.iter().filter(|x|x.unite==p) {
+                            let _=write!(s,"\nSource DMAR type {} numero {} SID {:04x}:{:04x} | route IRQ non remise",
+                                irq.type_portee,irq.numero,irq.adresse.segment,irq.adresse.rid);
+                        }
+                        s.push_str("\nAlias/P2P, drainage et purge IRQ non prouves | racine preservee");
+                    }
+                }
                 #[cfg(feature="novalogs-usb-natif")]
                 if prevol_usb {
                     // Le chemin natif reste fermé. Localiser la première
@@ -479,6 +526,7 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
         traces,
         pont_natif,
         inventaire_natif,
+        ethernet,
         photo,
         memoire_efi,
         exclusions_acpi: exclusions.len(),
@@ -1024,6 +1072,11 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
         }
     }
     ligne(&format!("Retraits verifies RO/NX/UC {} | retrait incertain {}",inv.traces.retraits.get(),u8::from(inv.traces.doute.get())));
+    for (_,s) in &inv.ethernet {
+        // La liste détaillée des voisins reste dans le QR pour ne pas
+        // repousser les verdicts hors de la synthèse photographique.
+        for l in s.lines().filter(|l| !l.starts_with("SID ") && !l.starts_with("Source DMAR ")) {ligne(l);}
+    }
     if let Some((cycles, retrait)) = crate::live_smp::inventaire::ancien_seuil() {
         ligne(&format!("R05 ancien seuil atteint sur IRQ | cycles {cycles} | dernier retrait {retrait}"));
     } else if inv.traces.limite.get().is_some() {

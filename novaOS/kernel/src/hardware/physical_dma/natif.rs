@@ -316,15 +316,10 @@ fn profil_stable(r: Region) -> Option<ProfilUnite> {
 }
 
 fn froide(r: Region, p: ProfilUnite) -> bool {
-    let cap = p.cap;
     profil_stable(r) == Some(p)
-        && r.r32(0x1c) == 0
-        && r.r32(0x34) == 0
-        && (cap & (3 << 5) == 0 || r.r32(0x64) & 0x80000001 == 0)
-        && [0x20, 0x80, 0x88, 0x90, 0xb8]
-            .iter()
-            .all(|off| r.r64(*off) == 0)
+        && novaos_vtd_multi::vierge(p, |o| r.r32(o), |o| r.r64(o))
         && profil_stable(r) == Some(p)
+        && r.r32(0x1c) == 0
 }
 
 /// Le fournisseur doit identifier le type de bus de chaque fonction avant de
@@ -1224,4 +1219,99 @@ pub(in crate::hardware) fn quarantaine(token: Token) {
     {
         u.domaines[k].quarantaine = true;
     }
+}
+
+/// Prise et arrêt à froid par le courtier matériel. Aucune nouvelle racine, aucune
+/// programmation DMA, aucune route IRQ et aucun octet émis. Ne rend aucun
+/// cadre. Le détenteur ne peut invoquer cette opération depuis Ring 3.
+///
+/// # Safety
+/// Réservé à l'autorité de plateforme, après décision physique distincte.
+/// Elle conserve sous exclusion le titre CPU exact de BAR0 (UC, D0, taille
+/// et adresse bus corroborées), la garde du MAC, du PHY et des agents de
+/// gestion, les sources masquées (y compris INTx), les alias et les purges.
+/// Le domaine livré est déjà drainé, sans référence héritée ni prêt client.
+/// Maintenir la garde même sur erreur. Aucun fournisseur OEM dans le Live.
+#[allow(dead_code)]
+pub(in crate::hardware) unsafe fn prendre_et_rendre_oem_ferme(
+    token: Token,
+    pages_bar: &[(usize, Region)],
+    taille: usize,
+    bus: u64,
+    titres: &[(u16, u32)],
+) -> Result<()> {
+    use super::port_oem::{Ordre, Port, transition_initiale};
+    let mut slot = UNITES.lock();
+    let (u, k) = chercher(&mut slot, token.group)?;
+    let d = &u.domaines[k];
+    exige(
+        u.disponible.get()
+            && !d.quarantaine
+            && d.token == Some(token)
+            && !d.emprunt
+            && !d.moteurs
+            && !d.did_present
+            && d.feuilles.is_empty()
+            && d.pages.is_empty()
+            && d.route.is_none()
+            && d.irq.is_none()
+            && d.identites.len() == 1
+            && d.identites[0].rid == d.sid
+            && d.alias.as_slice() == [d.sid],
+    )?;
+    u.domaines[k].quarantaine = true;
+    u.verifier()?;
+    let nic = &u.domaines[k].identites[0];
+    let cfg = nic.vue.sub(0, PAGE).map_err(|_| Error::Quarantined)?.base();
+    let mac =
+        super::port_oem::lecture::profil(nic.id, nic.classe_revision).ok_or(Error::Quarantined)?;
+    if pages_bar.len() != mac.pages().len() {
+        return Err(Error::Quarantined);
+    }
+    let mut pages = Vec::new();
+    pages
+        .try_reserve_exact(pages_bar.len())
+        .map_err(|_| Error::Quarantined)?;
+    for &(delta, r) in pages_bar {
+        pages.push((
+            delta,
+            r.sub(0, PAGE).map_err(|_| Error::Quarantined)?.base(),
+        ));
+    }
+    let verifier = || {
+        mac.vue(bus, taille, &pages, crate::memory::vue_io_exacte)
+            .ok_or(Error::Quarantined)
+    };
+    let vue = verifier()?;
+    let mut port = unsafe {
+        Port::lier(
+            token,
+            cfg,
+            vue,
+            taille,
+            bus,
+            nic.id,
+            nic.classe_revision,
+            titres,
+        )
+    }
+    .ok_or(Error::Quarantined)?;
+    let (prise, n) = transition_initiale(&port).ok_or(Error::Quarantined)?;
+    verifier()?;
+    port.appliquer(&token, Ordre::Prendre, Some(prise))
+        .ok_or(Error::Quarantined)?;
+    for i in 0..n {
+        u.verifier()?;
+        verifier()?;
+        port.appliquer(&token, Ordre::Arreter(i), None)
+            .ok_or(Error::Quarantined)?;
+    }
+    u.verifier()?;
+    verifier()?;
+    port.appliquer(&token, Ordre::Rendre, Some([prise[1], prise[0]]))
+        .ok_or(Error::Quarantined)?;
+    u.verifier()?;
+    verifier()?;
+    u.domaines[k].quarantaine = false;
+    Ok(())
 }
