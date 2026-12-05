@@ -108,5 +108,53 @@ fn fenetre_subordonnee_ne_remplace_pas_le_pont_manquant() {
     let mut t = table(&[defaut()]);
     t[37] = 1;
     checksum(&mut t);
-    assert_eq!(Inventaire::decouvrir_groupes(&[&t], &fs).err(), Some(Refus::Portee));
+    assert_eq!(
+        Inventaire::decouvrir_groupes(&[&t], &fs).err(),
+        Some(Refus::Portee)
+    );
+}
+
+#[test]
+fn perimetre_commun_independant_de_l_ordre_mais_pas_des_voisins() {
+    let mut t = table(&[defaut()]);
+    t[37] = 1;
+    checksum(&mut t);
+    let calcul = |fs: &[Fonction]| {
+        Inventaire::decouvrir_groupes(&[&t], fs)
+            .unwrap()
+            .perimetre_froid(NIC)
+            .unwrap()
+    };
+    let mut fs = vec![pci(NIC, 0x020000), pci(SATA, 0x010000)];
+    let p = calcul(&fs);
+    fs.reverse();
+    assert_eq!(p, calcul(&fs));
+    fs[0].classe = 0x020000;
+    assert_ne!(p, calcul(&fs));
+    fs[0].titulaire = Some(NIC);
+    assert_ne!(p, calcul(&fs));
+    assert_ne!(p, calcul(&fs[1..]));
+}
+
+#[test]
+fn racine_partagee_lie_aussi_irq_et_reservations_du_voisin() {
+    let fs = [pci(NIC, 0x020000), pci(SATA, 0x010000)];
+    let lire = |records: &[Vec<u8>]| {
+        let mut t = table(records);
+        t[37] = 1;
+        checksum(&mut t);
+        Inventaire::decouvrir_groupes(&[&t], &fs)
+            .unwrap()
+            .perimetre_froid(NIC)
+    };
+    let simple = lire(&[defaut()]).unwrap();
+    let avec_irq = lire(&[record(0, 1, 9, U2, None, &scope(4, 0, &[[12, 0]]))]).unwrap();
+    assert_ne!(simple, avec_irq);
+    assert_eq!(
+        lire(&[
+            defaut(),
+            record(1, 0, 9, Z, Some(Z + 4095), &scope(1, 0, &[[12, 0]]))
+        ]),
+        Err(Refus::Reservation)
+    );
 }

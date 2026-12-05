@@ -402,7 +402,10 @@ impl Port {
                 };
                 self.bar.w32(0xd0, causes);
                 exige(self.bar.r32(0xd0) & causes == causes)?;
-                cfg(self.rid, 4, 2, u32::from(self.commande) | 0x404)?;
+                natif::ouvrir_bme_ethernet(
+                    self.token, self.rid, self.index_irq, self.commande | 0x400,
+                    |commande| cfg(self.rid, 4, 2, u32::from(commande)),
+                )?;
                 self.bar.w32(0x100, 0x04000002);
                 self.bar.w32(0x400, 0x400fa);
                 let _ = self.bar.r32(8);

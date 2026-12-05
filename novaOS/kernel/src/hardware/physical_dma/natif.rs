@@ -6,6 +6,8 @@ use super::{Error, Group, Result, Token, tables};
 use crate::hardware::block::io::{EMPTY, Frame, Region, barrier, wait};
 use crate::sched::sync::Mutex;
 use alloc::vec::Vec;
+use core::cell::Cell;
+use novaos_vtd_multi::{Perimetre, ProfilUnite};
 
 const PAGE: usize = 4096;
 const TES: u32 = 1 << 31;
@@ -35,13 +37,14 @@ pub(in crate::hardware) fn examiner_faute(groupe: Group) -> Result<Option<Faute>
     if fsts == 0 {
         return Ok(None);
     }
-    u.disponible = false; // Faute commune ou multiple non réconciliée.
+    u.disponible.set(false); // Faute commune ou multiple non réconciliée.
     u.domaines[k].quarantaine = true;
-    lire_faute(r, fsts).map(|(_, f)| Some(f))
+    lire_faute(r, u.profil, fsts).map(|(_, f)| Some(f))
 }
 
-fn lire_faute(r: Region, fsts: u32) -> Result<(usize, Faute)> {
-    let cap = r.r64(8);
+fn lire_faute(r: Region, p: ProfilUnite, fsts: u32) -> Result<(usize, Faute)> {
+    exige(profil_stable(r) == Some(p))?;
+    let cap = p.cap;
     let index = ((fsts >> 8) & 255) as usize;
     let off = (((cap >> 24) & 1023) as usize + index) * 16;
     if fsts & !0xff00 != 2 || index > ((cap >> 40) & 255) as usize || off > PAGE - 16 {
@@ -75,7 +78,7 @@ pub(super) fn faute_confinee(
     let (u, k) = chercher(&mut slot, token.group)?;
     let d = &u.domaines[k];
     exige(
-        u.disponible
+        u.disponible.get()
             && !d.quarantaine
             && !d.emprunt
             && d.token == Some(token)
@@ -84,16 +87,16 @@ pub(super) fn faute_confinee(
             && d.feuilles.iter().all(|f| f.iova != garde),
     )?;
     u.verifier()?;
-    u.disponible = false;
+    u.disponible.set(false);
     u.domaines[k].quarantaine = true;
     fermer()?;
     let r = u.registres;
-    let (off, f) = lire_faute(r, r.r32(0x34))?;
+    let (off, f) = lire_faute(r, u.profil, r.r32(0x34))?;
     exige(f.rid == u.domaines[k].sid && f.page == garde && f.cause == 6)?;
     r.w32(off + 12, 1 << 31);
     exige(r.r64(off + 8) >> 63 == 0 && r.r32(0x34) == 0)?;
     u.verifier()?;
-    u.disponible = true;
+    u.disponible.set(true);
     Ok(f)
 }
 
@@ -103,7 +106,7 @@ pub(super) fn preparer_sonde_de_garde(token: Token) -> Result<()> {
     let (u, k) = chercher(&mut registre, token.group)?;
     exige(u.domaines[k].token == Some(token))?;
     exige(
-        u.disponible
+        u.disponible.get()
             && !u.domaines[k].quarantaine
             && !u.domaines[k].moteurs
             && u.domaines[k].did_present
@@ -147,7 +150,22 @@ struct Remise {
     budget_cadres: usize,
 }
 
+struct Identite {
+    rid: u16,
+    vue: Region,
+    id: u32,
+    classe_revision: u32,
+    commande: u16,
+}
+impl Identite {
+    fn correspond(&self, ferme: bool) -> bool {
+        let r = self.vue;
+        r.r32(0) == self.id && r.r32(8) == self.classe_revision && (!ferme || r.r16(4) & 4 == 0)
+    }
+}
+
 struct Domaine {
+    identites: Vec<Identite>,
     vecteur: u8,
     groupe: Group,
     sid: u16,
@@ -172,8 +190,9 @@ struct Domaine {
 }
 
 impl Domaine {
-    fn nouveau(remise: &Remise, did: u16, alias: Vec<u16>) -> Self {
+    fn nouveau(remise: &Remise, did: u16, alias: Vec<u16>, identites: Vec<Identite>) -> Self {
         Self {
+            identites,
             vecteur: remise.vecteur,
             groupe: remise.groupe,
             sid: remise.rid,
@@ -212,7 +231,11 @@ struct Unite {
     queue: usize,
     sequence: u32,
     ligne: usize,
-    disponible: bool,
+    // Sous UNITES. Un contrôle commun en échec interdit toute nouvelle
+    // utilisation, même si les registres retrouvent ensuite leur valeur.
+    disponible: Cell<bool>,
+    profil: ProfilUnite,
+    perimetre: Perimetre,
 }
 
 fn chercher(unites: &mut [Unite], groupe: Group) -> Result<(&mut Unite, usize)> {
@@ -281,14 +304,27 @@ fn ligne_cache(ecap: u64) -> Result<usize> {
 /// Une file, une racine ou une protection héritée impose de traiter avec
 /// son propriétaire. Les registres ne sont jamais effacés pour ouvrir le bail.
 pub(super) fn initialement_froide(r: Region) -> bool {
-    let cap = r.r64(8);
-    r.r32(0) == 0x10
+    profil_stable(r).is_some_and(|p| froide(r, p))
+}
+
+fn profil_stable(r: Region) -> Option<ProfilUnite> {
+    ProfilUnite::stable(|| ProfilUnite {
+        version: r.r32(0),
+        cap: r.r64(8),
+        ecap: r.r64(16),
+    })
+}
+
+fn froide(r: Region, p: ProfilUnite) -> bool {
+    let cap = p.cap;
+    profil_stable(r) == Some(p)
         && r.r32(0x1c) == 0
         && r.r32(0x34) == 0
         && (cap & (3 << 5) == 0 || r.r32(0x64) & 0x80000001 == 0)
         && [0x20, 0x80, 0x88, 0x90, 0xb8]
             .iter()
             .all(|off| r.r64(*off) == 0)
+        && profil_stable(r) == Some(p)
 }
 
 /// Le fournisseur doit identifier le type de bus de chaque fonction avant de
@@ -298,6 +334,16 @@ pub(in crate::hardware) enum Configuration {
     PciConventionnel(Region),
 }
 impl Configuration {
+    fn identite_fermee(&self, classe: u32) -> Option<(u32, u32, u16)> {
+        let r = match *self {
+            Self::Express(r) | Self::PciConventionnel(r) => r,
+        };
+        let id = r.r32(0);
+        let revision = r.r32(8);
+        let commande = r.r16(4);
+        (!matches!(id & 65535, 0 | 65535) && revision >> 8 == classe && commande & 4 == 0)
+            .then_some((id, revision, commande))
+    }
     fn compatible(&self) -> bool {
         match *self {
             Self::Express(r) => novaos_vtd_multi::CapacitesEndpoint::lire(|o| Some(r.r32(o)))
@@ -314,7 +360,8 @@ impl Configuration {
 /// l'aperture UC et a drainé toutes ses sources. Sur une unité déjà détenue,
 /// seul le groupe entrant est drainé et fermé, ses voisins restent sous la même
 /// autorité. Les vues ECAM et les preuves ACS sont actuelles, liées aux BDF
-/// indiqués et protégées contre toute reconfiguration concurrente.
+/// indiqués et protégées contre toute reconfiguration concurrente. Les vues
+/// restent épinglées et attribuées aux mêmes fonctions tant que l'unité existe.
 /// L'appelant a vérifié la couverture PCI, les alias, RMRR, ATS, PASID et les
 /// sources IRQ. Aucun appelant Ring 3, aucune table empruntée au firmware.
 pub(in crate::hardware) unsafe fn installer(
@@ -326,6 +373,31 @@ pub(in crate::hardware) unsafe fn installer(
     let (unit, largeur, alias) = inventaire
         .groupe_avec_ponts(source, transfert.x2apic, transfert.ponts)
         .map_err(|_| Error::Denied)?;
+    let classe = inventaire.classe(source).map_err(|_| Error::Denied)?;
+    let mut identites = Vec::new();
+    identites
+        .try_reserve_exact(configurations.len())
+        .map_err(|_| Error::Exhausted)?;
+    for (a, c) in configurations {
+        exige(inventaire.classe(*a) == Ok(classe))?;
+        let (id, classe_revision, commande) = c.identite_fermee(classe).ok_or(Error::Denied)?;
+        let vue = match *c {
+            Configuration::Express(r) | Configuration::PciConventionnel(r) => r,
+        };
+        identites.push(Identite {
+            rid: a.rid,
+            vue,
+            id,
+            classe_revision,
+            commande,
+        });
+    }
+    identites.sort_unstable_by_key(|i| i.rid);
+    let fermes = || {
+        identites
+            .iter()
+            .all(|i| i.correspond(true) && i.vue.r16(4) == i.commande)
+    };
     exige(
         transfert.titulaire != 0
             && transfert.budget_cadres >= 5
@@ -354,7 +426,7 @@ pub(in crate::hardware) unsafe fn installer(
     }
     // map vérifie la feuille UC, son adresse physique et tout occupant du slot.
     let registres = Region::map(unit, transfert.slot_mmio, PAGE).map_err(|_| Error::Geometry)?;
-    let vecteur = match inventaire.classe(source).map_err(|_| Error::Denied)? {
+    let vecteur = match classe {
         0x020000 => 0x56,
         0x010000 => 0x51,
         _ => return Err(Error::Denied),
@@ -373,9 +445,16 @@ pub(in crate::hardware) unsafe fn installer(
     let boot = crate::boot_id::current()
         .filter(|v| *v != [0; 16])
         .ok_or(Error::Denied)?;
+    let perimetre = inventaire
+        .perimetre_froid(source)
+        .map_err(|_| Error::Denied)?;
     if let Some(u) = slot.iter_mut().find(|u| u.base == unit) {
+        if u.perimetre != perimetre {
+            u.disponible.set(false);
+            return Err(Error::Quarantined);
+        }
         exige(
-            u.disponible
+            u.disponible.get()
                 && u.segment == source.segment
                 && u.x2apic == remise.x2apic
                 && u.largeur == largeur
@@ -383,6 +462,7 @@ pub(in crate::hardware) unsafe fn installer(
                 && u.registres.base() == registres.base(),
         )?;
         u.verifier()?;
+        exige(fermes())?;
         if let Some(k) = u.domaines.iter().position(|d| d.groupe == groupe) {
             let did = u.did_libre().unwrap_or(u.domaines[k].did);
             let d = &mut u.domaines[k];
@@ -396,6 +476,13 @@ pub(in crate::hardware) unsafe fn installer(
                     && d.irq.is_none()
                     && d.route.is_none()
                     && d.alias == alias
+                    && d.identites.len() == identites.len()
+                    && d.identites.iter().zip(&identites).all(|(a, b)| {
+                        a.rid == b.rid
+                            && a.vue.base() == b.vue.base()
+                            && a.id == b.id
+                            && a.classe_revision == b.classe_revision
+                    })
                     && d.pages.is_empty()
                     && d.arbre.is_empty(),
             )?;
@@ -404,33 +491,16 @@ pub(in crate::hardware) unsafe fn installer(
             d.titulaire = remise.titulaire;
             d.budget_cadres = remise.budget_cadres;
         } else {
-            u.ajouter(&remise, alias)?;
+            u.ajouter(&remise, alias, identites)?;
         }
         return Ok(groupe);
     }
-    inventaire
-        .racine_neuve_possible(source)
-        .map_err(|_| Error::Denied)?;
+
     slot.try_reserve(1).map_err(|_| Error::Exhausted)?;
     let r = remise.registres;
-    let cap = r.r64(8);
-    let ecap = r.r64(16);
-    exige(
-        remise.groupe.unit != 0
-            && remise.titulaire != 0
-            && remise.groupe.group == (u32::from(remise.segment) << 16 | u32::from(remise.rid))
-            && remise.budget_cadres >= 5
-            && (39..=48).contains(&remise.largeur)
-            && initialement_froide(r)
-            && ((cap >> 16) & 63) + 1 >= u64::from(remise.largeur)
-            && cap & 7 != 7
-            && cap & (1 << 10) != 0
-            && cap & (3 << 54) == 3 << 54
-            && cap & (1 << 4) == 0
-            && (!remise.x2apic || ecap & (1 << 4) != 0)
-            && ecap & 0xa == 0xa,
-    )?;
-    let ligne = ligne_cache(ecap)?;
+    let profil = profil_stable(r).ok_or(Error::Denied)?;
+    exige(unit != 0 && profil.compatible(largeur, remise.x2apic) && froide(r, profil) && fermes())?;
+    let ligne = ligne_cache(profil.ecap)?;
     let mut domaines = Vec::new();
     domaines.try_reserve(1).map_err(|_| Error::Exhausted)?;
     let mut contextes = Vec::new();
@@ -465,7 +535,9 @@ pub(in crate::hardware) unsafe fn installer(
         queue: 0,
         sequence: 0,
         ligne,
-        disponible: false,
+        disponible: Cell::new(false),
+        profil,
+        perimetre,
     });
     let u = slot.last_mut().expect("unité réservée");
     u.service[0]
@@ -474,7 +546,7 @@ pub(in crate::hardware) unsafe fn installer(
     for f in u.service {
         publier(f, ligne);
     }
-    exige(initialement_froide(r))?;
+    exige(fermes() && froide(r, profil))?;
     r.w64(0x20, u.service[0].pa);
     r.w32(0x18, RTPS);
     u.attendre(RTPS)?;
@@ -489,8 +561,8 @@ pub(in crate::hardware) unsafe fn installer(
     r.w32(0x18, QIES | IRES | TES);
     u.attendre(ACTIF)?;
     u.verifier()?;
-    u.disponible = true;
-    u.ajouter(&remise, alias)?;
+    u.disponible.set(true);
+    u.ajouter(&remise, alias, identites)?;
     Ok(groupe)
 }
 
@@ -506,13 +578,18 @@ impl Unite {
             .ok_or(Error::Denied)
     }
     fn did_libre(&self) -> Option<u16> {
-        let nd = self.registres.r64(8) & 7;
+        let nd = self.profil.cap & 7;
         let limite = (1u32 << (4 + 2 * nd)).min(65536);
         (1..limite)
             .map(|d| d as u16)
             .find(|d| self.domaines.iter().all(|g| g.did != *d))
     }
-    fn ajouter(&mut self, remise: &Remise, alias: Vec<u16>) -> Result<()> {
+    fn ajouter(
+        &mut self,
+        remise: &Remise,
+        alias: Vec<u16>,
+        identites: Vec<Identite>,
+    ) -> Result<()> {
         let did = self.did_libre().ok_or(Error::Exhausted)?;
         self.domaines.try_reserve(1).map_err(|_| Error::Exhausted)?;
         for &sid in &alias {
@@ -529,7 +606,8 @@ impl Unite {
             self.service[0].mem.w64(16 * usize::from(bus), f.pa | 1);
             publier(self.service[0], self.ligne);
         }
-        self.domaines.push(Domaine::nouveau(remise, did, alias));
+        self.domaines
+            .push(Domaine::nouveau(remise, did, alias, identites));
         self.verifier()
     }
     fn irte(&self, d: &Domaine) -> (u64, u64) {
@@ -549,6 +627,19 @@ impl Unite {
     }
 
     fn verifier(&self) -> Result<()> {
+        if profil_stable(self.registres) != Some(self.profil)
+            || self.verifier_tables().is_err()
+            || profil_stable(self.registres) != Some(self.profil)
+        {
+            self.disponible.set(false);
+            return Err(Error::Quarantined);
+        }
+        Ok(())
+    }
+    fn verifier_tables(&self) -> Result<()> {
+        for d in &self.domaines {
+            exige(d.identites.iter().all(|i| i.correspond(!d.moteurs)))?;
+        }
         let r = self.registres;
         exige(
             r.r32(0x1c) == ACTIF
@@ -641,7 +732,7 @@ impl Unite {
     fn soumettre(&mut self, descripteurs: &[u64]) -> Result<()> {
         let resultat = self.soumettre_et_attendre(descripteurs);
         if resultat.is_err() {
-            self.disponible = false;
+            self.disponible.set(false);
         }
         resultat
     }
@@ -692,7 +783,7 @@ pub(super) fn ouvrir(groupe: Group, titulaire: u64) -> Result<Token> {
     let mut slot = UNITES.lock();
     let (u, k) = chercher(&mut slot, groupe)?;
     exige(groupe == u.domaines[k].groupe && titulaire == u.domaines[k].titulaire)?;
-    if !u.disponible || u.domaines[k].quarantaine {
+    if !u.disponible.get() || u.domaines[k].quarantaine {
         return Err(Error::Quarantined);
     }
     if u.domaines[k].token.is_some() {
@@ -722,7 +813,7 @@ pub(crate) fn preparer(token: Token, droits: &[u8], iova: u64) -> Result<()> {
     let mut slot = UNITES.lock();
     let (u, k) = chercher(&mut slot, token.group)?;
     exige(
-        u.disponible
+        u.disponible.get()
             && !u.domaines[k].quarantaine
             && u.domaines[k].token == Some(token)
             && !u.domaines[k].did_present
@@ -789,7 +880,7 @@ pub(crate) fn preparer(token: Token, droits: &[u8], iova: u64) -> Result<()> {
             cadres.push(f.pa);
         }
         let mots = tables::construire_traductions(
-            u.registres.r64(8),
+            u.profil.cap,
             u.largeur,
             2,
             u.domaines[k].did,
@@ -830,7 +921,7 @@ pub(in crate::hardware) fn retirer_page_fermee(token: Token, iova: u64) -> Resul
     let (u, k) = chercher(&mut slot, token.group)?;
     let d = &u.domaines[k];
     exige(
-        u.disponible
+        u.disponible.get()
             && !d.quarantaine
             && d.token == Some(token)
             && d.did_present
@@ -886,7 +977,7 @@ pub(crate) fn retirer_ferme(token: Token) -> Result<()> {
     let mut slot = UNITES.lock();
     let (u, k) = chercher(&mut slot, token.group)?;
     exige(
-        u.disponible
+        u.disponible.get()
             && !u.domaines[k].quarantaine
             && u.domaines[k].token == Some(token)
             && !u.domaines[k].emprunt
@@ -927,7 +1018,7 @@ pub(in crate::hardware) fn router(
     }
     let (u, k) = chercher(&mut slot, token.group)?;
     exige(
-        u.disponible
+        u.disponible.get()
             && !u.domaines[k].quarantaine
             && u.domaines[k].token == Some(token)
             && u.domaines[k].did_present
@@ -987,6 +1078,47 @@ pub(super) fn couper_irq_quarantaine(token: Token) -> Result<()> {
     publier_route(u, k, None)
 }
 
+/// Dernier contrôle sous UNITES, après programmation du port et avant le
+/// premier accès bus. Aucun droit issu du seul emprunt de pages. L'écriture
+/// appartient au courtier de plateforme, jamais au demandeur Ring 3.
+#[cfg(feature = "vtd-natif-q35")]
+pub(super) fn ouvrir_bme_ethernet(
+    token: Token,
+    rid: u16,
+    index: usize,
+    commande: u16,
+    ecrire: impl FnOnce(u16) -> Result<()>,
+) -> Result<()> {
+    let mut slot = UNITES.lock();
+    let (u, k) = chercher(&mut slot, token.group)?;
+    let d = &u.domaines[k];
+    exige(
+        u.disponible.get()
+            && !d.quarantaine
+            && d.token == Some(token)
+            && d.sid == rid
+            && d.emprunt
+            && d.moteurs
+            && d.did_present
+            && !d.feuilles.is_empty()
+            && d.irq == Some((index, VECTEUR))
+            && d.route.is_some_and(|(v, _)| v == VECTEUR),
+    )?;
+    u.domaines[k].quarantaine = true;
+    u.verifier()?;
+    let ids = &u.domaines[k].identites;
+    let source = ids.iter().find(|i| i.rid == rid).ok_or(Error::Denied)?;
+    exige(source.classe_revision >> 8 == 0x020000 && ids.iter().all(|i| i.correspond(true)))?;
+    let nouveau =
+        novaos_vtd_multi::commande_emission(commande, source.vue.r16(4), source.vue.r16(4))
+            .ok_or(Error::Quarantined)?;
+    ecrire(nouveau)?;
+    u.verifier()?;
+    exige(source.vue.r16(4) == nouveau && ids.iter().all(|i| i.correspond(i.rid != rid)))?;
+    u.domaines[k].quarantaine = false;
+    Ok(())
+}
+
 /// Le bail garde les cadres épinglés pendant le travail du courtier. La file
 /// de l'unité reste disponible aux autres domaines pendant les transactions.
 #[cfg(feature = "vtd-natif-q35")]
@@ -1002,7 +1134,7 @@ pub(in crate::hardware) fn avec_pages<const N: usize, T>(
         let (u, k) = chercher(&mut slot, token.group)?;
         let d = &u.domaines[k];
         exige(
-            u.disponible
+            u.disponible.get()
                 && !d.quarantaine
                 && !d.emprunt
                 && d.did_present
@@ -1034,7 +1166,7 @@ pub(in crate::hardware) fn avec_pages<const N: usize, T>(
     let d = &mut u.domaines[k];
     exige(d.emprunt && d.token == Some(token))?;
     d.emprunt = false;
-    if resultat.is_err() || !u.disponible || d.quarantaine || u.verifier().is_err() {
+    if resultat.is_err() || !u.disponible.get() || d.quarantaine || u.verifier().is_err() {
         u.domaines[k].quarantaine = true;
         return Err(Error::Quarantined);
     }
@@ -1068,7 +1200,7 @@ fn terminer_drainage(token: Token) -> Result<()> {
     let mut slot = UNITES.lock();
     let (u, k) = chercher(&mut slot, token.group)?;
     exige(
-        u.disponible
+        u.disponible.get()
             && !u.domaines[k].quarantaine
             && u.domaines[k].token == Some(token)
             && !u.domaines[k].emprunt
@@ -1080,6 +1212,7 @@ fn terminer_drainage(token: Token) -> Result<()> {
     u.invalider(k, false)?;
     u.domaines[k].irq = None;
     u.domaines[k].moteurs = false;
+    u.verifier()?;
     u.domaines[k].quarantaine = false;
     Ok(())
 }
