@@ -491,6 +491,11 @@ fn interactive(
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     hal::interrupts::mask();
+    #[cfg(all(target_arch = "x86_64", feature = "live-admission-a8"))]
+    if let Some(lieu) = info.location() {
+        let fichier = lieu.file().rsplit('/').next().unwrap_or("?");
+        live_video::origine_inventaire(format_args!("{fichier}:{}", lieu.line()));
+    }
     #[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
     live_video::panique();
     smp::shutdown("panique", format_args!("Panique du noyau : {info}"))

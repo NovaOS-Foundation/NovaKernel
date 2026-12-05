@@ -193,6 +193,11 @@ pub(crate) fn shutdown(reason: &str, details: core::fmt::Arguments<'_>) -> ! {
             online & !ack
         ));
     }
+    #[cfg(all(target_arch = "x86_64", feature = "live-admission-a8"))]
+    if reason != "normal" && crate::live_smp::inventaire::en_cours() {
+        let (retrait, cycles) = crate::live_smp::inventaire::panne();
+        crate::live_video::cause_inventaire(reason, retrait, cycles);
+    }
     #[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
     crate::live_video::terminer(reason == "normal" && ack == expected);
     hal::cpu::park_local();

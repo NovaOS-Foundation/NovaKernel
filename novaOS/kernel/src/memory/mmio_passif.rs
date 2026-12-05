@@ -508,7 +508,7 @@ impl Observation<'_> {
         exiger_limine: bool,
         lecture: impl FnOnce(usize) -> Releve<T>,
     ) -> Releve<T> {
-        crate::heap::with_pages(|m| {
+        let valeur = crate::heap::with_pages(|m| {
             let mut couvert = false;
             for r in m.frames.regions() {
                 let Some(fin) = r.base.checked_add(r.length) else {
@@ -563,7 +563,12 @@ impl Observation<'_> {
             self.traces.retraits.set(self.traces.retraits.get().saturating_add(1));
             Ok(valeur)
         })
-        .map_err(|_| "mapping temporaire BSP")?
+        .map_err(|_| "mapping temporaire BSP")??;
+        // Hors verrou du tas, après preuve de retrait et lecture réussie.
+        // Les erreurs, les retraits douteux et les tentatives ne donnent aucun crédit.
+        #[cfg(feature = "live-admission-a8")]
+        crate::live_smp::inventaire::retrait(self.traces.retraits.get());
+        Ok(valeur)
     }
 
     fn page_chipset<T>(

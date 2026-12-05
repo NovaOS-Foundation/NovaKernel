@@ -262,6 +262,8 @@ extern "C" fn page_fault(address: u64, error: u64, pc: u64, cs: u64) -> ! {
             "Ring3",
         );
     }
+    #[cfg(feature = "live-admission-a8")]
+    crate::live_video::origine_inventaire(format_args!("#PF PC {pc:016x}"));
     crate::smp::shutdown(
         "exception",
         format_args!(
@@ -351,6 +353,8 @@ extern "C" fn exception(vector: u64, code: u64, pc: u64, cs: u64) -> ! {
             "Ring3",
         );
     }
+    #[cfg(feature = "live-admission-a8")]
+    crate::live_video::origine_inventaire(format_args!("Vect {vector} PC {pc:016x}"));
     if vector == 7 {
         crate::smp::shutdown("exception", format_args!("FPU/SIMD interdit : #NM"));
     } else {

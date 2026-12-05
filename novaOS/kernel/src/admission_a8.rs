@@ -1024,6 +1024,11 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
         }
     }
     ligne(&format!("Retraits verifies RO/NX/UC {} | retrait incertain {}",inv.traces.retraits.get(),u8::from(inv.traces.doute.get())));
+    if let Some((cycles, retrait)) = crate::live_smp::inventaire::ancien_seuil() {
+        ligne(&format!("R05 ancien seuil atteint sur IRQ | cycles {cycles} | dernier retrait {retrait}"));
+    } else if inv.traces.limite.get().is_some() {
+        ligne("R05 ancien seuil non observe sur IRQ pendant l'inventaire");
+    }
     let obstacle=inv.pont_natif.err()
         .or(inv.traces.refus_pci.get())
         .or(inv.inventaire_natif.as_ref().and_then(|r|r.as_ref().err().copied()))

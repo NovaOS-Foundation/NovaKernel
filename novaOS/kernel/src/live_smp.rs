@@ -27,9 +27,18 @@ static DERNIER_TSC: AtomicU64 = AtomicU64::new(0);
 const AVANT_CALIBRAGE: u64 = 1 << 35;
 static BUDGET: AtomicU64 = AtomicU64::new(AVANT_CALIBRAGE);
 
+#[cfg(feature = "live-admission-a8")]
+#[path = "suivi_inventaire.rs"]
+pub(crate) mod inventaire;
+
 pub(crate) fn stage(s: Stage) {
     let irq = hal::interrupts::Guard::new();
-    DERNIER_TSC.store(hal::timer::counter(), Ordering::Release);
+    let maintenant = hal::timer::counter();
+    DERNIER_TSC.store(maintenant, Ordering::Release);
+    #[cfg(feature = "live-admission-a8")]
+    if s == Stage::Bsp {
+        inventaire::debut(maintenant);
+    }
     NOVA6B_PROGRES[0].store(s as u64, Ordering::Release);
     if s == Stage::Topology {
         started(0);
@@ -96,7 +105,11 @@ pub(crate) fn check_time() {
     }
 }
 pub(crate) fn watchdog(_user: bool) {
-    if smp::index() == 0 { check_time(); }
+    if smp::index() == 0 {
+        #[cfg(feature = "live-admission-a8")]
+        inventaire::observer_irq();
+        check_time();
+    }
     #[cfg(feature = "live-smp-6b-pannes")]
     if _user && smp::index() == smp::count() - 1 && injection(4) {
         // Panne locale après interruption de Ring 3, avant sélection du prochain TCB.

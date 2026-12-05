@@ -228,6 +228,29 @@ pub fn refus(code: u8) {
     });
 }
 
+#[cfg(feature = "live-admission-a8")]
+pub(crate) fn cause_inventaire(motif: &str, retrait: u64, cycles: u64) {
+    // Lignes du calibrage, encore libres avant le lancement des AP.
+    surface(|slot| {
+        if let Some(s) = slot {
+            format_ligne(s, 17, format_args!("Cause {motif}"));
+            format_ligne(s, 18, format_args!("Retrait {retrait}"));
+            format_ligne(s, 19, format_args!("Cycles BSP {cycles}"));
+        }
+    });
+}
+
+#[cfg(feature = "live-admission-a8")]
+pub(crate) fn origine_inventaire(args: core::fmt::Arguments<'_>) {
+    if crate::live_smp::inventaire::en_cours() {
+        surface(|slot| {
+            if let Some(s) = slot {
+                format_ligne(s, 20, args);
+            }
+        });
+    }
+}
+
 pub fn panique() {
     let etat = NOVA6A_JOURNAL.load(Ordering::Acquire);
     if etat >> 16 == 0 {
