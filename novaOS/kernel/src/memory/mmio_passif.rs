@@ -199,20 +199,31 @@ impl Observation<'_> {
         {
             return Err("route racine ou attributs PI ECAM");
         }
+        self.efi_exact(f, b, fin, false)
+    }
+
+    fn efi_exact(&self, f: apertures::FaitPi, b: u64, fin: u64, hors_runtime: bool) -> Releve<()> {
         let touche = |a: u64, z: u64| a < fin && b < z;
         // Un descripteur EFI MMIO exact, sans alias virtuel. Un trou de
         // carte ou un titre Runtime partagé ne confirme pas la réservation.
-        if !(40..=256).contains(&self.pas) || self.pas % 8 != 0 || self.carte.len() % self.pas != 0 {
-            return Err("pas EFI ECAM");
+        if self.carte.is_empty()
+            || !(40..=256).contains(&self.pas)
+            || self.pas % 8 != 0
+            || self.carte.len() % self.pas != 0
+        {
+            return Err("pas EFI MMIO");
         }
         let mut vu = false;
         for d in self.carte.chunks_exact(self.pas) {
             let mot = |i: usize| u64::from_le_bytes(d[i..i + 8].try_into().unwrap());
             let a = mot(8);
+            if a % PAGE != 0 || mot(24) == 0 {
+                return Err("geometrie EFI MMIO");
+            }
             let z = mot(24)
                 .checked_mul(PAGE)
                 .and_then(|t| a.checked_add(t))
-                .ok_or("fin EFI ECAM")?;
+                .ok_or("fin EFI MMIO")?;
             if touche(a, z) {
                 if vu
                     || (a, z) != (b, fin)
@@ -220,12 +231,96 @@ impl Observation<'_> {
                     || mot(16) != 0
                     || mot(32) != f.attributs
                 {
-                    return Err("carte EFI et PI ECAM discordantes");
+                    return Err("plage, type, alias ou attributs EFI/PI discordants");
                 }
                 vu = true;
             }
         }
-        vu.then_some(()).ok_or("reservation EFI ECAM absente")
+        // EDK II CoreGetMemoryMap omet le MMIO non Runtime. Un silence
+        // est neutre seulement après identification PI complète du producteur.
+        (vu || (hors_runtime && f.attributs == 1))
+            .then_some(())
+            .ok_or("reservation EFI MMIO absente")
+    }
+
+    // Aucune délégation. Seuls les appels qui ont déjà vérifié la route
+    // matérielle du MCH ou du DRHD peuvent consommer cette concordance.
+    // Opposer les exclusions à toute l'étendue, même entre deux pages lues.
+    fn allocation_chipset(
+        &self,
+        f: apertures::FaitPi,
+        titre: (u64, u64),
+        drhd: Option<(u64, u64)>,
+    ) -> Releve<()> {
+        f.producteur_chipset(titre)?;
+        let (b, n) = titre;
+        let fin = b.checked_add(n).ok_or("fin chipset")?;
+        let r = self.ressources.ok_or("inventaire absent")?;
+        r.verifier_faits()?;
+        if !r.pi_complet || self.traces.refus_pci.get().is_some() || self.traces.doute.get() {
+            return Err("inventaire incomplet ou retrait douteux");
+        }
+        let (a, t) = drhd.unwrap_or(titre);
+        let z = a.checked_add(t).ok_or("fin couverture EFI")?;
+        if b < a || fin > z {
+            return Err("page hors couverture EFI");
+        }
+        self.efi_exact(f, a, z, true)?;
+        self.natif.ok_or("provenance PCI absente")?.exclure(b, n)?;
+        self.exclure_rcrb(titre)?;
+        let ecam = r
+            .pont
+            .and_then(|x| apertures::ecam_decode(x.0))
+            .ok_or("PCIEXBAR absent")?;
+        if r.conflit_fixe(b, fin)
+            || apertures::plages(r.pci)
+                .chain(apertures::plages(r.plateforme))
+                .chain(core::iter::once(ecam))
+                .any(|(a, t)| a < fin && a.checked_add(t).is_none_or(|z| z > b))
+        {
+            return Err("collision chipset PCI ou plateforme");
+        }
+        if self.ecam.iter().any(|x| {
+            x.base < fin
+                && x.base
+                    .checked_add((u64::from(x.last_bus) + 1) << 20)
+                    .is_none_or(|z| z > b)
+        }) {
+            return Err("collision chipset MCFG");
+        }
+        if self
+            .unites
+            .unites
+            .iter()
+            .any(|&a| a < fin && a.saturating_add(PAGE) > b && !(drhd.is_some() && a == b))
+        {
+            return Err("collision chipset DRHD");
+        }
+        for p in (b..fin).step_by(PAGE as usize) {
+            decodeurs::exclure_acpi(
+                p,
+                self.exclusions,
+                self.unites
+                    .reservations
+                    .iter()
+                    .map(|(_, r)| (r.debut, r.octets)),
+            )?;
+        }
+        // L'absence d'un descripteur Limine MMIO est permise comme avant.
+        // Refuser toute mémoire exploitable même hors de la page consultée.
+        crate::heap::with_pages(|m| {
+            for x in m.frames.regions() {
+                if x.entry_type != EntryType::RESERVED
+                    && x.length != 0
+                    && x.base < fin
+                    && x.base.checked_add(x.length).is_none_or(|z| z > b)
+                {
+                    return Ok(Err("collision Limine chipset"));
+                }
+            }
+            Ok(Ok(()))
+        })
+        .map_err(|_| "carte Limine chipset")?
     }
 
     // Un trou MCFG interdit une lecture mais ne rétrécit jamais la zone
@@ -306,7 +401,7 @@ impl Observation<'_> {
         .map_err(|_| "carte Limine ECAM")?
     }
 
-    fn verifier_page(&self, p: u64, configuration: bool, bar_normalise: Option<(u64,u64)>, gcd_usb: Option<(u64,u64)>, drhd:bool) -> Releve<()> {
+    fn verifier_page(&self, p: u64, configuration: bool, bar_normalise: Option<(u64,u64)>, gcd_usb: Option<(u64,u64)>, drhd:Option<(u64,u64)>) -> Releve<()> {
         let fin = p.checked_add(PAGE).ok_or("fin de page")?;
         if self.ressources.is_some_and(|r| r.conflit_fixe(p,fin)) {
             return Err("exclusion fixe PCI");
@@ -337,12 +432,15 @@ impl Observation<'_> {
         if let Some(r)=self.ressources {
             for (i,(b,n)) in apertures::plages(r.interdits).enumerate() {
                 if b>=fin || b+n<=p || gcd_usb==Some((b,n)) {continue}
-                if let Some((nom,titre))=self.titre(p,configuration,drhd) {
+                if let Some((nom,titre))=self.titre(p,configuration,drhd.is_some()) {
                     let f=r.fait(i).ok_or("provenance PI absente")?;
                     let preuve=if configuration && f.titulaire==17 {
                         self.route_ecam(f,titre)
                     } else if r.pi_complet && (b,n)==(f.base,f.taille) && f.compatible(titre,configuration) {
                         Ok(())
+                    } else if !configuration && bar_normalise.is_none() && gcd_usb.is_none()
+                        && (b,n)==(f.base,f.taille) && f.titulaire!=0 {
+                        self.allocation_chipset(f,titre,drhd)
                     } else {Err("ressource PI occupee ou incompatible")};
                     let ok=preuve.is_ok();
                     Traces::noter(&self.traces.pi,Constat{page:p,cible:nom,base:b,taille:n,
@@ -435,7 +533,7 @@ impl Observation<'_> {
         if self.ressources.is_none() || self.unites.unites.contains(&p) {
             return Err("propriete chipset ambigue");
         }
-        self.verifier_page(p, configuration, None, None,false)?;
+        self.verifier_page(p, configuration, None, None,None)?;
         let natif=self.natif.filter(|_|self.fonctions.iter().any(|f|
             (f.segment,f.bus,f.devfn)==(0,0,0) &&
             matches!(decodeurs::famille(f.ident,f.classe),Ok(Famille::Skylake|Famille::TigerLake))));
@@ -909,7 +1007,7 @@ impl Observation<'_> {
                 pont.mch.is_some_and(|b| (b..b+pont.famille.etendue_mch()).contains(&page)) {
                 return Err("page hors BAR ou recouvrement chipset");
             }
-            self.verifier_page(page,false,Some((p,bar.2)),gcd,false)?;
+            self.verifier_page(page,false,Some((p,bar.2)),gcd,None)?;
             lecture::description_efi(self.carte,self.pas,page)?;
             Ok(())
         };
@@ -1032,8 +1130,69 @@ impl Observation<'_> {
         Ok(d)
     }
 
-    pub(crate) fn drhd(&self, p: u64, pont: Option<&Pont>, decodeurs: Decodeurs, portee: Portee)
-        -> Releve<(&'static str, lecture::Capacites)> {
+    // EDK II peut fusionner des MMIO adjacents dans GetMemoryMap.
+    // Accepter cette représentation seulement si CHAQUE page possède son
+    // propre titre PI exact, son décodeur et sa portée DMAR. Aucun trou,
+    // suffixe inconnu, titre PI agrégé ou lecture des unités voisines.
+    fn enveloppe_drhd(
+        &self,
+        p: u64,
+        d: Decodeurs,
+        role: &impl Fn(u64) -> Releve<Portee>,
+    ) -> Releve<(u64, u64)> {
+        let r = self.ressources.ok_or("carte PI absente")?;
+        if !(40..=256).contains(&self.pas) || self.pas % 8 != 0 || self.carte.len() % self.pas != 0 {
+            return Err("pas EFI DRHD");
+        }
+        for e in self.carte.chunks_exact(self.pas) {
+            let mot = |i: usize| u64::from_le_bytes(e[i..i + 8].try_into().unwrap());
+            let b = mot(8);
+            let n = mot(24).checked_mul(PAGE).ok_or("taille EFI DRHD")?;
+            let z = b.checked_add(n).ok_or("fin EFI DRHD")?;
+            if p < b || p >= z || n <= PAGE || mot(32) >> 63 == 0 {
+                continue;
+            }
+            if b % PAGE != 0 || mot(24) > self.unites.unites.len() as u64 || !r.pi_complet {
+                return Err("MMIO Runtime plus large que les unites prouvees");
+            }
+            r.verifier_faits()?;
+            for a in (b..z).step_by(PAGE as usize) {
+                if self.unites.unites.iter().filter(|&&v| v == a).count() != 1 {
+                    return Err("page sans DRHD unique dans MMIO Runtime");
+                }
+                d.source(a, role(a)?)?;
+                let f = apertures::plages(r.interdits)
+                    .position(|v| v == (a, PAGE))
+                    .and_then(|i| r.fait(i))
+                    .ok_or("titre PI individuel absent dans MMIO Runtime")?;
+                f.producteur_chipset((a, PAGE))?;
+                self.verifier_page(a, false, None, None, Some((b, n)))?;
+            }
+            return Ok((b, n));
+        }
+        Ok((p, PAGE))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drhd(
+        &self,
+        p: u64,
+        pont: Option<&Pont>,
+        d: Decodeurs,
+        portee: Portee,
+    ) -> Releve<(&'static str, lecture::Capacites)> {
+        self.drhd_portees(p, pont, d, |a| {
+            if a == p {
+                Ok(portee)
+            } else {
+                Err("portee non fournie")
+            }
+        })
+    }
+
+    pub(crate) fn drhd_portees(&self, p:u64, pont:Option<&Pont>, decodeurs:Decodeurs,
+        role:impl Fn(u64)->Releve<Portee>) -> Releve<(&'static str,lecture::Capacites)> {
+        let portee=role(p)?;
         if let Some(e)=self.traces.refus_pci.get() {return Err(e);}
         if self.traces.doute.get() {return Err("retrait precedent incertain");}
         let r = self.ressources.ok_or("inventaire des ressources PCI incomplet")?;
@@ -1058,9 +1217,10 @@ impl Observation<'_> {
             autre => autre,
         };
         let source = source?;
-        self.verifier_page(p,false,None,None,true)?;
         let natif=self.natif.is_some() && h.famille!=Famille::Q35 && decodeurs.contient(p);
-        let efi=if let Some((nom,titre))=self.titre(p,false,true).filter(|_|natif) {
+        let titre=if natif {self.enveloppe_drhd(p,decodeurs,&role)?} else {(p,PAGE)};
+        self.verifier_page(p,false,None,None,Some(titre))?;
+        let efi=if let Some((nom,_))=self.titre(p,false,true).filter(|_|natif) {
             self.efi_native(p,nom,titre,natives::Nature::Vtd)?
         } else if natif {
             natives::Attribution::page(p,natives::Nature::Vtd)?.carte_efi(self.carte,self.pas)?;

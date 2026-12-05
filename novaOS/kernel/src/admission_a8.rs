@@ -57,6 +57,9 @@ pub(crate) mod registres_usb;
 #[cfg(any(feature="photo-decodeurs",feature="novalogs-diagnostic-q35"))]
 #[path = "../../boot/preparation-a8/annexe_optique.rs"]
 mod annexe_optique;
+#[cfg(any(feature="photo-decodeurs",feature="novalogs-diagnostic-q35"))]
+#[path = "../../boot/preparation-a8/collecte_pi.rs"]
+mod collecte_pi;
 
 #[cfg(any(feature="photo-decodeurs",feature="novalogs-diagnostic-q35"))]
 fn interruption(t:&firmware::mmio::Traces)->alloc::string::String {
@@ -68,39 +71,92 @@ fn interruption(t:&firmware::mmio::Traces)->alloc::string::String {
 }
 
 #[cfg(any(feature="photo-decodeurs",feature="novalogs-diagnostic-q35"))]
-fn completer_collecte(inv:&Capture,data:&mut Vec<u8>)->Result<(),&'static str> {
-    let veto=match inv.inventaire_natif.as_ref() {
-        Some(Ok(_))=>"",
-        Some(Err(e))=>*e,
-        None=>inv.pont_natif.as_ref().err().copied().unwrap_or("inventaire non etabli"),
+fn completer_collecte(inv: &Capture, data: &mut Vec<u8>) -> Result<(), &'static str> {
+    let veto = match inv.inventaire_natif.as_ref() {
+        Some(Ok(_)) => "",
+        Some(Err(e)) => *e,
+        None => inv
+            .pont_natif
+            .as_ref()
+            .err()
+            .copied()
+            .unwrap_or("inventaire non etabli"),
     };
-    let t=&inv.traces;
-    let veto=t.refus_pci.get().unwrap_or(veto);
-    let vues=t.etendues.borrow();
-    annexe_optique::ajouter(data,t.retraits.get(),t.doute.get(),veto,&interruption(t),|a|{
-        for f in &inv.fonctions {
-            let id=(f.segment,f.bus,f.devfn);
-            let v=vues.as_deref().unwrap_or(&[]).iter().find(|e|e.adresse==id);
-            a.fonction(id,f.ident,f.classe,v.map(|e|(e.refus,e.mots.as_slice())))?;
-        }
-        if let Some(s)=&inv.structures {
-            for &(seg,p,_) in &s.drhd {
-                let verdict=if t.doute.get() {Err("retrait incertain")}
-                else if !veto.is_empty() {Err(veto)}
-                else if seg!=0 {Err("segment non admis")} else {
-                    inv.registres.iter().find(|(base,_)|*base==p)
-                        .ok_or("couverture DMAR non resolue")
-                        .and_then(|(_,r)|r.as_ref().map_err(|e|*e))
-                        .map(|(_,v)|(v.version,v.cap,v.ecap,v.gsts,v.fsts))
-                };
-                a.unite(seg,p,verdict)?;
+    let t = &inv.traces;
+    let veto = t.refus_pci.get().unwrap_or(veto);
+    let vues = t.etendues.borrow();
+    annexe_optique::ajouter(
+        data,
+        t.retraits.get(),
+        t.doute.get(),
+        veto,
+        &interruption(t),
+        |a| {
+            for f in &inv.fonctions {
+                let id = (f.segment, f.bus, f.devfn);
+                let v = vues
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .find(|e| e.adresse == id);
+                a.fonction(
+                    id,
+                    f.ident,
+                    f.classe,
+                    v.map(|e| (e.refus, e.mots.as_slice())),
+                )?;
             }
-        }
-        Ok(())
-    })
+            if let Some(s) = &inv.structures {
+                for &(seg, p, _) in &s.drhd {
+                    let verdict = if t.doute.get() {
+                        Err("retrait incertain")
+                    } else if !veto.is_empty() {
+                        Err(veto)
+                    } else if seg != 0 {
+                        Err("segment non admis")
+                    } else {
+                        inv.registres
+                            .iter()
+                            .find(|(base, _)| *base == p)
+                            .ok_or("couverture DMAR non resolue")
+                            .and_then(|(_, r)| r.as_ref().map_err(|e| *e))
+                            .map(|(_, v)| (v.version, v.cap, v.ecap, v.gsts, v.fsts))
+                    };
+                    a.unite(seg, p, verdict)?;
+                }
+            }
+            a.cartes(inv.cartes_detail.as_ref().map_err(|e| *e)?)?;
+            #[cfg(feature = "novalogs-usb-natif")]
+            match &inv.usb {
+                Err(e) => a.origine(None, e)?,
+                Ok((o, _)) => {
+                    let rid =
+                        (u32::from(o.segment) << 16) | (u32::from(o.bus) << 8) | u32::from(o.devfn);
+                    let motif = match &inv.xhci {
+                        Ok(v) => v.obstacle(),
+                        Err(e) => *e,
+                    };
+                    a.origine(
+                        Some((
+                            rid,
+                            o.secteur,
+                            o.blocs,
+                            o.lun,
+                            o.gcd,
+                            &o.route[..o.profondeur],
+                        )),
+                        motif,
+                    )?;
+                }
+            }
+            Ok(())
+        },
+    )
 }
 
 pub(super) struct Capture {
+    #[cfg(any(feature="photo-decodeurs",feature="novalogs-diagnostic-q35"))]
+    cartes_detail: Result<annexe_optique::Cartes,&'static str>,
     #[cfg(feature = "novalogs-usb-natif")]
     xhci: Result<registres_usb::Etat, &'static str>,
     #[cfg(feature = "novalogs-usb-natif")]
@@ -222,6 +278,8 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
         },
     )
     .map_err(|_| "inventaire ACPI invalide")?;
+    #[cfg(any(feature="photo-decodeurs",feature="novalogs-diagnostic-q35"))]
+    let mut cartes_detail=Ok(annexe_optique::Cartes::default());
     let mut registres = Vec::new();
     let mut pcie_natif=Vec::new();
     let traces=firmware::mmio::Traces::default();
@@ -262,7 +320,11 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
                     if inv.origines.is_some() {inventaire_natif=Some(obs.recenser(h));}
                     #[cfg(feature = "novalogs-usb-natif")]
                     if let Ok((o,i)) = &usb {
-                        xhci = if inv.diagnostic.is_some_and(|d|d.etape==0 && d.detail&48!=0) {
+                        xhci = if let Some(m)=traces.refus_pci.get() {
+                            Err(m)
+                        } else if traces.doute.get() {
+                            Err("retrait incertain")
+                        } else if inv.diagnostic.is_some_and(|d|d.etape==0 && d.detail&48!=0) {
                             Err("exclusions natives sans droit xHCI")
                         } else {
                             // Une attribution chipset ne vaut jamais pour l'observation USB.
@@ -293,14 +355,18 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
                     .chain(c.unites.iter().filter(|&&p|!reseau(p))) {
                     let lire = || {
                         let desc = structures.as_ref().ok_or("declarations DRHD manquantes")?;
-                        let (_, _, defaut) = desc.drhd.iter().find(|&&(seg, b, _)| seg == 0 && b == p)
-                            .ok_or("DRHD non attribuee au segment zero")?;
-                        let portee = desc.directes.iter().find(|x| x.0 == p)
-                            .map(|&(_, genre, dev, f)| (genre, dev, f));
-                        obs.drhd(p, pont.as_ref().ok(), decodeurs?, rapport::decodeurs::portee(*defaut, portee))
+                        obs.drhd_portees(p, pont.as_ref().ok(), decodeurs?, |p| {
+                            let (_, _, defaut) = desc.drhd.iter().find(|&&(seg, b, _)| seg == 0 && b == p)
+                                .ok_or("DRHD non attribuee au segment zero")?;
+                            let portee = desc.directes.iter().find(|x| x.0 == p)
+                                .map(|&(_, genre, dev, f)| (genre, dev, f));
+                            Ok(rapport::decodeurs::portee(*defaut, portee))
+                        })
                     };
                     registres.push((p, lire()));
                 }
+                #[cfg(any(feature="photo-decodeurs",feature="novalogs-diagnostic-q35"))]
+                { cartes_detail=collecte_pi::copier(&obs,&photo); }
             }
         }
     }
@@ -309,6 +375,8 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
     #[cfg(feature = "novalogs-diagnostic-q35")]
     annexes.carte(carte);
     Ok(Capture {
+        #[cfg(any(feature="photo-decodeurs",feature="novalogs-diagnostic-q35"))]
+        cartes_detail,
         #[cfg(feature = "novalogs-usb-natif")]
         usb,
         #[cfg(feature = "novalogs-usb-natif")]
@@ -716,7 +784,11 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
                 f.cible,if f.refus {"veto"} else {"compatible"},f.page,f.base,f.taille,f.genre,f.attr));
             if origine=="PI" {
                 let titulaire=match f.titulaire {0=>"aucun handle",1=>"image inconnue",2=>"appareil inconnu",
-                    3=>"image et appareil inconnus",5=>"image du pont",7=>"image et racine du pont",9=>"reservation coeur DXE",17=>"image inconnue | route racine recoupee",_=>"inconnu"};
+                    3=>"image et appareil inconnus",5=>"image du pont",7=>"image et racine du pont",9=>"reservation coeur DXE",17=>"image inconnue | route racine recoupee",
+                    33=>"coeur DXE Boot recoupe",65=>"pont unique Boot recoupe",
+                    129=>"autre image Boot",257=>"image hors Boot ou carte incompatible",
+                    513=>"preuve PI incoherente",1025=>"route non recoupee",
+                    2049=>"sans LoadedImage",_=>"inconnu"};
                 ligne(&format!(" PI capacites {:016x} titulaire {titulaire}",f.caps));
             }
         }
@@ -732,7 +804,7 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
             ligne(&format!(" PCIe {:04x} FLIT support {} | taille annoncee {} DW | aucun journal lu",
                 r.flags,u8::from(r.flit()),r.annonce()));
             if r.opaque {
-                ligne(" Intel 9a23 | taille reelle inconnue | suffixe ECAM exclu jusqu'a +1000 | aucun droit");
+                ligne(&format!(" Intel {:04x} | taille reelle inconnue | suffixe ECAM exclu jusqu'a +1000 | aucun droit",r.ident>>16));
             }
         }
         for r in t.canaux.iter().flatten() {
