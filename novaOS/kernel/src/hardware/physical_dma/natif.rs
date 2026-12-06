@@ -542,8 +542,12 @@ pub(in crate::hardware) unsafe fn installer(
         publier(f, ligne);
     }
     exige(fermes() && froide(r, profil))?;
-    r.w64(0x20, u.service[0].pa);
-    r.w32(0x18, RTPS);
+    exige(novaos_vtd_multi::remise_plateforme::installer_froide(
+        || r.r32(0x1c), || r.r64(0x20), || {
+            r.w64(0x20, u.service[0].pa);
+            r.w32(0x18, RTPS);
+        },
+    ))?;
     u.attendre(RTPS)?;
     r.w64(0xb8, u.irta()); // 256 IRTE, toutes absentes.
     r.w32(0x18, IRTPS);

@@ -438,6 +438,11 @@ impl Observation<'_> {
     }
 
     fn verifier_page(&self, p: u64, configuration: bool, bar_normalise: Option<(u64,u64)>, gcd_usb: Option<(u64,u64)>, drhd:Option<(u64,u64)>) -> Releve<()> {
+        self.verifier_page_titree(p,configuration,bar_normalise,gcd_usb,drhd,None)
+    }
+
+    fn verifier_page_titree(&self,p:u64,configuration:bool,bar_normalise:Option<(u64,u64)>,
+        gcd_usb:Option<(u64,u64)>,drhd:Option<(u64,u64)>,titre:Option<&mac_passif::delegation::Lecture<'_>>)->Releve<()> {
         let _temps=self.traces.temps.exclusions.debut();
         let fin = p.checked_add(PAGE).ok_or("fin de page")?;
         if self.ressources.is_some_and(|r| r.conflit_fixe(p,fin)) {
@@ -469,6 +474,15 @@ impl Observation<'_> {
         if let Some(r)=self.ressources {
             for (i,(b,n)) in apertures::plages(r.interdits).enumerate() {
                 if b>=fin || b+n<=p || gcd_usb==Some((b,n)) {continue}
+                if let Some(t)=titre {
+                    let (debut,longueur)=t.enfant.bar;
+                    if !configuration && gcd_usb.is_none() && drhd.is_none() &&
+                        bar_normalise==Some(t.enfant.bar) && debut<=p && fin<=debut+longueur &&
+                        i==t.index && (b,n)==t.enfant.racine {
+                        t.verifier(self)?;
+                        continue
+                    }
+                }
                 if let Some((nom,titre))=self.titre(p,configuration,drhd.is_some()) {
                     let f=r.fait(i).ok_or("provenance PI absente")?;
                     let preuve=if configuration && f.titulaire==17 {
@@ -1476,4 +1490,4 @@ impl Observation<'_> {
 }
 
 #[path="mac_passif.rs"]
-mod mac_passif;
+pub(crate) mod mac_passif;

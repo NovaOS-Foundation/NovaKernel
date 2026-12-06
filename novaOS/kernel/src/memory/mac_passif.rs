@@ -3,6 +3,8 @@
 use super::*;
 use alloc::{format, string::String, vec::Vec};
 use core::fmt::Write;
+#[path = "delegation_mac.rs"]
+pub(crate) mod delegation;
 #[path = "../../../user/ethernet-pci/lecture_bornee.rs"]
 mod mac;
 use crate::admission_a8::rapport::photo_decodeurs::Photo;
@@ -46,13 +48,33 @@ impl Observation<'_> {
         inventaire: bool,
         sortie: &mut Vec<(u32, String)>,
     ) -> Releve<()> {
+        self.relever_avec_titre(h, d, photo, inventaire, sortie, None)
+    }
+
+    pub(crate) fn relever_avec_titre(
+        &self,
+        h: &Pont,
+        d: Releve<Decodeurs>,
+        photo: &Photo,
+        inventaire: bool,
+        sortie: &mut Vec<(u32, String)>,
+        mut remise: Option<((u16, u8, u8), &mut delegation::Gel<'_>)>,
+    ) -> Releve<()> {
         for f in self.fonctions {
             let Some(mac) = mac::profil(f.ident, f.classe) else {
                 continue;
             };
             let rid = (u32::from(f.segment) << 16) | (u32::from(f.bus) << 8) | u32::from(f.devfn);
             let mut s = format!("MAC {mac:?} RID {rid:08x} | DMA IRQ refuses | PHY non remis");
-            let resultat = self.sonder_mac(h, d, photo, inventaire, f, mac, &mut s);
+            let titre = if remise
+                .as_ref()
+                .is_some_and(|x| x.0 == (f.segment, f.bus, f.devfn))
+            {
+                remise.take().map(|x| x.1)
+            } else {
+                None
+            };
+            let resultat = self.sonder_mac(h, d, photo, inventaire, f, mac, &mut s, titre);
             if let Err(e) = resultat {
                 let _ = write!(s, "\nBAR0 refuse | {e}");
             }
@@ -73,6 +95,7 @@ impl Observation<'_> {
         f: &Fonction,
         mac: mac::Mac,
         s: &mut String,
+        remise: Option<&mut delegation::Gel<'_>>,
     ) -> Releve<()> {
         if self.traces.doute.get() {
             return Err("retrait incertain");
@@ -172,10 +195,10 @@ impl Observation<'_> {
             return Err("PI incomplet");
         }
         r.verifier_faits()?;
-        let n = self
+        let (racine, n) = self
             .natif
             .ok_or("registre absent")?
-            .bar_ethernet(a, amont, base)?;
+            .hierarchie_ethernet(a, amont, base)?;
         if n < mac.minimum() as u64 {
             return Err("BAR0 trop court");
         }
@@ -192,27 +215,43 @@ impl Observation<'_> {
         let _ = write!(s, "\nBAR0 +{n:x}");
         // Valider toutes les pages nécessaires avant la première lecture.
         let pages = mac.pages();
-        for &delta in pages {
-            let p = base + delta as u64;
+        let enfant = delegation::Enfant {
+            racine,
+            bar: (base, n),
+            adresse: a,
+            ident: f.ident,
+            classe: f.classe,
+        };
+        // Une plage PI libre ne démontre ni la provenance ni l'exclusivité.
+        let titre =
+            delegation::ouvrir(self, enfant, remise.ok_or("delegation exclusive absente")?)?;
+        let verifier = || titre.verifier(self);
+        // Aucun accès MAC avant contrôle de l'enfant entier, trous compris.
+        for p in (base..base + n).step_by(PAGE as usize) {
             voisins(h, d, photo, p)?;
-            self.verifier_page(p, false, Some((base, n)), None, None)?;
-            // Compter toutes les intersections, même un fragment qui ne
-            // contient pas la page entière. Vérifier avant de poser le BAR.
-            let mut couvert = false;
-            for (b, t) in apertures::plages(r.plateforme) {
-                let fin = b.checked_add(t).ok_or("fin PI")?;
-                if b >= p + PAGE || fin <= p {
-                    continue;
-                }
-                if couvert || (b | t) % PAGE != 0 || b > p || fin < p + PAGE {
-                    return Err("PI MMIO ambigu ou partiel");
-                }
-                couvert = true;
-            }
-            if !couvert {
-                return Err("PI MMIO libre UC non unique");
-            }
+            self.verifier_page_titree(p, false, Some((base, n)), None, None, Some(&titre))?;
             lecture::description_efi(self.carte, self.pas, p)?;
+            let ok = crate::heap::with_pages(|m| {
+                let mut couvert = false;
+                for r in m.frames.regions() {
+                    let Some(z) = r.base.checked_add(r.length) else {
+                        return Ok(false);
+                    };
+                    if r.length == 0 || r.base >= p + PAGE || z <= p {
+                        continue;
+                    }
+                    if couvert || r.entry_type != EntryType::RESERVED || r.base > p || z < p + PAGE
+                    {
+                        return Ok(false);
+                    }
+                    couvert = true;
+                }
+                Ok(p <= PHYS_MASK && m.space.verifier_sans_alias(&m.frames, p).is_ok())
+            })
+            .map_err(|_| "carte CPU")?;
+            if !ok {
+                return Err("alias CPU ou Limine enfant");
+            }
         }
         let passage = || {
             let mut mots = [0; 8];
@@ -220,10 +259,12 @@ impl Observation<'_> {
                 if config()? != etat {
                     return Err("configuration changee");
                 }
+                verifier()?;
                 self.lire(base + delta as u64, false, |va| {
                     for (i, &o) in mac.mots().iter().enumerate() {
                         if (o & !4095) == delta {
                             // Précédemment borné, page temporaire RO/NX/UC.
+                            verifier()?;
                             mots[i] =
                                 unsafe { mac.lire(va, delta, o) }.ok_or("mot MAC inaccessible")?;
                         }
@@ -234,22 +275,33 @@ impl Observation<'_> {
             if config()? != etat {
                 return Err("configuration changee");
             }
+            verifier()?;
             Ok(mots)
         };
         let mots = passage()?;
         if passage()? != mots {
             return Err("MAC instable");
         }
+        let indices = if mac == mac::Mac::Tgp {
+            Some(mac::indices_tgp(mots).ok_or("lecture TGP invalide")?)
+        } else {
+            None
+        };
         s.push_str("\nBAR0 RO stable");
         for (&o, x) in mac.mots().iter().zip(mots) {
             let _ = write!(s, " {o:x}={x:08x}");
         }
-        if mac == mac::Mac::Tgp {
+        if let Some(t) = indices {
             let _ = write!(
                 s,
-                "\nSWFLAG {} indice gestion {} | agent non exclu",
-                mots[4] >> 5 & 1,
-                mac::gestion_suspecte(mots[6], mots[5])
+                "\nSWFLAG {} indice gestion {} | agent non exclu\nIMS nul {} RX/TX arretes {} indices repos {} lien {} couplage reset PHY {} | drainage non prouve",
+                u8::from(t.verrou),
+                t.gestion,
+                t.irq_masquees,
+                t.rx_tx_arretes,
+                t.vidange_observee,
+                t.liaison,
+                t.reset_phy_lie_pci
             );
         }
         Ok(())

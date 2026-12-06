@@ -934,7 +934,7 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
                     33=>"coeur DXE Boot recoupe",65=>"pont unique Boot recoupe",
                     129=>"autre image Boot",257=>"image hors Boot ou carte incompatible",
                     513=>"preuve PI incoherente",1025=>"route non recoupee",
-                    2049=>"sans LoadedImage",_=>"inconnu"};
+                    2049=>"sans LoadedImage",4097=>"pont parent sans delegation implicite",_=>"inconnu"};
                 ligne(&format!(" PI capacites {:016x} titulaire {titulaire}",f.caps));
             }
         }

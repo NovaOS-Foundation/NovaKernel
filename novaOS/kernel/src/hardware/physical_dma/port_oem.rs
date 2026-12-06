@@ -147,11 +147,12 @@ impl<'a, K: Eq> Port<'a, K> {
                     && self.mot(0x1480)? & 3 == 0
             }
             Mac::Tgp => {
-                self.mot(0xd0)? == 0
-                    && self.mot(8)? & 0x80000 == 0
-                    && self.mot(0x100)? & 2 == 0
-                    && self.mot(0x400)? & 2 == 0
-                    && self.mot(0x5f04)? & 4096 != 0
+                let mut mots = [0; 8];
+                for (m, &o) in mots.iter_mut().zip(Mac::Tgp.mots()) {
+                    *m = self.mot(o)?;
+                }
+                let t = lecture::indices_tgp(mots)?;
+                !t.gestion && t.irq_masquees && t.rx_tx_arretes && t.vidange_observee
             }
         };
         ok.then_some(())
@@ -400,6 +401,25 @@ mod tests {
             assert_eq!(b.pci[1], 0x80100402);
             assert!(p.appliquer(&7, Ordre::Prendre, Some(paire)).is_none());
             assert!(p.mot(0xc0).is_none() && p.mot(0x1600).is_none());
+        }
+    }
+    #[test]
+    fn indices_tgp_ne_valent_pas_remise_phy() {
+        for (o, x) in [
+            (8, 0x80000),
+            (0xd0, 1),
+            (0x100, 2),
+            (0x400, 2),
+            (0x5f04, 0),
+            (8, u32::MAX),
+        ] {
+            let (mut b, t) = banc(true);
+            let mut p = unsafe { ouvrir(&raw mut *b, &t) }.unwrap();
+            let (paire, _) = transition_initiale(&p).unwrap();
+            b.bar[o / 4] = x;
+            assert!(p.appliquer(&7, Ordre::Prendre, Some(paire)).is_none());
+            assert_eq!(b.bar[0xf00 / 4], paire[0]);
+            assert_eq!(p.etat, Etat::Quarantaine);
         }
     }
     #[test]

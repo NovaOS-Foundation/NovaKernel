@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: MIT
+//! Une seule observation pendant un gel exclusif. Aucun constructeur depuis
+//! la carte PI, une adresse de handle, un rapport ou une donnée Ring 3.
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Epoque {
+    pub boot: [u8; 32],
+    pub generation: u64,
+    pub cle_efi: usize,
+    pub producteur: [u8; 32],
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Enfant {
+    pub racine: (u64, u64),
+    pub bar: (u64, u64),
+    pub adresse: (u16, u8, u8),
+    pub ident: u32,
+    pub classe: u32,
+}
+pub(crate) struct Etat<'a> {
+    pub epoque: Epoque,
+    pub carte: &'a [u8],
+    pub pas: usize,
+    pub enfant: Enfant,
+    pub concurrents: &'a [(u64, u64)],
+}
+pub(crate) struct Gel<'a> {
+    titre: Option<Etat<'a>>,
+    courant: &'a dyn Fn() -> Releve<Epoque>,
+}
+impl<'a> Gel<'a> {
+    /// # Safety
+    /// L'autorité de plateforme identifie indépendamment le producteur du pont,
+    /// authentifie sa délégation exclusive au BSP pour les seuls mots MAC, lie
+    /// l'époque au dernier ExitBootServices réussi et consomme le titre une fois.
+    /// Elle gèle carte, détenteurs, cache et route pendant TOUT l'emprunt, IRQ
+    /// comprises. Une interruption invalide définitivement la génération.
+    /// Aucun fournisseur physique tant que ce contrat ne peut être établi.
+    pub(crate) unsafe fn recevoir(
+        titre: Etat<'a>,
+        courant: &'a dyn Fn() -> Releve<Epoque>,
+    ) -> Self {
+        Self {
+            titre: Some(titre),
+            courant,
+        }
+    }
+}
+pub(in super::super) struct Lecture<'a> {
+    pub(in super::super) enfant: Enfant,
+    pub(in super::super) index: usize,
+    epoque: Epoque,
+    titre: Etat<'a>,
+    courant: &'a dyn Fn() -> Releve<Epoque>,
+}
+impl Lecture<'_> {
+    pub(in super::super) fn verifier(&self, o: &Observation<'_>) -> Releve<()> {
+        let t = &self.titre;
+        if self.epoque != (self.courant)()?
+            || t.epoque != self.epoque
+            || t.enfant != self.enfant
+            || t.carte != o.carte
+            || t.pas != o.pas
+        {
+            return Err("delegation ou carte EFI changee");
+        }
+        let (b, n) = self.enfant.bar;
+        for &(p, l) in t.concurrents {
+            let z = p.checked_add(l).ok_or("fin titre concurrent")?;
+            if l == 0 || (p < b + n && b < z) {
+                return Err("titre concurrent");
+            }
+        }
+        Ok(())
+    }
+}
+pub(in super::super) fn ouvrir<'a>(
+    o: &Observation<'_>,
+    enfant: Enfant,
+    g: &'a mut Gel<'_>,
+) -> Releve<Lecture<'a>> {
+    let r = o.ressources.ok_or("PI absent")?;
+    // Consommation irréversible même en cas de rejet ou de retrait douteux.
+    let delegation = g.titre.take().ok_or("delegation deja consommee")?;
+    let epoque = (g.courant)()?;
+    if epoque.boot == [0; 32] || epoque.producteur == [0; 32] || epoque.generation == 0 {
+        return Err("proprietaire ou incarnation inconnus");
+    }
+    let (b, n) = enfant.bar;
+    let (p, l) = enfant.racine;
+    let z = b.checked_add(n).ok_or("fin enfant")?;
+    if (p | l | b | n) % PAGE != 0 || n == 0 || p > b || p.checked_add(l).is_none_or(|fin| fin < z)
+    {
+        return Err("couverture du BAR");
+    }
+    let mut index = None;
+    for (i, (x, y)) in apertures::plages(r.interdits).enumerate() {
+        if x >= z || x.checked_add(y).ok_or("fin PI")? <= b {
+            continue;
+        }
+        let f = r.fait(i).ok_or("titre PI absent")?;
+        if index.replace(i).is_some()
+            || (x, y) != enfant.racine
+            || (f.base, f.taille) != (x, y)
+            || f.genre != 3
+            || f.titulaire != 4097
+            || f.attributs != 1
+            || f.capacites & 1 == 0
+        {
+            return Err("parent PI ambigu, inconnu ou non UC");
+        }
+    }
+    if apertures::plages(r.plateforme).any(|(x, y)| x < z && x.saturating_add(y) > b) {
+        return Err("enfant aussi annonce libre");
+    }
+    let index = index.ok_or("parent PI absent")?;
+
+    let titre = Lecture {
+        enfant,
+        index,
+        epoque,
+        titre: delegation,
+        courant: g.courant,
+    };
+    titre.verifier(o)?;
+    Ok(titre)
+}
