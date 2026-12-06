@@ -9,13 +9,21 @@ pub struct PontIsole {
     pub(super) buses: (u8, u8),
 }
 
+#[path = "acs_intel.rs"]
+mod intel;
+
 impl PontIsole {
     pub fn lire(adresse: Adresse, mut mot: impl FnMut(usize) -> Option<u32>) -> Resultat<Self> {
         fn relever(
             adresse: Adresse,
             mot: &mut impl FnMut(usize) -> Option<u32>,
-        ) -> Resultat<((u8, u8), usize, u32, u32, u32)> {
+        ) -> Resultat<((u8, u8), usize, u32, u32, u32, (usize, u32))> {
             let mut r = |n| mot(n).filter(|v| *v != u32::MAX).ok_or(Refus::Portee);
+            let ident = r(0)?;
+            if matches!(ident as u16, 0 | 0xffff) {
+                return Err(Refus::Portee);
+            }
+            let separe = intel::acs_separe(ident);
             if r(8)? >> 8 != 0x060400 || (r(12)? >> 16) & 127 != 1 || r(4)? & (1 << 20) == 0 {
                 return Err(Refus::Portee);
             }
@@ -64,9 +72,19 @@ impl PontIsole {
                 let taille = match (id, (h >> 16) & 15) {
                     (1, 1 | 2) => 56,
                     (3, 1) => 12,
-                    (0x0d, 1) => 8,
+                    (0x0d, 1) => {
+                        if separe {
+                            12
+                        } else {
+                            8
+                        }
+                    }
                     _ => return Err(Refus::Portee),
                 };
+                let suivant = (h >> 20) as usize;
+                if suivant != 0 && (suivant < p + taille || suivant > 4092 || suivant % 4 != 0) {
+                    return Err(Refus::Portee);
+                }
                 if p + taille > 4096 {
                     return Err(Refus::Portee);
                 }
@@ -74,30 +92,31 @@ impl PontIsole {
                     if acs.is_some() || (h >> 16) & 15 != 1 || p > 0xff8 {
                         return Err(Refus::Portee);
                     }
-                    let v = r(p + 4)?;
-                    let (cap, ctrl) = (v as u16, (v >> 16) as u16);
-                    // Source Validation, Translation Blocking, P2P Request &
-                    // Completion Redirect, Upstream Forwarding ; pas de Direct
-                    // Translated P2P. Profils plus permissifs non admis.
-                    if cap & 0x1f != 0x1f
-                        || ctrl & 0x1f != 0x1f
-                        || ctrl & !cap != 0
-                        || ctrl & 0x40 != 0
-                    {
-                        return Err(Refus::Permission);
-                    }
-                    acs = Some(v);
+                    acs = Some(p);
                 }
-                let next = (h >> 20) as usize;
-                if next == 0 {
+                if suivant == 0 {
                     break;
                 }
-                if next < p + taille || next > 4092 || next % 4 != 0 {
+                p = suivant;
+            }
+            // Ne lire le contrôle qu'après validation de la chaîne complète.
+            let p = acs.ok_or(Refus::Portee)?;
+            let v = if separe {
+                if (pcie >> 20) & 15 != 4 {
                     return Err(Refus::Portee);
                 }
-                p = next;
+                intel::joindre_acs(r(p + 4)?, r(p + 8)?).ok_or(Refus::Permission)?
+            } else {
+                r(p + 4)?
+            };
+            let (cap, ctrl) = (v as u16, (v >> 16) as u16);
+            // Source Validation, Translation Blocking, P2P Request &
+            // Completion Redirect, Upstream Forwarding ; pas de Direct
+            // Translated P2P. Profils plus permissifs non admis.
+            if cap & 0x1f != 0x1f || ctrl & 0x1f != 0x1f || ctrl & !cap != 0 || ctrl & 0x40 != 0 {
+                return Err(Refus::Permission);
             }
-            Ok(((secondaire, fin), pex, pcie, bus, acs.ok_or(Refus::Portee)?))
+            Ok(((secondaire, fin), pex, pcie, bus, ident, (p, v)))
         }
         let a = relever(adresse, &mut mot)?;
         if a != relever(adresse, &mut mot)? {

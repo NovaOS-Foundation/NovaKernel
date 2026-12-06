@@ -16,6 +16,7 @@ mod pcie;
 mod ponts;
 mod groupes;
 mod garde;
+pub mod reprise_native;
 pub mod remise_plateforme;
 pub use garde::{Perimetre, ProfilUnite, commande_emission, vierge};
 pub use ponts::PontIsole;

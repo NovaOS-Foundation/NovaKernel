@@ -28,6 +28,37 @@ pub(crate) struct Etat<'a> {
 pub(crate) struct Gel<'a> {
     titre: Option<Etat<'a>>,
     courant: &'a dyn Fn() -> Releve<Epoque>,
+    natif: Option<&'a dyn Fn(Protection, Enfant) -> Releve<Epoque>>,
+}
+// Le courtier natif peut établir lui-même la fin des droits concurrents.
+// Chaque source de preuve doit porter le même domaine, la même carte finale
+// et la même époque non réutilisable. Aucune entrée de ce type en espace utilisateur.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Protection {
+    SortieServices,
+    FinProducteurBoot,
+    AgentsPersistantsExclus,
+    MemoireContinue,
+    RouteEtCacheExclusifs,
+}
+impl<'a> Gel<'a> {
+    /// # Safety
+    /// Réservé à l'autorité noyau après ExitBootServices réussi. Elle détient
+    /// le verrou de l'arbre natif et l'exclusion matérielle en continu, connaît
+    /// la destination du titre PI et distingue Boot Services de Runtime/SMM/ME.
+    /// Toute perte même transitoire invalide définitivement la génération.
+    /// Un handle, TES, BME ou une nouvelle photographie ne satisfont pas ce contrat.
+    pub(crate) unsafe fn reprendre(
+        titre: Etat<'a>,
+        courant: &'a dyn Fn() -> Releve<Epoque>,
+        preuve: &'a dyn Fn(Protection, Enfant) -> Releve<Epoque>,
+    ) -> Self {
+        Self {
+            titre: Some(titre),
+            courant,
+            natif: Some(preuve),
+        }
+    }
 }
 impl<'a> Gel<'a> {
     /// # Safety
@@ -44,6 +75,7 @@ impl<'a> Gel<'a> {
         Self {
             titre: Some(titre),
             courant,
+            natif: None,
         }
     }
 }
@@ -53,6 +85,7 @@ pub(in super::super) struct Lecture<'a> {
     epoque: Epoque,
     titre: Etat<'a>,
     courant: &'a dyn Fn() -> Releve<Epoque>,
+    natif: Option<&'a dyn Fn(Protection, Enfant) -> Releve<Epoque>>,
 }
 impl Lecture<'_> {
     pub(in super::super) fn verifier(&self, o: &Observation<'_>) -> Releve<()> {
@@ -64,6 +97,22 @@ impl Lecture<'_> {
             || t.pas != o.pas
         {
             return Err("delegation ou carte EFI changee");
+        }
+        if let Some(verifier) = self.natif {
+            for condition in [
+                Protection::SortieServices,
+                Protection::FinProducteurBoot,
+                Protection::AgentsPersistantsExclus,
+                Protection::MemoireContinue,
+                Protection::RouteEtCacheExclusifs,
+            ] {
+                if verifier(condition, self.enfant)? != self.epoque {
+                    return Err("preuve native perimee");
+                }
+            }
+            if (self.courant)()? != self.epoque {
+                return Err("gel natif interrompu");
+            }
         }
         let (b, n) = self.enfant.bar;
         for &(p, l) in t.concurrents {
@@ -122,6 +171,7 @@ pub(in super::super) fn ouvrir<'a>(
         epoque,
         titre: delegation,
         courant: g.courant,
+        natif: g.natif,
     };
     titre.verifier(o)?;
     Ok(titre)

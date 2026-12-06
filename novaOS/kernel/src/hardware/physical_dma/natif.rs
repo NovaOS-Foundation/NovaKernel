@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Traduction VT-d legacy. Une racine neuve exige la remise à froid de toute
+//! Traduction VT-d legacy. Une racine neuve exige la maîtrise exclusive de toute
 //! l’unité. Chaque groupe et son titulaire sont ensuite admis indépendamment.
 //! Les pages de service restent épinglées après la première écriture dans RTADDR.
 use super::{Error, Group, Result, Token, tables};
@@ -130,7 +130,74 @@ pub(super) fn preparer_sonde_de_garde(token: Token) -> Result<()> {
 // et conservent leurs propres contextes, tables de traduction et routes.
 static UNITES: Mutex<Vec<Unite>> = Mutex::new(Vec::new());
 
-pub(in crate::hardware) struct TransfertFroid<'a> {
+// Le fournisseur privilégié conserve le gel après EBS jusqu'au retour et
+// indéfiniment en cas d'échec après publication. Il exclut tout autre auteur,
+// y compris persistant, protège les pages depuis leur première dépendance,
+// arrête et draine tous les maîtres et sources IRQ du périmètre complet.
+// L'ancienne page est réservée indépendamment et jamais suivie. Aucun IPC.
+// Aucun producteur physique tant que ces obligations ne sont pas établies.
+pub(in crate::hardware) enum Origine<'a> {
+    Froide,
+    Dormante {
+        ancienne: u64,
+        maintien: &'a dyn Fn([u8; 16], u64, &Perimetre) -> bool,
+    },
+}
+
+// Uniquement pour le scénario UDP4. Ce cadre de la plateforme reste
+// réservé même en cas d'échec. Il précède le budget des domaines du courtier.
+#[cfg(feature = "vtd-natif-q35")]
+pub(super) unsafe fn preparer_heritage(
+    r: Region,
+    largeur: u8,
+    gel: impl Fn() -> bool,
+) -> Result<u64> {
+    static TEMOIN: Mutex<Option<Frame>> = Mutex::new(None);
+    let unites = UNITES.lock();
+    let mut t = TEMOIN.lock();
+    let p = profil_stable(r).ok_or(Error::Denied)?;
+    exige(
+        super::banc_q35::port_udp() && unites.is_empty() && t.is_none() && gel() && froide(r, p),
+    )?;
+    let ligne = ligne_cache(p.ecap)?;
+    let f = epingler(largeur)?;
+    *t = Some(f);
+    publier(f, ligne);
+    exige(gel() && froide(r, p))?;
+    r.w64(0x20, f.pa);
+    r.w32(0x18, RTPS);
+    exige(
+        novaos_vtd_multi::reprise_native::Registres::attendre_rtps(&PortRacine(r))
+            && r.r64(0x20) == f.pa
+            && gel(),
+    )?;
+    crate::hal::log(format_args!(
+        "VTDM temoin dormant RTPS=1 TES=0 racine vide epinglee=1"
+    ));
+    Ok(f.pa)
+}
+
+struct PortRacine(Region);
+impl novaos_vtd_multi::reprise_native::Registres for PortRacine {
+    fn d(&self, o: usize) -> u32 {
+        self.0.r32(o)
+    }
+    fn q(&self, o: usize) -> u64 {
+        self.0.r64(o)
+    }
+    fn pointer(&mut self, n: u64) {
+        self.0.w64(0x20, n)
+    }
+    fn charger(&mut self) {
+        self.0.w32(0x18, RTPS)
+    }
+    fn attendre_rtps(&self) -> bool {
+        wait(|| self.0.r32(0x34) != 0 || self.0.r32(0x1c) == RTPS).is_ok()
+    }
+}
+
+pub(in crate::hardware) struct Transfert<'a> {
+    pub(in crate::hardware) origine: Origine<'a>,
     pub(in crate::hardware) ponts: &'a [novaos_vtd_multi::PontIsole],
     pub(in crate::hardware) titulaire: u64,
     pub(in crate::hardware) slot_mmio: usize,
@@ -270,6 +337,13 @@ fn epingler(largeur: u8) -> Result<Frame> {
     Ok(f)
 }
 
+fn liberer_pages(d: &mut Domaine) {
+    rendre(&mut d.pages);
+    rendre(&mut d.arbre);
+    d.feuilles.clear();
+    d.traductions_attendues = Vec::new();
+}
+
 fn rendre(frames: &mut Vec<Frame>) {
     for f in frames.drain(..) {
         // Appel uniquement avant publication ou après le WAIT ciblé, source fermée.
@@ -363,7 +437,7 @@ pub(in crate::hardware) unsafe fn installer(
     inventaire: &novaos_vtd_multi::Inventaire<'_>,
     source: novaos_vtd_multi::Adresse,
     configurations: &[(novaos_vtd_multi::Adresse, Configuration)],
-    transfert: TransfertFroid<'_>,
+    transfert: Transfert<'_>,
 ) -> Result<Group> {
     let (unit, largeur, alias) = inventaire
         .groupe_avec_ponts(source, transfert.x2apic, transfert.ponts)
@@ -444,6 +518,7 @@ pub(in crate::hardware) unsafe fn installer(
         .perimetre_froid(source)
         .map_err(|_| Error::Denied)?;
     if let Some(u) = slot.iter_mut().find(|u| u.base == unit) {
+        exige(matches!(transfert.origine, Origine::Froide))?;
         if u.perimetre != perimetre {
             u.disponible.set(false);
             return Err(Error::Quarantined);
@@ -494,7 +569,16 @@ pub(in crate::hardware) unsafe fn installer(
     slot.try_reserve(1).map_err(|_| Error::Exhausted)?;
     let r = remise.registres;
     let profil = profil_stable(r).ok_or(Error::Denied)?;
-    exige(unit != 0 && profil.compatible(largeur, remise.x2apic) && froide(r, profil) && fermes())?;
+    exige(unit != 0 && profil.compatible(largeur, remise.x2apic) && fermes())?;
+    match &transfert.origine {
+        Origine::Dormante { ancienne, maintien } => exige(
+            *ancienne != 0
+                && *ancienne < (1u64 << largeur)
+                && *ancienne & 4095 == 0
+                && maintien(boot, unit, &perimetre),
+        )?,
+        _ => exige(froide(r, profil))?,
+    }
     let ligne = ligne_cache(profil.ecap)?;
     let mut domaines = Vec::new();
     domaines.try_reserve(1).map_err(|_| Error::Exhausted)?;
@@ -541,25 +625,61 @@ pub(in crate::hardware) unsafe fn installer(
     for f in u.service {
         publier(f, ligne);
     }
-    exige(fermes() && froide(r, profil))?;
-    exige(novaos_vtd_multi::remise_plateforme::installer_froide(
-        || r.r32(0x1c), || r.r64(0x20), || {
-            r.w64(0x20, u.service[0].pa);
-            r.w32(0x18, RTPS);
-        },
-    ))?;
-    u.attendre(RTPS)?;
+    let perimetre_vivant = |u: &Unite| {
+        crate::boot_id::current() == Some(boot)
+            && fermes()
+            && profil_stable(r) == Some(profil)
+            && match &transfert.origine {
+                Origine::Dormante { maintien, .. } => maintien(boot, unit, &u.perimetre),
+                _ => true,
+            }
+    };
+    let ancienne = match transfert.origine {
+        Origine::Froide => None,
+        Origine::Dormante { ancienne, .. } => Some(ancienne),
+    };
+    if let Some(pa) = ancienne {
+        exige(u.service.iter().all(|f| f.pa != pa))?;
+        novaos_vtd_multi::reprise_native::reprendre(
+            &mut PortRacine(r),
+            profil,
+            pa,
+            u.service[0].pa,
+            || perimetre_vivant(u),
+        )
+        .map_err(|_| Error::Quarantined)?;
+    } else {
+        exige(perimetre_vivant(u) && froide(r, profil))?;
+        exige(novaos_vtd_multi::remise_plateforme::installer_froide(
+            || r.r32(0x1c),
+            || r.r64(0x20),
+            || {
+                r.w64(0x20, u.service[0].pa);
+                r.w32(0x18, RTPS);
+            },
+        ))?;
+        u.attendre(RTPS)?;
+    }
+    exige(perimetre_vivant(u))?;
     r.w64(0xb8, u.irta()); // 256 IRTE, toutes absentes.
     r.w32(0x18, IRTPS);
     u.attendre(RTPS | IRTPS)?;
+    exige(perimetre_vivant(u))?;
     r.w64(0x90, u.service[3].pa);
     r.w32(0x18, QIES);
     u.attendre(RTPS | IRTPS | QIES)?;
     // Intel VT-d §6.5 et §7.2.3. Les sources sont encore fermées.
     u.soumettre(&[0x11, 0xd2, 0x04])?;
+    exige(perimetre_vivant(u))?;
     r.w32(0x18, QIES | IRES | TES);
     u.attendre(ACTIF)?;
     u.verifier()?;
+    exige(perimetre_vivant(u))?;
+    if ancienne.is_some() {
+        crate::hal::log(format_args!(
+            "VTDM reprise RTPS seul, nouvelle racine, CC IOTLB IEC WAIT, TES IRES verifies"
+        ));
+    }
     u.disponible.set(true);
     u.ajouter(&remise, alias, identites)?;
     Ok(groupe)
@@ -988,10 +1108,7 @@ pub(crate) fn retirer_ferme(token: Token) -> Result<()> {
     u.verifier()?;
     if u.domaines[k].did_present {
         u.publier_contextes(k, false)?;
-        rendre(&mut u.domaines[k].pages);
-        rendre(&mut u.domaines[k].arbre);
-        u.domaines[k].feuilles.clear();
-        u.domaines[k].traductions_attendues = Vec::new();
+        liberer_pages(&mut u.domaines[k]);
     }
     u.domaines[k].token = None;
     u.domaines[k].quarantaine = false;
@@ -1182,8 +1299,41 @@ pub(super) fn avec_buffers<T>(
 }
 
 #[cfg(feature = "vtd-natif-q35")]
-pub(super) fn confirme_drainage(token: Token, _: super::port_82574::Drainage) -> Result<()> {
-    terminer_drainage(token)
+pub(super) fn confirme_drainage(
+    token: Token,
+    _: super::port_82574::Drainage,
+    sceller: impl FnOnce() -> bool,
+) -> Result<()> {
+    // Conserver le vecteur et les cadres sous le même verrou jusqu'au WAIT
+    // final. Toute sortie anticipée après fermeture conserve la quarantaine.
+    let mut slot = UNITES.lock();
+    let (u, k) = chercher(&mut slot, token.group)?;
+    let d = &u.domaines[k];
+    exige(
+        u.disponible.get()
+            && !d.quarantaine
+            && d.token == Some(token)
+            && !d.emprunt
+            && d.moteurs
+            && d.did_present
+            && d.route.is_none()
+            && d.irq.is_some_and(|(_, v)| v == VECTEUR),
+    )?;
+    u.domaines[k].quarantaine = true;
+    u.verifier()?;
+    u.invalider(k, false)?;
+    u.publier_contextes(k, false)?;
+    u.domaines[k].moteurs = false;
+    u.verifier()?;
+    if !sceller() {
+        return Err(Error::Quarantined);
+    }
+    let d = &mut u.domaines[k];
+    d.irq = None;
+    liberer_pages(d);
+    d.token = None;
+    d.quarantaine = false;
+    Ok(())
 }
 
 #[cfg(feature = "vtd-natif-q35")]

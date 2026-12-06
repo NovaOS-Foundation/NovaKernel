@@ -3,6 +3,7 @@ use super::*;
 
 fn acs_pont(off: usize) -> Option<u32> {
     Some(match off {
+        0 => 0x12341234,
         4 => 1 << 20,
         8 => 0x06040000,
         12 => 1 << 16,
@@ -157,4 +158,15 @@ fn racine_partagee_lie_aussi_irq_et_reservations_du_voisin() {
         ]),
         Err(Refus::Reservation)
     );
+}
+
+#[test]
+fn pch_ne_confond_pas_cap_et_controle() {
+    let lire=|ctl,entete|PontIsole::lire(PONT,|o| match o {
+        0=>Some(0xa1108086),0x100=>Some(0x14010003),0x140=>Some(entete),
+        0x144=>Some(31),0x148=>Some(ctl),_=>acs_pont(o)});
+    assert!(lire(31,0x1000d).is_ok());
+    assert_eq!(lire(0,0x1000d),Err(Refus::Permission));
+    assert_eq!(lire(15,0x1000d),Err(Refus::Permission));
+    assert_eq!(lire(31,0x1481000d),Err(Refus::Portee));
 }

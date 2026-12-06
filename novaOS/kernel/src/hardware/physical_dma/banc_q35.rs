@@ -528,6 +528,26 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
         None
     };
     let bar = Region::map(base, 610, 0x20000).map_err(|_| "BAR 82574L")?;
+    // Même garde pendant la préparation du témoin et la reprise native.
+    // Le profil fermé Q35 exclut reconfiguration, autres auteurs et hotplug.
+    let boot_initial=crate::boot_id::current().ok_or("identite du demarrage")?;
+    let perimetre=v.perimetre_froid(a).map_err(|_|"perimetre initial")?;
+    let gel=||crate::boot_id::current()==Some(boot_initial) && moteurs_fermes()
+        && ecam.r16(4)&4==0 && ecam.r16(express+10)&32==0
+        && pci.iter().all(|(b,f)| {
+            let rid=u16::from_be_bytes([b.bus,b.device*8+b.function]);
+            let cmd=if rid==a.rid {f.command & !4}else{f.command};
+            pci_ports::port(rid,0,4,None)==(u32::from(f.vendor)|(u32::from(f.device)<<16))
+                && pci_ports::port(rid,4,2,None)==u32::from(cmd)
+        });
+    let maintien=|boot,base,p:&novaos_vtd_multi::Perimetre|boot==boot_initial && base==unite && *p==perimetre && gel();
+    let heritage=if port_udp(){
+        let (_,largeur,_)=v.groupe_avec_ponts(a,x2,&[]).map_err(|_|"groupe UDP")?;
+        let n=memory::pinned_dma_frames();
+        let pa=unsafe{natif::preparer_heritage(r,largeur,gel)}.map_err(|_|"temoin dormant")?;
+        verifier(memory::pinned_dma_frames()==n+1,"page de plateforme")?;
+        Some(pa)
+    }else{None};
     let avant = memory::pinned_dma_frames();
     let disque = if let Some((adresse, express, _, _)) = disque_actif {
         Some((
@@ -560,7 +580,11 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
                     &v,
                     a,
                     &[(a, natif::Configuration::Express(ecam))],
-                    natif::TransfertFroid {
+                    natif::Transfert {
+                        origine: match heritage {
+                            Some(ancienne)=>natif::Origine::Dormante{ancienne,maintien:&maintien},
+                            None=>natif::Origine::Froide,
+                        },
                         ponts: &[],
                         titulaire: owner,
                         slot_mmio: 605,
@@ -588,7 +612,8 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
                         &v,
                         adresse,
                         &[(adresse, config)],
-                        natif::TransfertFroid {
+                        natif::Transfert {
+                            origine: natif::Origine::Froide,
                             ponts: &[],
                             titulaire: proprietaire,
                             slot_mmio: 605,

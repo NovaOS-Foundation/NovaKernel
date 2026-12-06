@@ -125,15 +125,14 @@ impl Observation<'_> {
             cmd >> 2 & 1,
             cmd >> 10 & 1
         );
-        let amont = if f.bus == 0 {
-            None
-        } else {
-            let mut parents = self
-                .fonctions
-                .iter()
-                .filter(|x| x.segment == f.segment && x.pont.is_some_and(|p| p.0 == f.bus));
+        let mut amont = Vec::new();
+        let mut bus = f.bus;
+        while bus != 0 {
+            let mut parents = self.fonctions.iter().filter(|x| {
+                x.segment == f.segment && x.pont.is_some_and(|p| p.0 == bus && p.1 >= f.bus)
+            });
             let b = parents.next().ok_or("pont absent")?;
-            if parents.next().is_some() || b.bus != 0 {
+            if parents.next().is_some() || b.bus >= bus {
                 return Err("route complexe");
             }
             let adresse = (b.segment, b.bus, b.devfn);
@@ -152,8 +151,11 @@ impl Observation<'_> {
             if t.unique(4).is_none_or(|c| c & 2 == 0) {
                 return Err("MSE pont absent");
             }
-            Some(adresse)
-        };
+            amont.try_reserve(1).map_err(|_| "memoire chemin PCI")?;
+            amont.push(adresse);
+            bus = b.bus;
+        }
+        amont.reverse();
         let r = self.ressources.ok_or("titres PI absents")?;
         // Afficher aussi les allocations qui interdisent une lecture. Ne
         // jamais convertir un titulaire PI inconnu en propriétaire réseau.
@@ -198,7 +200,7 @@ impl Observation<'_> {
         let (racine, n) = self
             .natif
             .ok_or("registre absent")?
-            .hierarchie_ethernet(a, amont, base)?;
+            .route_ethernet(a, &amont, base)?;
         if n < mac.minimum() as u64 {
             return Err("BAR0 trop court");
         }

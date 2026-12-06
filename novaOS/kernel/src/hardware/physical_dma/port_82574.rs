@@ -7,7 +7,7 @@ use crate::hardware::{
     pci_ports,
 };
 use crate::sched::sync::Mutex;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 #[allow(dead_code)]
 #[path = "../../../../user/ethernet/ipv4.rs"]
 mod ipv4;
@@ -70,9 +70,9 @@ static PORT: Mutex<Option<Port>> = Mutex::new(None);
 static AUTORISE: AtomicU64 = AtomicU64::new(0);
 static PROPRIETAIRE: AtomicU64 = AtomicU64::new(0);
 static CLE: AtomicU64 = AtomicU64::new(0);
-static ATTENDUE: AtomicBool = AtomicBool::new(false);
-static INCIDENT: AtomicBool = AtomicBool::new(false);
-static IRQ: AtomicU64 = AtomicU64::new(0);
+#[path = "suivi_irq.rs"]
+mod suivi_irq;
+static IRQ: suivi_irq::Suivi = suivi_irq::Suivi::neuf();
 
 // Modèle 82574L Q35 uniquement. Chaque première cause arme EITR[0].
 // QEMU 11.1.4 appelle msix_notify à son échéance, même après IMC.
@@ -175,11 +175,7 @@ fn phy(r: Region, reg: u8) -> Result<u16> {
     Ok(lecture_mdic(r, reg)? as u16)
 }
 pub(crate) fn signaler(isr: bool) {
-    if isr && crate::smp::index() == 0 && ATTENDUE.load(Ordering::Acquire) {
-        IRQ.fetch_add(1, Ordering::AcqRel);
-    } else {
-        INCIDENT.store(true, Ordering::Release);
-    }
+    IRQ.signaler(isr && crate::smp::index() == 0);
 }
 pub(crate) fn titulaire(pid: u64, cle: u64) -> bool {
     pid != 0 && AUTORISE.load(Ordering::Acquire) == pid && CLE.load(Ordering::Acquire) == cle
@@ -199,7 +195,7 @@ pub(super) fn installer(
     aperture_msix: Option<(Region, usize)>,
 ) -> Result<u64> {
     let mut slot = PORT.lock();
-    exige(slot.is_none() && !INCIDENT.load(Ordering::Acquire) && crate::arch::vecteur_vide())?;
+    exige(slot.is_none() && !IRQ.incident() && crate::arch::vecteur_vide())?;
     let (msi, pcie, mx) = capacites(rid)?;
     let msix = if let Some((aperture, indice)) = aperture_msix {
         let t = pci(rid, mx + 4, 4);
@@ -268,7 +264,7 @@ pub(super) fn installer(
         causes: 0,
         taille_tx: 0,
         negocie: false,
-        irq_initial: IRQ.load(Ordering::Acquire),
+        irq_initial: IRQ.nombre(),
     });
     CLE.store(cle, Ordering::Relaxed);
     PROPRIETAIRE.store(token.owner, Ordering::Release);
@@ -322,7 +318,7 @@ impl Port {
         let bmsr = phy(self.bar, 1)?;
         let statut = self.bar.r32(8);
         crate::hal::log(format_args!("VTDM lien BMSR={bmsr:x} STATUS={statut:x}"));
-        exige(bmsr & 0x24 == 0x24 && statut & 2 != 0 && !INCIDENT.load(Ordering::Acquire))?;
+        exige(bmsr & 0x24 == 0x24 && statut & 2 != 0 && !IRQ.incident())?;
         self.etat = Etat::Incertain;
         self.taille_tx = n;
         let index = self.prochain;
@@ -332,10 +328,10 @@ impl Port {
                 // TX a rendu son crédit. Un RX encore offert reste la
                 // propriété exclusive du périphérique, même après une perte.
                 exige(self.bar.r32(0x3810) == index && self.bar.r32(0x3818) == index)?;
-                exige(!INCIDENT.load(Ordering::Acquire) && ATTENDUE.load(Ordering::Acquire))?;
+                exige(!IRQ.incident() && IRQ.ouvert())?;
             }
             if !reprise {
-                self.irq_initial = IRQ.load(Ordering::Acquire);
+                self.irq_initial = IRQ.nombre();
             }
             pages[0].mem.put(index as usize * 16, tx);
             if !self.offert {
@@ -385,7 +381,7 @@ impl Port {
                     0x5008,
                     self.bar.r32(0x5008) | if self.msix.is_some() { 0x9000 } else { 0x8000 },
                 );
-                ATTENDUE.store(true, Ordering::Release);
+                exige(IRQ.ouvrir())?;
                 let causes = if let Some(x) = self.msix {
                     x.table.w32(12, 0);
                     exige(x.table.r32(12) & 1 == 0)?;
@@ -403,7 +399,10 @@ impl Port {
                 self.bar.w32(0xd0, causes);
                 exige(self.bar.r32(0xd0) & causes == causes)?;
                 natif::ouvrir_bme_ethernet(
-                    self.token, self.rid, self.index_irq, self.commande | 0x400,
+                    self.token,
+                    self.rid,
+                    self.index_irq,
+                    self.commande | 0x400,
                     |commande| cfg(self.rid, 4, 2, u32::from(commande)),
                 )?;
                 self.bar.w32(0x100, 0x04000002);
@@ -415,6 +414,7 @@ impl Port {
                 self.bar.w32(0x2818, (self.rx + 1) % 8);
                 self.offert = true;
             }
+            exige(IRQ.ouvert())?;
             self.bar.w32(0x3818, suivant);
             Ok(())
         })?;
@@ -432,7 +432,7 @@ impl Port {
     // ICR acquitte les deux sens à la lecture. Une même MSI peut annoncer
     // les deux DD. Ne consommer que la cause du crédit effectivement rendu.
     fn notifie(&mut self, masque: u32) -> bool {
-        let irq = IRQ.load(Ordering::Acquire);
+        let irq = IRQ.nombre();
         if irq > self.irq_initial {
             self.causes |= self.bar.r32(0xc0) & 0x81;
             self.irq_initial = irq;
@@ -444,8 +444,8 @@ impl Port {
         exige(
             w.len() == 1560
                 && self.msix.is_none()
-                && !INCIDENT.load(Ordering::Acquire)
-                && ATTENDUE.load(Ordering::Acquire)
+                && !IRQ.incident()
+                && IRQ.ouvert()
                 && w[1..].iter().all(|x| *x == 0)
                 && self.etat == if tx { Etat::Actif } else { Etat::Termine },
         )?;
@@ -472,17 +472,16 @@ impl Port {
                 self.offert = true;
             }
             if tx {
-                wait(|| self.notifie(masque) || INCIDENT.load(Ordering::Acquire))
-                    .map_err(|_| Error::Quarantined)?;
+                wait(|| self.notifie(masque) || IRQ.incident()).map_err(|_| Error::Quarantined)?;
             } else if !self.notifie(masque) {
                 // Aucun crédit rendu. Le pilote pourra réessayer pendant
                 // que le transport traite ses échéances et les autres flux.
-                return exige(!INCIDENT.load(Ordering::Acquire));
+                return exige(!IRQ.incident());
             }
             natif::publier(desc, ligne);
             barrier();
             exige(
-                !INCIDENT.load(Ordering::Acquire)
+                !IRQ.incident()
                     && self.bar.r32(reg + 16) == suivant
                     && self.bar.r32(reg + 24) == suivant
                     && self.causes & masque != 0,
@@ -517,7 +516,7 @@ impl Port {
     }
 
     fn nombre_irq(&self) -> Option<u64> {
-        IRQ.load(Ordering::Acquire).checked_sub(self.irq_initial)
+        IRQ.nombre().checked_sub(self.irq_initial)
     }
 
     // Une seule paire de descripteurs, une seule cause démasquée à la fois.
@@ -530,11 +529,9 @@ impl Port {
                 self.bar.w32(0xd0, RXQ0);
             }
             exige(self.bar.r32(0xd0) == cause)?;
-            wait(|| {
-                self.nombre_irq().is_none_or(|n| n >= total) || INCIDENT.load(Ordering::Acquire)
-            })
-            .map_err(|_| Error::Quarantined)?;
-            exige(!INCIDENT.load(Ordering::Acquire) && self.nombre_irq() == Some(total))?;
+            wait(|| self.nombre_irq().is_none_or(|n| n >= total) || IRQ.incident())
+                .map_err(|_| Error::Quarantined)?;
+            exige(!IRQ.incident() && self.nombre_irq() == Some(total))?;
             self.bar.w32(0xd8, cause);
             exige(self.bar.r32(0xd0) == 0)?;
             exige((0..x.n.div_ceil(64)).all(|i| x.pba.r64(i * 8) == 0))?;
@@ -562,10 +559,8 @@ impl Port {
             if let Some(x) = self.msix {
                 self.drainer_msix(x)?;
             }
-            wait(|| {
-                IRQ.load(Ordering::Acquire) > self.irq_initial || INCIDENT.load(Ordering::Acquire)
-            })
-            .map_err(|_| Error::Quarantined)?;
+            wait(|| IRQ.nombre() > self.irq_initial || IRQ.incident())
+                .map_err(|_| Error::Quarantined)?;
             wait(|| {
                 // Les tampons n'ont plus aucune écriture CPU après soumission.
                 if ligne != 0 {
@@ -585,7 +580,7 @@ impl Port {
                 natif::publier(f, ligne);
             }
             exige(
-                !INCIDENT.load(Ordering::Acquire)
+                !IRQ.incident()
                     && self.bar.r32(0x3810) == suivant
                     && self.bar.r32(0x2810) == suivant
                     && pages[1].mem.r32(off + 8) & 0xff00_0000 == 0,
@@ -607,7 +602,7 @@ impl Port {
             crate::hal::log(format_args!(
                 "VTDM 82574 DD TX/RX=1/1 octets={}/{n} IRQ={} ICR={cause:x} index={}",
                 self.taille_tx,
-                IRQ.load(Ordering::Acquire) - self.irq_initial,
+                IRQ.nombre() - self.irq_initial,
                 self.prochain
             ));
             Ok(())
@@ -621,6 +616,7 @@ impl Port {
     fn fermer(&mut self) -> Result<()> {
         exige(self.etat == Etat::Termine && crate::smp::index() == 0)?;
         self.etat = Etat::Incertain;
+        exige(IRQ.geler())?;
         self.couper()?;
         self.verifier_rx_libre()?;
         exige(
@@ -641,14 +637,21 @@ impl Port {
             crate::hardware::block::temoin_vtd::progression("retrait NIC en cours")?;
             super::banc_q35::etape_multi(4);
         }
-        ATTENDUE.store(false, Ordering::Release);
-        exige(!INCIDENT.load(Ordering::Acquire))?;
+
+        exige(!IRQ.incident())?;
         if let Some(x) = self.msix {
             exige(self.nombre_irq() == Some(4))?;
             exige((0..x.n.div_ceil(64)).all(|i| x.pba.r64(i * 8) == 0))?;
         }
-        natif::confirme_drainage(self.token, Drainage(()))?;
-        natif::retirer_ferme(self.token)?;
+        natif::confirme_drainage(self.token, Drainage(()), || {
+            pci(self.rid, 4, 2) & 4 == 0
+                && pci(self.rid, self.pcie + 10, 2) & 32 == 0
+                && self
+                    .msix
+                    .is_none_or(|x| (0..x.n.div_ceil(64)).all(|i| x.pba.r64(i * 8) == 0))
+                && crate::arch::vecteur_vide()
+                && IRQ.sceller()
+        })?;
         self.etat = Etat::Retire;
         AUTORISE.store(0, Ordering::Release);
         // Une pénurie du témoin CPU ne peut annuler le retrait matériel achevé.
@@ -668,8 +671,8 @@ pub(super) fn verifier_irq_hors_session() -> Result<()> {
     exige(
         p.etat == Etat::Ferme
             && p.msix.is_none()
-            && !ATTENDUE.load(Ordering::Acquire)
-            && !INCIDENT.load(Ordering::Acquire)
+            && !IRQ.ouvert()
+            && !IRQ.incident()
             && p.bar.r32(0x100) & 2 == 0
             && p.bar.r32(0x400) & 2 == 0,
     )?;
@@ -689,9 +692,9 @@ pub(super) fn verifier_irq_hors_session() -> Result<()> {
     cfg(p.rid, 4, 2, u32::from(p.commande) | 0x404)?;
     p.bar.w32(0xd0, 4);
     p.bar.w32(0xc8, 4);
-    wait(|| INCIDENT.load(Ordering::Acquire)).map_err(|_| Error::Quarantined)?;
+    wait(|| IRQ.incident()).map_err(|_| Error::Quarantined)?;
     p.couper()?;
-    exige(p.bar.r32(0xc0) & 4 != 0 && IRQ.load(Ordering::Acquire) == p.irq_initial)?;
+    exige(p.bar.r32(0xc0) & 4 != 0 && IRQ.nombre() == p.irq_initial)?;
     crate::hal::log(format_args!(
         "VTDM IRQ hors session vecteur=56 cause=LSC notifications=0"
     ));
@@ -763,7 +766,7 @@ pub(super) fn terminer() -> bool {
         return false;
     };
     if p.etat == Etat::Retire {
-        if INCIDENT.load(Ordering::Acquire) {
+        if IRQ.incident() {
             return false;
         }
         PROPRIETAIRE.store(0, Ordering::Release);
@@ -772,7 +775,7 @@ pub(super) fn terminer() -> bool {
         return true;
     }
     let coupe = p.couper().is_ok();
-    ATTENDUE.store(false, Ordering::Release);
+    IRQ.bloquer();
     natif::quarantaine(p.token);
     let purge = coupe
         && natif::couper_irq_quarantaine(p.token).is_ok()

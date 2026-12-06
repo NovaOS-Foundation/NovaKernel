@@ -137,27 +137,37 @@ fn bme_sans_modification_collaterale() {
 /// Condition nécessaire de la voie froide. Le titre exclusif et le drainage
 /// de toutes les sources restent des préconditions distinctes de l'appelant.
 /// Deux passages encadrés par GSTS. Aucun pointeur n'est suivi ni effacé.
-pub fn vierge(
+pub fn vierge(p: ProfilUnite, d: impl FnMut(usize) -> u32, q: impl FnMut(usize) -> u64) -> bool {
+    repos(p, 0, d, q)
+}
+
+// Profil classique sans file, table IRQ ou PMR héritée. Une autre barrière
+// doit donc protéger la mémoire en continu, indépendamment de TES.
+pub(crate) fn repos(
     p: ProfilUnite,
+    racine: u64,
     mut d: impl FnMut(usize) -> u32,
     mut q: impl FnMut(usize) -> u64,
 ) -> bool {
     if p.version != 0x10 || p.ecap & 10 != 10 || p.ecap == u64::MAX || p.cap == u64::MAX {
         return false;
     }
-    // Un RTPS isolé (TES nul), une file arrêtée mais programmée, ou
-    // une table IRQ encore désignée suffisent chacun à interdire SRTP.
+    if racine & 4095 != 0 {
+        return false;
+    }
+    let etat = if racine == 0 { 0 } else { 1 << 30 };
     let mots = [0x20, 0x80, 0x88, 0x90, 0xb8];
     for tour in 0..2 {
-        if d(0x1c) != 0 || d(0x34) != 0 || (p.cap & (3 << 5) != 0 && d(0x64) & 0x80000001 != 0) {
+        if d(0x1c) != etat || d(0x34) != 0 || (p.cap & (3 << 5) != 0 && d(0x64) & 0x80000001 != 0) {
             return false;
         }
         for i in 0..mots.len() {
-            if q(mots[if tour == 0 { i } else { mots.len() - 1 - i }]) != 0 {
+            let o = mots[if tour == 0 { i } else { mots.len() - 1 - i }];
+            if q(o) != if o == 0x20 { racine } else { 0 } {
                 return false;
             }
         }
-        if d(0x34) != 0 || d(0x1c) != 0 {
+        if d(0x34) != 0 || d(0x1c) != etat {
             return false;
         }
     }
