@@ -1,0 +1,10 @@
+{
+  "assembled_inputs": {
+    "files": 8055,
+    "sha256": "9738b8c6286404a48beba46f3d617b94a51f98d58f2fdecf715314a04836698f"
+  },
+  "inventory_sha256": "b6a1e166efc352114bd52e2f33c4ad7f7591d68ee3e6c109dc4aa8a1288b2c5c",
+  "lock_sha256": "c5169adcfc9f3016b59bbfc1effb929724d49132e1b7a7942a175be114fe4f15",
+  "projection": "67872ae0c6697a20c015f500b5dd838fb9d63550",
+  "tree": "ecf99cd50335dad6584640056541587f05f895fa"
+}

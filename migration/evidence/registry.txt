@@ -1,0 +1,26 @@
+Selector scan: 862 paths including 55 SDK paths
+test_entetes_c_cpp (__main__.Registre.test_entetes_c_cpp) ... ok
+test_exports_tmp (__main__.Registre.test_exports_tmp) ... ok
+test_extension_services (__main__.Registre.test_extension_services) ... ok
+test_invalides (__main__.Registre.test_invalides) ... ok
+test_portes_et_dispatch (__main__.Registre.test_portes_et_dispatch) ... ok
+test_regeneration (__main__.Registre.test_regeneration) ... ok
+test_selecteurs_litteraux (__main__.Registre.test_selecteurs_litteraux) ... ok
+test_signatures_historiques (__main__.Registre.test_signatures_historiques) ... ok
+test_statut_tmp_call (__main__.Registre.test_statut_tmp_call) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 0.551s
+
+OK
+257 fonctions, 17 domaines, 48 sélecteurs, 12 paire(s) de fiches FR/EN
+test_contrat_novakeystore_dans_les_deux_langues (__main__.Registre.test_contrat_novakeystore_dans_les_deux_langues) ... ok
+test_parite_sans_modifier_les_sources (__main__.Registre.test_parite_sans_modifier_les_sources) ... ok
+test_preavis_calendaire_et_derogation (__main__.Registre.test_preavis_calendaire_et_derogation) ... ok
+test_refus_declarations (__main__.Registre.test_refus_declarations) ... ok
+test_sources_et_matrice (__main__.Registre.test_sources_et_matrice) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.103s
+
+OK

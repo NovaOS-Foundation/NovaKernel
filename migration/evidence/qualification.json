@@ -1,0 +1,85 @@
+{
+  "abi": {
+    "contract_tests": 5,
+    "layouts_per_isa": 16,
+    "layouts_reference": "9f41e97ed6ba7f046b29662c37badfbdf33d21d48f5d3fb119665aa621050469",
+    "registry": 9,
+    "selectors": 48
+  },
+  "date": "2026-12-08",
+  "elapsed_seconds": {
+    "final-build": {
+      "aarch64": 20.685,
+      "abi": 0.151,
+      "assembly": 7.371,
+      "diff": 0.075,
+      "layouts": 0.391,
+      "registry": 1.071,
+      "x86_64": 20.318
+    },
+    "five": {
+      "seconds": 5.859
+    },
+    "negative": {
+      "seconds": 45.874
+    },
+    "reference": {
+      "aarch64": 15.824,
+      "assembly": 3.835,
+      "products": 0.058,
+      "x86_64": 15.551
+    }
+  },
+  "format_check": {
+    "exit_code": 1,
+    "identical": true,
+    "locations": 25,
+    "normalized_bytes": 19227,
+    "normalized_sha256": "b2f5a598d39637b42dbfbce0cf328be44eb382c098ff75b001620f6518d3b6e5",
+    "paths": [
+      "novaOS/boot/diagnostic-5u/lib.rs",
+      "novaOS/boot/diagnostic-5u/tests.rs"
+    ]
+  },
+  "history": {
+    "input": 628,
+    "objects": {
+      "blob": 1360,
+      "commit": 213,
+      "tree": 1691
+    },
+    "outside_base_path_history": 33,
+    "private_outside_base_path_history": 1,
+    "projected": 213,
+    "repeat_mapping": "23f6e81f895ed1f049083e9652f880542493d5f8044912ec54b4fdbceaa4780a",
+    "unchanged": 415
+  },
+  "no_guest_execution": true,
+  "projection": "67872ae0c6697a20c015f500b5dd838fb9d63550",
+  "source": "f1b0373a5811287064add8238c3b1483e42e60bd",
+  "source_backup_ciphertext_sha256": "f08747d4115756c8b4b563dda65455f94b8fa3988ef1f8f952488ae6bda2a4c9",
+  "source_restore": {
+    "commits": 1116,
+    "fsck": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": ""
+    },
+    "increment": 177,
+    "objects": 27469,
+    "private": 86,
+    "refs": 120,
+    "trees": 10
+  },
+  "toolchain": {
+    "cargo": "cargo 1.99.1 (5f94df478 2026-08-27)",
+    "clang": "Homebrew clang version 23.1.7",
+    "git": "git version 2.56.1",
+    "make": "GNU Make 3.81",
+    "os": "27.2.1",
+    "python": "Python 3.15.2",
+    "registry_clang": "Apple clang version 21.0.0 (clang-2100.4.1.1)",
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "rustfmt": "rustfmt 1.11.0"
+  }
+}

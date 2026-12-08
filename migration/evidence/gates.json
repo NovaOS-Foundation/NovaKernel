@@ -1,0 +1,97 @@
+[
+  {
+    "case": "empty repository",
+    "expected": "not a tree",
+    "invoked_make": false
+  },
+  {
+    "case": "missing blob despite historical copy",
+    "expected": "2ae99c13041e14de064f4a12c19e45b231742416",
+    "invoked_make": false
+  },
+  {
+    "case": "false loose blob",
+    "expected": "kernel object",
+    "invoked_make": false
+  },
+  {
+    "case": "dirty checkout ignored",
+    "expected": "accept",
+    "invoked_make": false
+  },
+  {
+    "case": "occupied output",
+    "expected": "occupied destination",
+    "invoked_make": false
+  },
+  {
+    "case": "valid gate",
+    "expected": "accept",
+    "invoked_make": true
+  },
+  {
+    "case": "missing repository",
+    "expected": "No such file",
+    "invoked_make": false
+  },
+  {
+    "case": "wrong repository",
+    "expected": "not a tree",
+    "invoked_make": false
+  },
+  {
+    "case": "edited input",
+    "expected": "kernel input",
+    "invoked_make": false
+  },
+  {
+    "case": "changed mode",
+    "expected": "kernel input",
+    "invoked_make": false
+  },
+  {
+    "case": "missing assembled file",
+    "expected": "novaOS/kernel/src/main.rs",
+    "invoked_make": false
+  },
+  {
+    "case": "symlink",
+    "expected": "linked path",
+    "invoked_make": false
+  },
+  {
+    "case": "hardlink",
+    "expected": "unsafe type",
+    "invoked_make": false
+  },
+  {
+    "case": "extra source",
+    "expected": "unexpected kernel path",
+    "invoked_make": false
+  },
+  {
+    "case": "shared 5I modified",
+    "expected": "kernel input",
+    "invoked_make": false
+  },
+  {
+    "case": "wrong receipt",
+    "expected": "invalid receipt",
+    "invoked_make": false
+  },
+  {
+    "case": "missing receipt",
+    "expected": ".novakernel.json",
+    "invoked_make": false
+  },
+  {
+    "case": "extra system input",
+    "expected": "system source inventory",
+    "invoked_make": false
+  },
+  {
+    "case": "restored gate",
+    "expected": "accept",
+    "invoked_make": true
+  }
+]

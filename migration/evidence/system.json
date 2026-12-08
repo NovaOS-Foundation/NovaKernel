@@ -1,0 +1,30 @@
+{
+  "coreutils": {
+    "commit": "543aeb997dc2edca011e4ed5123c615a3c9eeb27",
+    "sha256": "391876215aec010cf20f9860c28b77078b188df5b5f21fc2d2a238d8f815fda9",
+    "tree": "5427ca116f245d4c471066a6dd0d82f3d82942f8"
+  },
+  "novaFS": {
+    "commit": "f38b6404a2b0a7b14dabf732706744b76b408ebc",
+    "files": 544,
+    "repository": "https://github.com/NovaOS-Foundation/NovaFS.git",
+    "sha256": "4c2b739734ec058664cd14332a1a9a3440c00cca6f35c0cf8ca0f4d4b4d65aae",
+    "tree": "0abbc21df1c355a1b0fc1c17198bd59eab0a7587"
+  },
+  "novaOS": "f1b0373a5811287064add8238c3b1483e42e60bd",
+  "novaSDK": {
+    "commit": "df8e59aafca7ca75aa57413f09644721fd7a99ec",
+    "dependencies": {
+      "novacoreutils.lock.json": "277a41f0eab5d924ca9c3c749da2968290156cfc430a3b2c7b7803b15175656b",
+      "novafs.lock.json": "529926060bb8eb6b1aaf3bdcd4d984d49672a051f7b9eca085fd4cbb6075a002"
+    },
+    "files": 123,
+    "inventory_sha256": "96592451e80c5bbfd04e15d4f664da28ab18504725e0856668a862224306887f",
+    "lock_sha256": "b67121704d8f48dbac649e05deba6032b70cb5b31435f45e89b009bb9f1dc339",
+    "projection": "dc2ca03b52bbeecee491ffa21120b813ab8876e9",
+    "projection_tree": "2fd2b34ae206abd3e5579468eb5fdb3a92deccc1",
+    "repository": "https://github.com/NovaOS-Foundation/NovaSDK.git",
+    "source": "ba398f73d57c37738fabfc0e0f1fae6bbee55532",
+    "tree": "4c387c5f54ef47f8c1abaf9bffacda7998599914"
+  }
+}

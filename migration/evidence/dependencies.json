@@ -1,0 +1,2561 @@
+{
+  "literal_external_paths": [
+    {
+      "lexical_path": "novaOS/abi/instances.rs",
+      "line": 2,
+      "literal": "../abi/instances.rs",
+      "owner": "NovaSDK",
+      "source": "novaOS/kernel/build.rs"
+    },
+    {
+      "lexical_path": "novaOS/abi/installation.rs",
+      "line": 5,
+      "literal": "../abi/installation.rs",
+      "owner": "NovaSDK",
+      "source": "novaOS/kernel/build.rs"
+    },
+    {
+      "lexical_path": "novaOS/boot/preparation-a8/plan.rs",
+      "line": 13,
+      "literal": "../../boot/preparation-a8/plan.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/admission_a8.rs"
+    },
+    {
+      "lexical_path": "novaOS/boot/preparation-a8/perimetre.rs",
+      "line": 15,
+      "literal": "../../boot/preparation-a8/perimetre.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/admission_a8.rs"
+    },
+    {
+      "lexical_path": "novaOS/boot/preparation-a8/rapport.rs",
+      "line": 17,
+      "literal": "../../boot/preparation-a8/rapport.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/admission_a8.rs"
+    },
+    {
+      "lexical_path": "novaOS/boot/novalogs/usb/origine.rs",
+      "line": 54,
+      "literal": "../../boot/novalogs/usb/origine.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/admission_a8.rs"
+    },
+    {
+      "lexical_path": "novaOS/boot/novalogs/usb/registres.rs",
+      "line": 56,
+      "literal": "../../boot/novalogs/usb/registres.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/admission_a8.rs"
+    },
+    {
+      "lexical_path": "novaOS/boot/preparation-a8/annexe_optique.rs",
+      "line": 60,
+      "literal": "../../boot/preparation-a8/annexe_optique.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/admission_a8.rs"
+    },
+    {
+      "lexical_path": "novaOS/boot/preparation-a8/collecte_pi.rs",
+      "line": 63,
+      "literal": "../../boot/preparation-a8/collecte_pi.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/admission_a8.rs"
+    },
+    {
+      "lexical_path": "novaOS/abi/block.rs",
+      "line": 5,
+      "literal": "../../../../abi/block.rs",
+      "owner": "NovaSDK",
+      "source": "novaOS/kernel/src/hardware/block/lease.rs"
+    },
+    {
+      "lexical_path": "novaOS/user/ethernet/ipv4.rs",
+      "line": 7,
+      "literal": "../../../../../user/ethernet/ipv4.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/hardware/block/net_trames/v1.rs"
+    },
+    {
+      "lexical_path": "novaOS/user/ethernet/net_wire.rs",
+      "line": 12,
+      "literal": "../../../../../user/ethernet/net_wire.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/hardware/block/net_trames/v1.rs"
+    },
+    {
+      "lexical_path": "novaOS/user/ethernet/udp_wire.rs",
+      "line": 17,
+      "literal": "../../../../../user/ethernet/udp_wire.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/hardware/block/net_trames/v1.rs"
+    },
+    {
+      "lexical_path": "novaOS/user/ethernet/tcp_wire.rs",
+      "line": 22,
+      "literal": "../../../../../user/ethernet/tcp_wire.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/hardware/block/net_trames/v1.rs"
+    },
+    {
+      "lexical_path": "novaOS/user/ethernet/auto_link.rs",
+      "line": 27,
+      "literal": "../../../../../user/ethernet/auto_link.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/hardware/block/net_trames/v1.rs"
+    },
+    {
+      "lexical_path": "novaOS/user/ethernet/config_link.rs",
+      "line": 30,
+      "literal": "../../../../../user/ethernet/config_link.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/hardware/block/net_trames/v1.rs"
+    },
+    {
+      "lexical_path": "novaOS/user/ethernet/config_filter.rs",
+      "line": 33,
+      "literal": "../../../../../user/ethernet/config_filter.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/hardware/block/net_trames/v1.rs"
+    },
+    {
+      "lexical_path": "novaOS/user/device_inventory.rs",
+      "line": 6,
+      "literal": "../../../user/device_inventory.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/hardware/discovery.rs"
+    },
+    {
+      "lexical_path": "novaOS/user/ethernet/ipv4.rs",
+      "line": 12,
+      "literal": "../../../../user/ethernet/ipv4.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/hardware/physical_dma/port_82574.rs"
+    },
+    {
+      "lexical_path": "novaOS/user/ethernet/net_wire.rs",
+      "line": 16,
+      "literal": "../../../../user/ethernet/net_wire.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/hardware/physical_dma/port_82574.rs"
+    },
+    {
+      "lexical_path": "novaOS/user/ethernet/udp_wire.rs",
+      "line": 20,
+      "literal": "../../../../user/ethernet/udp_wire.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/hardware/physical_dma/port_82574.rs"
+    },
+    {
+      "lexical_path": "novaOS/user/ethernet/suite_82574.rs",
+      "line": 24,
+      "literal": "../../../../user/ethernet/suite_82574.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/hardware/physical_dma/port_82574.rs"
+    },
+    {
+      "lexical_path": "novaOS/user/ethernet/udp_82574.rs",
+      "line": 27,
+      "literal": "../../../../user/ethernet/udp_82574.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/hardware/physical_dma/port_82574.rs"
+    },
+    {
+      "lexical_path": "novaOS/user/ethernet-pci/lecture_bornee.rs",
+      "line": 4,
+      "literal": "../../../../user/ethernet-pci/lecture_bornee.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/hardware/physical_dma/port_oem.rs"
+    },
+    {
+      "lexical_path": "novaOS/boot/novalogs/depot.rs",
+      "line": 4,
+      "literal": "../../boot/novalogs/depot.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/live_usb.rs"
+    },
+    {
+      "lexical_path": "novaOS/boot/live-6c/bulk.rs",
+      "line": 10,
+      "literal": "../../boot/live-6c/bulk.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/live_usb.rs"
+    },
+    {
+      "lexical_path": "novaOS/boot/live-6c/courtier.rs",
+      "line": 12,
+      "literal": "../../boot/live-6c/courtier.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/live_usb.rs"
+    },
+    {
+      "lexical_path": "novaOS/boot/diagnostic-5m/autorite-laboratoire.pub",
+      "line": 7,
+      "literal": "../../../boot/diagnostic-5m/autorite-laboratoire.pub",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/live_usb/bail.rs"
+    },
+    {
+      "lexical_path": "novaOS/abi/native.rs",
+      "line": 7,
+      "literal": "../../abi/native.rs",
+      "owner": "NovaSDK",
+      "source": "novaOS/kernel/src/main.rs"
+    },
+    {
+      "lexical_path": "novaOS/abi/instances.rs",
+      "line": 10,
+      "literal": "../../abi/instances.rs",
+      "owner": "NovaSDK",
+      "source": "novaOS/kernel/src/main.rs"
+    },
+    {
+      "lexical_path": "novaOS/abi/terminal.rs",
+      "line": 42,
+      "literal": "../../abi/terminal.rs",
+      "owner": "NovaSDK",
+      "source": "novaOS/kernel/src/main.rs"
+    },
+    {
+      "lexical_path": "novaOS/user/ethernet-pci/lecture_bornee.rs",
+      "line": 8,
+      "literal": "../../../user/ethernet-pci/lecture_bornee.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/memory/mac_passif.rs"
+    },
+    {
+      "lexical_path": "novaOS/abi/service_caps.rs",
+      "line": 15,
+      "literal": "../../../abi/service_caps.rs",
+      "owner": "NovaSDK",
+      "source": "novaOS/kernel/src/sched/process.rs"
+    },
+    {
+      "lexical_path": "novaOS/abi/files.rs",
+      "line": 10,
+      "literal": "../../../../abi/files.rs",
+      "owner": "NovaSDK",
+      "source": "novaOS/kernel/src/sched/process/cache.rs"
+    },
+    {
+      "lexical_path": "novaOS/abi/cache.rs",
+      "line": 13,
+      "literal": "../../../../abi/cache.rs",
+      "owner": "NovaSDK",
+      "source": "novaOS/kernel/src/sched/process/cache.rs"
+    },
+    {
+      "lexical_path": "novaOS/user/edu_protocol.rs",
+      "line": 6,
+      "literal": "../../../../user/edu_protocol.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/sched/process/edu.rs"
+    },
+    {
+      "lexical_path": "novaOS/user/input/hid.rs",
+      "line": 6,
+      "literal": "../../../../../user/input/hid.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/sched/process/ipc/input.rs"
+    },
+    {
+      "lexical_path": "novaOS/abi/service_process.rs",
+      "line": 6,
+      "literal": "../../../../../abi/service_process.rs",
+      "owner": "NovaSDK",
+      "source": "novaOS/kernel/src/sched/process/ipc/service.rs"
+    },
+    {
+      "lexical_path": "novaOS/user/gestionnaire-4d/reprise_wire.rs",
+      "line": 8,
+      "literal": "../../../../../../user/gestionnaire-4d/reprise_wire.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/sched/process/net_preparation/dynamique/reprise.rs"
+    },
+    {
+      "lexical_path": "novaOS/user/nvme_protocol.rs",
+      "line": 13,
+      "literal": "../../../../user/nvme_protocol.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/sched/process/nvme.rs"
+    },
+    {
+      "lexical_path": "novaOS/abi/files.rs",
+      "line": 9,
+      "literal": "../../../../abi/files.rs",
+      "owner": "NovaSDK",
+      "source": "novaOS/kernel/src/sched/process/tmp.rs"
+    },
+    {
+      "lexical_path": "novaOS/abi/tmp.rs",
+      "line": 12,
+      "literal": "../../../../abi/tmp.rs",
+      "owner": "NovaSDK",
+      "source": "novaOS/kernel/src/sched/process/tmp.rs"
+    },
+    {
+      "lexical_path": "novaOS/user/edu_dma_protocol.rs",
+      "line": 11,
+      "literal": "../../../../user/edu_dma_protocol.rs",
+      "owner": "NovaOS",
+      "source": "novaOS/kernel/src/sched/process/vtd.rs"
+    }
+  ],
+  "ordinary_depfile": {
+    "aarch64-unknown-none-softfloat": {
+      "components/Cargo.lock": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "861343899cd42935884a24b47edbe592e7ae0d930ccc601c3e9ce7e82d2298cf"
+      },
+      "components/Cargo.toml": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "c875a13b1e28df30515d721d1d6a721e38a425fa69afe0e25d52887c87ddf136"
+      },
+      "components/coreutils": {
+        "kind": "directory",
+        "owner": "NovaOS"
+      },
+      "components/libraries": {
+        "kind": "directory",
+        "owner": "NovaOS"
+      },
+      "components/shell": {
+        "kind": "directory",
+        "owner": "NovaOS"
+      },
+      "components/vi": {
+        "kind": "directory",
+        "owner": "NovaOS"
+      },
+      "novaFS/Cargo.toml": {
+        "kind": "file",
+        "owner": "NovaFS",
+        "sha256": "e5d5e9332b5ac4883e7f5110d47c8fc4612f99923561e34a327045771fb57a2a"
+      },
+      "novaFS/src": {
+        "kind": "directory",
+        "owner": "NovaFS"
+      },
+      "novaOS/abi": {
+        "kind": "directory",
+        "owner": "NovaOS"
+      },
+      "novaOS/abi/block.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "e1a9b218acc2739cd9ee1b88d6757d50d871c612cf657eb3b85512d0acedf8d6"
+      },
+      "novaOS/abi/block_stream.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "3aa0081e06d11b1fb673b682a47bbe70d956b0ec1f798aff4d02da0f8e360592"
+      },
+      "novaOS/abi/cache.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "000dc9f812a0c34f6933d62e7f177977fef825605ff992c4199395e369c5b1f6"
+      },
+      "novaOS/abi/files.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "a4d60efae254fc3db7d62ec2079d1d0262c647992ccb38c15dbfa4f218264d4b"
+      },
+      "novaOS/abi/generated/block.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "ceaa9e4725b2dfa8fb946c17c2c48c2a98cc8674aac35de1b8787da9895c8587"
+      },
+      "novaOS/abi/generated/cache.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "7e43785f21127ff1a419da9c3ad1fdbf58b07fd9e1e113c6bcbde2e7c9c1c71c"
+      },
+      "novaOS/abi/generated/instances.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "201c2fd600bb5f52163fa84b3ec0c2b70222feb48270378e74325d67ab71203e"
+      },
+      "novaOS/abi/generated/terminal.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "5a874573804c8149c2c1c3589888cf57e0cfcffd673020d74b8b4cc3eff3023e"
+      },
+      "novaOS/abi/generated/tmp.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "0b9413ca052644c5314868151c3db061ffac20089df732dcf011eca35e83ab59"
+      },
+      "novaOS/abi/installation.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "cddfe3c7342c7345d0103ca12726418a976a85511b31cfd7aa01b84be49dbf4d"
+      },
+      "novaOS/abi/instances.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "498b76618a60fe59784ff0e4258cd5e016754363cb9b9c03814b9922b7b5112e"
+      },
+      "novaOS/abi/native.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "f12506b581f88eca89dea068dab0083e827171afb534ab76bc831cd2933350a7"
+      },
+      "novaOS/abi/service_caps.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "e94e782ae9225ef758855ef4a27f01c707106039b2f22e2e1e6c8750e5ddc876"
+      },
+      "novaOS/abi/service_process.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "2527242ef44157f7c0b0f00db89cccc5154dd0a6400d0e220cf661bab2ed5e2e"
+      },
+      "novaOS/abi/terminal.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "10a674e5ade4f93d9a82d3e33bc8ee539443a32b2b116a33cffaa31c50aa4952"
+      },
+      "novaOS/abi/tmp.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "6877a9f85c9424387c9d81e232f3ba7bb8d54e150421a98599f94640db04fe3e"
+      },
+      "novaOS/kernel/build.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "490fa7402bb09cfd2644fa2b17fb0938ee1646d686d3cde1b94d5c68bf2fe161"
+      },
+      "novaOS/kernel/linker.ld": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "9c8b177ddb9fc1c524aa27b13b8515b4f7f902e3ae9c9c07f2881f5f5713f8e5"
+      },
+      "novaOS/kernel/src/arch/aarch64/context.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "aa00da81da2a8bfb213fff4eb411a851d5de267159b422d966fb1111b4dce9d3"
+      },
+      "novaOS/kernel/src/arch/aarch64/exceptions.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "644f0c8f8408174818adb12df8f637711f29482cb12c942ddd3617f6928e15dd"
+      },
+      "novaOS/kernel/src/arch/aarch64/gicv2.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "c71b6c84ba189c916753ba9fb1b67123dc73003fe165c7a62d40f44da045b1a2"
+      },
+      "novaOS/kernel/src/arch/aarch64/mod.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "6958a00597c4c3833b1ad62c93584bc9a383fb9ba303c426165844e035aca612"
+      },
+      "novaOS/kernel/src/arch/aarch64/paging.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "9ee3b54749f3ea3c1bba21da40a36a211d704d70c135f0c55d54e8af2c58a7a3"
+      },
+      "novaOS/kernel/src/arch/aarch64/register_probe.S": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "f2bf78744c37758028e71644a8c978d9a2a55c3448eef051e1a4705b03b8743b"
+      },
+      "novaOS/kernel/src/arch/aarch64/rtc.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "2f2fc68f87d751cbbf62c8e59fddf146bc69eab58d6e4d8d08ce158b2485e921"
+      },
+      "novaOS/kernel/src/arch/aarch64/serial.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "265f60cadc2b98571e5e32bc4e83047313521b4c4c2096f3c2b9d89dab433bd9"
+      },
+      "novaOS/kernel/src/arch/aarch64/timer.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "0311f9c9d9d37411af0039486652a195cde6d838d459961c17cba171fcf26f1e"
+      },
+      "novaOS/kernel/src/arch/mod.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "ec84397be7a19fe54538f2681b5b21312d2b2d4b19b0e7ca3e145b5a37842e79"
+      },
+      "novaOS/kernel/src/boot.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "c81ad0523842ce6726612bc64398570f56d12cfa153e2a1ce65d95acbad074bf"
+      },
+      "novaOS/kernel/src/boot_id.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "9f8d5f7e01e317d390d9a7734add3890c3e183d8b5082fc740a6d8ddc33dcd19"
+      },
+      "novaOS/kernel/src/boot_id/efi.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "ddddc4749af91f717a1202c305fe428409d2de143c918ef1b863995fce429a33"
+      },
+      "novaOS/kernel/src/console.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "b95d2975ee69dc71a6a7759c847d39013885466b587b088c000634f4e3e76751"
+      },
+      "novaOS/kernel/src/hal/memory.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "993fdedc8d497a332a5078cb08c700c18c42e47534dcd0840a2a15af99a1c46c"
+      },
+      "novaOS/kernel/src/hal/mod.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "10286b6ae5683aae2b5cb429f0b2e43179e42fc19c5b6e072b6a30cc7905e26e"
+      },
+      "novaOS/kernel/src/hardware/acpi.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "016ca07ac96bff8b7f455f1f23ccdb0ca5c44b06f4bd425a05a423f0fdf457bc"
+      },
+      "novaOS/kernel/src/hardware/acpi/iort.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "ab74c753b4d786a9a388bb2b5b8e52b7a8501e07d1e987d6df1995ff07702085"
+      },
+      "novaOS/kernel/src/hardware/acpi/tables.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "e92229a8af112fbd6aa1bc6d3d163390bc81f9e42ca3165424d9859dc29da89b"
+      },
+      "novaOS/kernel/src/hardware/block/io.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "ef20299c96d45ad05863777a005fc0a1459153d5c8aa5b2dde3310237a62332f"
+      },
+      "novaOS/kernel/src/hardware/block/lease.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "65790daa9e30bcb4962d781d9be9a158a956c5d8947bf4fcf7352b343f4401a2"
+      },
+      "novaOS/kernel/src/hardware/block/metrics.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "71bd612a2ea1d1862221179178dad02848c538d3f400384477b03dff28b7d57e"
+      },
+      "novaOS/kernel/src/hardware/block/mod.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "4cd3c47525d28c0a6a65ce1df262432646bd5ad8459a5e8d2a373aced5733068"
+      },
+      "novaOS/kernel/src/hardware/block/ownership.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "c2cfacac626de6f8a26d778dd131527be60aed965d7ff9913f86104a5b5149e8"
+      },
+      "novaOS/kernel/src/hardware/block/pci.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "f2babbcc2f1e0e5697a7fbc949cdad4f6802e0e1b369dcb64d5f851ada488b21"
+      },
+      "novaOS/kernel/src/hardware/block/queue.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "370674c2a0119fb9554e91966ba6830e7a2bf4fffa12645e0664aa365517cdac"
+      },
+      "novaOS/kernel/src/hardware/block/viommu.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "c068ab32eb3a8c6fec723441f977c1d7ed4019485b033580a359354b180015ed"
+      },
+      "novaOS/kernel/src/hardware/discovery.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "743beff721e8874a822f860cbecce8fad83dba4051f9d5029d09c682e1facdbc"
+      },
+      "novaOS/kernel/src/hardware/driver_resources.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "4d30af4b35e015c9f5b507897a646d340b087728bc18800e63316361b59cc2fc"
+      },
+      "novaOS/kernel/src/hardware/framebuffer.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "45032fae74b8f137a0abcb2023d7381022dde8a36777e223d30b7e92442f8843"
+      },
+      "novaOS/kernel/src/hardware/framebuffer/font.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "ad934458011593bff4eb08c565223fb56ae05ee3f607912d7b3ca93c179a4a5e"
+      },
+      "novaOS/kernel/src/hardware/framebuffer/spleen-10x20.bin": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "baad4b0d2fa4c3868db60c8634e04f30e622aa75e49b6f3ac54683f5f6a906a9"
+      },
+      "novaOS/kernel/src/hardware/framebuffer/spleen-12x24.bin": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "5ad8e2a41e4542a4296b7b27c4437efa87aa3a3a0aa1f5a5a00873238bcd6fb7"
+      },
+      "novaOS/kernel/src/hardware/framebuffer/spleen-8x16.bin": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "ef114378d49db5f394cd3679446c0278e8bb50fbc1178551d9df871afd32f246"
+      },
+      "novaOS/kernel/src/hardware/framebuffer/spleen-9x18.bin": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "1b4d579bd01f751740bba07143c872786aa570fcfadc2b4d2b36b37ffb292366"
+      },
+      "novaOS/kernel/src/hardware/mod.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "1f80df016a3443366bdc877022de10f48ae2839d5c212ccfae5c67d4df8c9442"
+      },
+      "novaOS/kernel/src/hardware/pci_inventory.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "eefc9d1f0b8d84339f9a086ba6d4dd5824e4825deccedfb3acfa2c614462549e"
+      },
+      "novaOS/kernel/src/hardware/pci_inventory/resources.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "769a431cc2e32d7b70ae1806fd89f7a475075f2d0f987efe9a7318e44b5443b3"
+      },
+      "novaOS/kernel/src/hardware/physical_dma.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "182b816af5c9ec31c82a9ed4b958f73818ad24a0c9fbf56cf9c2a414ff795de3"
+      },
+      "novaOS/kernel/src/hardware/physical_dma/interruptions.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "8c7e316013ad9d1533ccb666d085d6da07aa74004ba04f981404abe9698260cf"
+      },
+      "novaOS/kernel/src/hardware/physical_dma/tables.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "153e5c4b2d8359b93bf041c5708e9c5d515896a4ca9194aa9a36e8441a3b9cf1"
+      },
+      "novaOS/kernel/src/hardware/virt_dtb.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "36328b1660a253be481920cbbf4995fae47abe9054ede0607b7ff6648a4c847a"
+      },
+      "novaOS/kernel/src/heap/global.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "40452dd2ccd83c9e778958ae416e1fe8bb25e6c4c62050b01653838a5a5edd1e"
+      },
+      "novaOS/kernel/src/heap/mod.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "a19df044922b6236b7f1e2134ff1b691241ab40ac8a395886dbcdfb000bdf69a"
+      },
+      "novaOS/kernel/src/heap/probes.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "a5dcefb3f6c3c4761a4e15ba7a54967466e73bd027e1f6bfcc6de996aad37d54"
+      },
+      "novaOS/kernel/src/heap/tree.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "db142b5ad964b3eda5421dbb1ed36be9ef45a8a526ef366791b6f0cd4ad79370"
+      },
+      "novaOS/kernel/src/input.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "313e4063047050c425aa88c6188a68589a9ebc99582e720cdbf69da8dbfb73be"
+      },
+      "novaOS/kernel/src/main.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "572b9a19525bfe29ff05713f854e7d0b2f0c21012174aa981938daa1f383398e"
+      },
+      "novaOS/kernel/src/memory/firmware.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "d7b2e83cec428364031aafe8f209390ed91a0ec74e6b0b39ad6d22fa27843acf"
+      },
+      "novaOS/kernel/src/memory/firmware_pages.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "e5a1b03210d64ed78b0d432a2a29be1648e5443fd79fe3bb1b8180b1784f3320"
+      },
+      "novaOS/kernel/src/memory/frames.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "09b78a2749f2702735253b11129c9a00acec419f140b2c0af8e315dd9d673194"
+      },
+      "novaOS/kernel/src/memory/heritage.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "c9c2bdf61b8c3c91c428a8ba02c4de59835369ce82eecde2047b25a681410654"
+      },
+      "novaOS/kernel/src/memory/mod.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "ade537efeda1a1f7d7031b177aa9758641fe09ff83dea009e40b6266ffd0d653"
+      },
+      "novaOS/kernel/src/memory/probes.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "03c44db391ca6f454ddc3bc435f5a2b8baa2687b9baaeb4ec70a8575ba3c69de"
+      },
+      "novaOS/kernel/src/memory/tables.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "917f8725519e8c2a9eaa30add0613f37effa375b5740b5b93bf0edd05ff2d50b"
+      },
+      "novaOS/kernel/src/memory/user.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "67d79c248f83c48caf19b9658d7fd258e75d941f2b76570f61f1e1ae1140d09e"
+      },
+      "novaOS/kernel/src/memory/user/elf.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "150a04b3fcf2b6d525abf545eb0de8f60ef53f54e25f2b4d38f631a3f7ae7a76"
+      },
+      "novaOS/kernel/src/memory/user/sealed.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "7d09a5d3805c02d9b5a1dea556f4bf759e771f48fc785ad82a3c070f76576224"
+      },
+      "novaOS/kernel/src/memory/user/threads.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "c50b095afdc9b45e7c89c9f66100310e52856be6b681a815a7155b63f611cfe5"
+      },
+      "novaOS/kernel/src/sched/gate.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "b158c0c591552e0332b0170a57412abe609baf2a3cc48e8e9babc80a69405847"
+      },
+      "novaOS/kernel/src/sched/mod.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "acf0eaa1d82ca51a55a05f142001e40728b2fa3dc4d5d0e2221b71d5e979f331"
+      },
+      "novaOS/kernel/src/sched/probes.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "1e9b2a44cfb6d210681299b9b6ab1ec6538558b7055d66e2ea44ecab8693a483"
+      },
+      "novaOS/kernel/src/sched/probes/endurance.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "aacf0cc45cf49a89796b04856b1ceab19bc295dad1bdccfc11b8ee3ed6fbbabd"
+      },
+      "novaOS/kernel/src/sched/process.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "9acde1f2a772b072ff0963bb171acd35fbcadfe8279078ce50018af6ec7ca2c8"
+      },
+      "novaOS/kernel/src/sched/process/abi_probe.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "648022882496735db4de994b39ae5bec9391acb7e3d292eae67f14f5517708a3"
+      },
+      "novaOS/kernel/src/sched/process/cache.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "6c4c3be97ac69e67e0f37612d6da7987fad5c277444855728489cbdaf488dfb2"
+      },
+      "novaOS/kernel/src/sched/process/demo.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "32fdbbe0f6dd506f0e2d0c526c4236bf1c0bd1542f8b49cacb57ccff6592182a"
+      },
+      "novaOS/kernel/src/sched/process/instances.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "dc3a5ce8b36c4564d9f0f483771bfa29047614688cfb5fa0901046ca5eb0a61c"
+      },
+      "novaOS/kernel/src/sched/process/ipc/bulk.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "9ff30732e3e22e98a6abff286d6cbfdd03c58fbaa94dfcd1734e382b536bd991"
+      },
+      "novaOS/kernel/src/sched/process/ipc/document_launch.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "40d185cb614fc3bcf61a873b7593bfe9f05a9c7b48f843348f0e7ff485a0037b"
+      },
+      "novaOS/kernel/src/sched/process/ipc/exec.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "f6cb2fa8131426a0cff404c11ca3cc578f9ad24dae9d70444b05ceff4b1514ad"
+      },
+      "novaOS/kernel/src/sched/process/ipc/instance_probe.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "e2f9adb9de6898bc93aa80ad6f01321606488fe5f2eb200edf254ae477dfb8c5"
+      },
+      "novaOS/kernel/src/sched/process/ipc/lifecycle.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "d4bb59a3dde2341d0b76494fcc2218527ac793548208f30a4f729a8827653678"
+      },
+      "novaOS/kernel/src/sched/process/ipc/metrics.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "5c10244814e7f697112169c2fdb21f7869c97755d955f1d29d8215f0ba971c45"
+      },
+      "novaOS/kernel/src/sched/process/ipc/mod.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "b14e227cdc59a8e3bfb8a302ec0224a1e0a1c88fb465439c6b3e4a3b3574d3ea"
+      },
+      "novaOS/kernel/src/sched/process/ipc/pipe.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "9db4ee0eb785d6b6d21de9ef88a259cd1493d1ef4131018c813c12cdef066a7a"
+      },
+      "novaOS/kernel/src/sched/process/ipc/pipe_admission.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "b14c53dc5b11693cfd470bc440f7a18450f37c2d3c2883047a3ceef16ade62c3"
+      },
+      "novaOS/kernel/src/sched/process/ipc/pool.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "7812ccfd951566ceb14fc74da1006c76c18c1aab8f3b49e3a99de4895ce8a98c"
+      },
+      "novaOS/kernel/src/sched/process/ipc/probes.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "5da254c55113749bf25d7bc39060e7ae00894823e10bbdbdf9eefa36083133b5"
+      },
+      "novaOS/kernel/src/sched/process/ipc/probes/admission.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "8854075936466903b68a8a42515dba70d5f9ff5d5a9c351b6b265330318c57b4"
+      },
+      "novaOS/kernel/src/sched/process/ipc/probes/bulk.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "cbf876275daba8459be2bf9e37979410b9e234ae61be645fbb7bb27466518256"
+      },
+      "novaOS/kernel/src/sched/process/ipc/probes/contract.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "e0075be3c71486879ae3786971826b16cbf9d6fdbdad433aafcb750c732282c6"
+      },
+      "novaOS/kernel/src/sched/process/ipc/probes/limits.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "bc2777c56ae824a8dde3fedc74c833426cdd6dd141c2016961d5869d79f31b6a"
+      },
+      "novaOS/kernel/src/sched/process/ipc/probes/perf.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "2da1760f70aa80e75d6a90c6c727ca2fd44bfd00e882225bed73e4026ea414ab"
+      },
+      "novaOS/kernel/src/sched/process/ipc/probes/pipe.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "f27e50e0ba9e19dbd7fac01625cc392998a8f033ade5f37a131c65f36a3833be"
+      },
+      "novaOS/kernel/src/sched/process/ipc/probes/races.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "78df2702feea8f0d4affbf119267a856818cd237d464d9b0d760f48ee607ce37"
+      },
+      "novaOS/kernel/src/sched/process/ipc/service.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "decd17488f643a13a226e1bf7ccfb3b1919afa64894e93cfca26170735c01048"
+      },
+      "novaOS/kernel/src/sched/process/ipc/spawn.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "e24c232471d34c20706472823b6f08f6d67e0f2d2c7c9d4e6e65d1a68eefc280"
+      },
+      "novaOS/kernel/src/sched/process/ipc/tmp_probe.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "6b944c994819907d30768af22123862f91790cc617fb28488b307785b048b4dc"
+      },
+      "novaOS/kernel/src/sched/process/ipc/tmp_probe/tickets.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "e18d3d441af6fd945a5fe029f2c855243e9b42481556c8552641ee2bd189eeb9"
+      },
+      "novaOS/kernel/src/sched/process/ipc/traffic.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "3f3a63a5786420af6e0e51826ca3ddc87fcef9064397cfcd0044b806e65b268c"
+      },
+      "novaOS/kernel/src/sched/process/storage.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "5628eb34c8f7d8c9b9fbc9f185319b37edb49e64f20aad75417343790b827387"
+      },
+      "novaOS/kernel/src/sched/process/supervision.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "eddc576b1817fa093bc72ed173081fb46a317709d64fe755019c436a050f0713"
+      },
+      "novaOS/kernel/src/sched/process/syscall.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "5dd3a644f8857d2769a13932fa3f92aaa414a15ddf28edbb87a546f4b6556cf0"
+      },
+      "novaOS/kernel/src/sched/process/threads.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "18cff80bfdc321c9a5d161db5ebc8a45ab16fbe6b12d85ba1838a587388cedf4"
+      },
+      "novaOS/kernel/src/sched/process/tmp.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "846582b0b25eecee602fea00b371e4ed18f2a0037d23e7dd2947edc6d736a8df"
+      },
+      "novaOS/kernel/src/sched/process/tmp_wait_probe.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "68c1db089a6552202c3b3f8e53f3c2f6e3603cccab0cea620ff70753a9cc7075"
+      },
+      "novaOS/kernel/src/sched/profile.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "078cc6a9f2883d5bec5c026f7ed1c4ce2bea2d280d32471e22fc6995385892d3"
+      },
+      "novaOS/kernel/src/sched/smp_probe.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "ab78495f062328f5b85efaa86f5b0a71952b426489171c1815be864a90c582d3"
+      },
+      "novaOS/kernel/src/sched/stack.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "09f4cd22596d5c8d5e7ce9a0f5724062c5929c4c7c159af5be8c3adc601669ed"
+      },
+      "novaOS/kernel/src/sched/sync.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "0b1aebfd94b4d19ed9efb7caea412243eed165331283414db61124a6f601cb8e"
+      },
+      "novaOS/kernel/src/smp.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "b98ffd78ac6a3b8d0f1f4f7af696e0e9821f4585c9a9dd0452b05a34fc3581c8"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/cache_client_test.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "a1e68109705b151263965031087834e9140fdfe246dc949b43d6cb9b82a57b2e"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/cat.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "f345ba012304af675fac65129b56f09d7dae9db51580e57dee6301fff2af13c5"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/cli_catalog.rs": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "5ffa4ca74b68283dbc4b431c8deda9b0c00f7a2c84c67ee5028a7d3e922d45d8"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/cp.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "0375001d08c974d89b0dc12f9493c6b612b6cc4c811234b72212261be95559f4"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/demo.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "e50f2df82a645b5a39a4f7d0b25131111ec43b63afd2c5f4177ea4885800596c"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/devices.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "e88a070343f7ec35362c60d5cbdd672340f38d1b3420b2add01e92250c55e272"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/head.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "f96902204b628f217949fb2b80577e35fe3b07dad77acbfc03dbb70237246732"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/instance_manager.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "462c54bde536aaba37e956fea920eb92dac44f2772a793bfc358511717579275"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/instance_sample.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "afb90d2e734bdacacc794306be3876dda4f3636628286005bedb272077e763e5"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/ipc.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "bd08c9a700fe85c09dcdae449c0e912081e9ff2383cd3b4ff36d97ccf6747fb9"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/journal_service.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "24b30e1f06de03ed60ba4910ed5f4ec1ca9a1632845e80b213ae1dca141c3844"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/ls.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "c70820f1e476f4a84070d4a7a0075bd17a477020af758e4eb89361031662a1a9"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/mkdir.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "b82330eef2f9a718fc6309e1a7030049a2a9df0681afcc1aa6f697065fe8a8e8"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/more.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "fb5b948685f95bab157e6911e15599b045eb87768f162929d5964a2a1d1f3142"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/mv.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "03d19a547fe5db8cf991c220b49d14e28645e2b01d9ae509d9bd292ca3ad0f65"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/nsh.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "960fadc7e3e37abac4ef5708bec3ef29f235efded65ed546fecd77e5c3bb9775"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/pipe_compute.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "7c608a545275c62c4bcc8bd96eea1a26b74d41e50a332f3d4ff343fbb5abf14f"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/probe.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "b116a38b0b925d6d4f090405d41541fff7333673edd42a7bf740eec30dbecaf3"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/pwd.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "4c3541b3501e7a40bba5b679955ea8ff3270fd7052cf555deac9d59561d0b94e"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/rm.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "951bb7dc65191961e62fc13ef4d0161f6198b80e92958dc26b49407ec1e70e99"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/rmdir.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "7d24dc6729c5780178201effdbcd5d454faaeedf0ac2cbf17a7ff6d0f9d00541"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/service_control_test.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "d8a4ef1532feda54fb2f51458f92073708244940144d41f1efaefeb1eec23496"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/service_manager.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "87c779103210404186e2152e5517ddb8f773765927ad8d519da34cfcc146a746"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/storage-client.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "8b898ca1da534c3366ec24c81cca587ee430dd0438b3e8ab9cea67a9c17e14a1"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/storage-control.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "19979b290ac3522945989e9f66d5d88166e5c68a8c3436d63c6f4da34e31ce14"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/storage-disk.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "4dc034e35599e4101cf2a1d12b0aa418bc94ffe8aa4c2fee707a5d18a8be424e"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/storage-failure.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "f15e4b93c4c323fa5ad69ff1e21909beea3ae74ad6a54def8b09bde8d622fa78"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/storage-fileclient.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "94a9eec05694a91f1c4069ae2604ab6e66fe9e7e3fb8db89220ab675d3f883a4"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/storage-managed.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "ce51cce1108ed0b826e3c7879ae37047aac0cc292e839f169f66fdb62f8a0e53"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/storage-media.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "bdab436d3b8742e42ef23b8ce1724b250518ff3d5c6e23f3b4f541adfc2c015c"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/storage-relay.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "64a4df500bbf56ec541948feb2da8e3b92eefaf9b9f441c0beb25c79ffdea2d4"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/storage-requester.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "609ac03cee4d8f7e1e58eee27599af24adb56a22a2e547d1e41a9fde7c746a8d"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/storage-service.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "41f87d02493f6879da747cc6012e19ecc6833cfac655c32c7c85a2196cf178e9"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/storage-stream_disk.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "354fcd6c0b340bac5f84b076e614c977cfb1d52352b6489cb209b74ca9a0829c"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/system_service.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "1ba0710ad59f6d7be0e50a61f31ccafdc64e393697b58a4f7f31435e947c713e"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/tail.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "b56ce30d9cdd8759b2fc79fef7c34b58cf74eaeb526cfb1ca03ae6b5c3473c58"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/tmp_sample.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "b3a5384690d1649ba49309e057c0f868add71dcf37d4ffc6c8d0bebb3ee99c1c"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/touch.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "04465457aa9f24f4303481da8e7216e4f9afdc5d553b47cd1c2473678d3e3d3f"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/vi.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "ff00113a1701b2478e9777d66048e95cde73a45d81ff631882e355cef5a7e7e0"
+      },
+      "novaOS/target/aarch64-unknown-none-softfloat/release/build/novaos-19bfa5f458b80149/out/wc.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "48114a991a5c3319371edd94cf31d28d37071ba94b4e00b4b7f5c12cde4bbcdd"
+      },
+      "novaOS/tests/ethernet_v1": {
+        "kind": "directory",
+        "owner": "NovaOS"
+      },
+      "novaOS/user": {
+        "kind": "directory",
+        "owner": "NovaOS"
+      },
+      "novaOS/user/device_inventory.rs": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "25b9cc0231b346b6ecd120f41d84cb36b6bb9cbc545a30e7d05b88f83a0d7788"
+      },
+      "novaOS/user/ethernet": {
+        "kind": "directory",
+        "owner": "NovaOS"
+      }
+    },
+    "x86_64-unknown-none": {
+      "components/Cargo.lock": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "861343899cd42935884a24b47edbe592e7ae0d930ccc601c3e9ce7e82d2298cf"
+      },
+      "components/Cargo.toml": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "c875a13b1e28df30515d721d1d6a721e38a425fa69afe0e25d52887c87ddf136"
+      },
+      "components/coreutils": {
+        "kind": "directory",
+        "owner": "NovaOS"
+      },
+      "components/libraries": {
+        "kind": "directory",
+        "owner": "NovaOS"
+      },
+      "components/shell": {
+        "kind": "directory",
+        "owner": "NovaOS"
+      },
+      "components/vi": {
+        "kind": "directory",
+        "owner": "NovaOS"
+      },
+      "novaFS/Cargo.toml": {
+        "kind": "file",
+        "owner": "NovaFS",
+        "sha256": "e5d5e9332b5ac4883e7f5110d47c8fc4612f99923561e34a327045771fb57a2a"
+      },
+      "novaFS/src": {
+        "kind": "directory",
+        "owner": "NovaFS"
+      },
+      "novaOS/abi": {
+        "kind": "directory",
+        "owner": "NovaOS"
+      },
+      "novaOS/abi/block.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "e1a9b218acc2739cd9ee1b88d6757d50d871c612cf657eb3b85512d0acedf8d6"
+      },
+      "novaOS/abi/block_stream.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "3aa0081e06d11b1fb673b682a47bbe70d956b0ec1f798aff4d02da0f8e360592"
+      },
+      "novaOS/abi/cache.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "000dc9f812a0c34f6933d62e7f177977fef825605ff992c4199395e369c5b1f6"
+      },
+      "novaOS/abi/files.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "a4d60efae254fc3db7d62ec2079d1d0262c647992ccb38c15dbfa4f218264d4b"
+      },
+      "novaOS/abi/generated/block.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "ceaa9e4725b2dfa8fb946c17c2c48c2a98cc8674aac35de1b8787da9895c8587"
+      },
+      "novaOS/abi/generated/cache.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "7e43785f21127ff1a419da9c3ad1fdbf58b07fd9e1e113c6bcbde2e7c9c1c71c"
+      },
+      "novaOS/abi/generated/instances.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "201c2fd600bb5f52163fa84b3ec0c2b70222feb48270378e74325d67ab71203e"
+      },
+      "novaOS/abi/generated/terminal.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "5a874573804c8149c2c1c3589888cf57e0cfcffd673020d74b8b4cc3eff3023e"
+      },
+      "novaOS/abi/generated/tmp.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "0b9413ca052644c5314868151c3db061ffac20089df732dcf011eca35e83ab59"
+      },
+      "novaOS/abi/installation.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "cddfe3c7342c7345d0103ca12726418a976a85511b31cfd7aa01b84be49dbf4d"
+      },
+      "novaOS/abi/instances.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "498b76618a60fe59784ff0e4258cd5e016754363cb9b9c03814b9922b7b5112e"
+      },
+      "novaOS/abi/native.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "f12506b581f88eca89dea068dab0083e827171afb534ab76bc831cd2933350a7"
+      },
+      "novaOS/abi/service_caps.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "e94e782ae9225ef758855ef4a27f01c707106039b2f22e2e1e6c8750e5ddc876"
+      },
+      "novaOS/abi/service_process.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "2527242ef44157f7c0b0f00db89cccc5154dd0a6400d0e220cf661bab2ed5e2e"
+      },
+      "novaOS/abi/terminal.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "10a674e5ade4f93d9a82d3e33bc8ee539443a32b2b116a33cffaa31c50aa4952"
+      },
+      "novaOS/abi/tmp.rs": {
+        "kind": "file",
+        "owner": "NovaSDK",
+        "sha256": "6877a9f85c9424387c9d81e232f3ba7bb8d54e150421a98599f94640db04fe3e"
+      },
+      "novaOS/boot/diagnostic-5e/topologie5i.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "f215f26a91f292cb29d4cd06f3f61f6f145f1062c141f173a74295be37d5900f"
+      },
+      "novaOS/boot/diagnostic-5u/acs_intel.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "025ee77bbe7b664d4c18a04ac4c618a95179f9f3aca48a41ce99c88758bf4b02"
+      },
+      "novaOS/boot/diagnostic-5u/garde.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "9b854eea10be3b198385a6782a1289c66d85237fa923291439eea8c972640774"
+      },
+      "novaOS/boot/diagnostic-5u/groupes.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "433984958dc7f3eeb8ed3e3445622ecd939dcd28d2687f749f5d750154fb8512"
+      },
+      "novaOS/boot/diagnostic-5u/lib.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "102b550b62cbbb8345db05e16807638bc5afa0e06ba4d19d466daab03943d5d0"
+      },
+      "novaOS/boot/diagnostic-5u/pcie.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "c92e651ae7208eb47fd4875c5c5b0403d7948959ac42fc03008343c5747fbf1e"
+      },
+      "novaOS/boot/diagnostic-5u/permissions.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "cbfb305e90d81d18716aedbc3ce3d0754e12e294bd07c7640612aa9318674de7"
+      },
+      "novaOS/boot/diagnostic-5u/ponts.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "58f8cf0ba8fe7e03f1e5d63540c11e6b9abf0993a0ef30a5de5e5ef13f5d81c1"
+      },
+      "novaOS/boot/diagnostic-5u/remise_plateforme.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "0fd6da81ad36d76efe3648b657f4b37f99daae9b0e82eb201bb9f2c0325274be"
+      },
+      "novaOS/boot/diagnostic-5u/reprise_native.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "4dddfe98044cdb81e604ae0c1f8fa3202b5f07f9e41aefa3d16117a1d2388e9d"
+      },
+      "novaOS/kernel/build.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "490fa7402bb09cfd2644fa2b17fb0938ee1646d686d3cde1b94d5c68bf2fe161"
+      },
+      "novaOS/kernel/linker.ld": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "9c8b177ddb9fc1c524aa27b13b8515b4f7f902e3ae9c9c07f2881f5f5713f8e5"
+      },
+      "novaOS/kernel/src/arch/mod.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "ec84397be7a19fe54538f2681b5b21312d2b2d4b19b0e7ca3e145b5a37842e79"
+      },
+      "novaOS/kernel/src/arch/x86_64/context.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "e19fff17c10c4822041d1bc35aa05f83402c960ce080a23ac64c949ba237b08d"
+      },
+      "novaOS/kernel/src/arch/x86_64/exceptions.S": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "48fd1b8b0311bd1ee339570d99cb2019cb3d96cd2f3fafb3cab258321836beb7"
+      },
+      "novaOS/kernel/src/arch/x86_64/feuille.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "b82c9f8852f46926033e20366f9c34ab4ec7beec15101dadbb72eff27f9cab04"
+      },
+      "novaOS/kernel/src/arch/x86_64/interrupts.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "cf00b8b80f4bd27130dbc156f8de470801dcf5d61761c5f02ee508809dd524fd"
+      },
+      "novaOS/kernel/src/arch/x86_64/keyboard.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "a8a97a966f7b407d0b79dd396b00d445d57835a3bdff3b4d08338c91279e88b3"
+      },
+      "novaOS/kernel/src/arch/x86_64/lapic.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "767b18ba2f1858103663070cb8c9878bdac1bb74c77aa99ceb824a09bc96c707"
+      },
+      "novaOS/kernel/src/arch/x86_64/mod.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "e0d4e1559e2a6e8f52dceb2da8da6d4763619cc65a6bfad04d42bd3fe3d3594a"
+      },
+      "novaOS/kernel/src/arch/x86_64/paging.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "4ba4df34c6585afed0ef23af1593e3fa302092e4cf7e9c66a85dc770bff304c1"
+      },
+      "novaOS/kernel/src/arch/x86_64/ports.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "eddc5581abf1fdeaeec658202fb5235af8b477fb9a70718cba969b9e758ac417"
+      },
+      "novaOS/kernel/src/arch/x86_64/register_probe.S": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "3733d54285754929b7761fc483b9939bf7f05d8e5715e890e1a4ac5bf9204f0e"
+      },
+      "novaOS/kernel/src/arch/x86_64/rtc.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "c3c061627b8c649e0f2a3948de646e4c6017ab9bc7d65e5ff45977ab7d3ced49"
+      },
+      "novaOS/kernel/src/arch/x86_64/serial.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "0bca210932cb6d453f5accd8583ec100a9e599d53818d69aee961a18798212c8"
+      },
+      "novaOS/kernel/src/arch/x86_64/syscall.S": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "9c3dbee7d036cd8f09b6c60f1d49ad3a685f02e6bd03be00b001f6281415cbaa"
+      },
+      "novaOS/kernel/src/arch/x86_64/timer.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "6e8ace1ed284882f7968df5efd9af2a098ae9d92d8853e97906ac144a417a38e"
+      },
+      "novaOS/kernel/src/boot.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "c81ad0523842ce6726612bc64398570f56d12cfa153e2a1ce65d95acbad074bf"
+      },
+      "novaOS/kernel/src/boot_id.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "9f8d5f7e01e317d390d9a7734add3890c3e183d8b5082fc740a6d8ddc33dcd19"
+      },
+      "novaOS/kernel/src/console.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "b95d2975ee69dc71a6a7759c847d39013885466b587b088c000634f4e3e76751"
+      },
+      "novaOS/kernel/src/hal/memory.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "993fdedc8d497a332a5078cb08c700c18c42e47534dcd0840a2a15af99a1c46c"
+      },
+      "novaOS/kernel/src/hal/mod.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "10286b6ae5683aae2b5cb429f0b2e43179e42fc19c5b6e072b6a30cc7905e26e"
+      },
+      "novaOS/kernel/src/hardware/acpi.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "016ca07ac96bff8b7f455f1f23ccdb0ca5c44b06f4bd425a05a423f0fdf457bc"
+      },
+      "novaOS/kernel/src/hardware/acpi/iort.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "ab74c753b4d786a9a388bb2b5b8e52b7a8501e07d1e987d6df1995ff07702085"
+      },
+      "novaOS/kernel/src/hardware/acpi/tables.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "e92229a8af112fbd6aa1bc6d3d163390bc81f9e42ca3165424d9859dc29da89b"
+      },
+      "novaOS/kernel/src/hardware/block/io.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "ef20299c96d45ad05863777a005fc0a1459153d5c8aa5b2dde3310237a62332f"
+      },
+      "novaOS/kernel/src/hardware/block/lease.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "65790daa9e30bcb4962d781d9be9a158a956c5d8947bf4fcf7352b343f4401a2"
+      },
+      "novaOS/kernel/src/hardware/block/metrics.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "71bd612a2ea1d1862221179178dad02848c538d3f400384477b03dff28b7d57e"
+      },
+      "novaOS/kernel/src/hardware/block/mod.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "4cd3c47525d28c0a6a65ce1df262432646bd5ad8459a5e8d2a373aced5733068"
+      },
+      "novaOS/kernel/src/hardware/block/ownership.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "c2cfacac626de6f8a26d778dd131527be60aed965d7ff9913f86104a5b5149e8"
+      },
+      "novaOS/kernel/src/hardware/block/pci.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "f2babbcc2f1e0e5697a7fbc949cdad4f6802e0e1b369dcb64d5f851ada488b21"
+      },
+      "novaOS/kernel/src/hardware/block/queue.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "370674c2a0119fb9554e91966ba6830e7a2bf4fffa12645e0664aa365517cdac"
+      },
+      "novaOS/kernel/src/hardware/block/vtd.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "fe77d2e6c28a741bef1c581681a3c9edd491d80a31dafae6b17bba17f554cb9d"
+      },
+      "novaOS/kernel/src/hardware/discovery.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "743beff721e8874a822f860cbecce8fad83dba4051f9d5029d09c682e1facdbc"
+      },
+      "novaOS/kernel/src/hardware/driver_resources.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "4d30af4b35e015c9f5b507897a646d340b087728bc18800e63316361b59cc2fc"
+      },
+      "novaOS/kernel/src/hardware/framebuffer.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "45032fae74b8f137a0abcb2023d7381022dde8a36777e223d30b7e92442f8843"
+      },
+      "novaOS/kernel/src/hardware/framebuffer/font.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "ad934458011593bff4eb08c565223fb56ae05ee3f607912d7b3ca93c179a4a5e"
+      },
+      "novaOS/kernel/src/hardware/framebuffer/spleen-10x20.bin": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "baad4b0d2fa4c3868db60c8634e04f30e622aa75e49b6f3ac54683f5f6a906a9"
+      },
+      "novaOS/kernel/src/hardware/framebuffer/spleen-12x24.bin": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "5ad8e2a41e4542a4296b7b27c4437efa87aa3a3a0aa1f5a5a00873238bcd6fb7"
+      },
+      "novaOS/kernel/src/hardware/framebuffer/spleen-8x16.bin": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "ef114378d49db5f394cd3679446c0278e8bb50fbc1178551d9df871afd32f246"
+      },
+      "novaOS/kernel/src/hardware/framebuffer/spleen-9x18.bin": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "1b4d579bd01f751740bba07143c872786aa570fcfadc2b4d2b36b37ffb292366"
+      },
+      "novaOS/kernel/src/hardware/mod.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "1f80df016a3443366bdc877022de10f48ae2839d5c212ccfae5c67d4df8c9442"
+      },
+      "novaOS/kernel/src/hardware/pci_inventory.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "eefc9d1f0b8d84339f9a086ba6d4dd5824e4825deccedfb3acfa2c614462549e"
+      },
+      "novaOS/kernel/src/hardware/pci_inventory/resources.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "769a431cc2e32d7b70ae1806fd89f7a475075f2d0f987efe9a7318e44b5443b3"
+      },
+      "novaOS/kernel/src/hardware/pci_ports.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "2f91b19c1f04d434f4999600f4e6f23b40ef802949fe485c81459ad81f24fc99"
+      },
+      "novaOS/kernel/src/hardware/physical_dma.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "182b816af5c9ec31c82a9ed4b958f73818ad24a0c9fbf56cf9c2a414ff795de3"
+      },
+      "novaOS/kernel/src/hardware/physical_dma/interruptions.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "8c7e316013ad9d1533ccb666d085d6da07aa74004ba04f981404abe9698260cf"
+      },
+      "novaOS/kernel/src/hardware/physical_dma/natif.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "3bab32d27a3d65a4c83019bec5412c90753dae7ccb7b4a9a9322e61920bc5edf"
+      },
+      "novaOS/kernel/src/hardware/physical_dma/port_oem.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "2bfeeb6fd68961957927496d6716a667a472b51760918f7cdda8e2d1e783816f"
+      },
+      "novaOS/kernel/src/hardware/physical_dma/tables.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "153e5c4b2d8359b93bf041c5708e9c5d515896a4ca9194aa9a36e8441a3b9cf1"
+      },
+      "novaOS/kernel/src/heap/global.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "40452dd2ccd83c9e778958ae416e1fe8bb25e6c4c62050b01653838a5a5edd1e"
+      },
+      "novaOS/kernel/src/heap/mod.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "a19df044922b6236b7f1e2134ff1b691241ab40ac8a395886dbcdfb000bdf69a"
+      },
+      "novaOS/kernel/src/heap/probes.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "a5dcefb3f6c3c4761a4e15ba7a54967466e73bd027e1f6bfcc6de996aad37d54"
+      },
+      "novaOS/kernel/src/heap/tree.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "db142b5ad964b3eda5421dbb1ed36be9ef45a8a526ef366791b6f0cd4ad79370"
+      },
+      "novaOS/kernel/src/input.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "313e4063047050c425aa88c6188a68589a9ebc99582e720cdbf69da8dbfb73be"
+      },
+      "novaOS/kernel/src/main.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "572b9a19525bfe29ff05713f854e7d0b2f0c21012174aa981938daa1f383398e"
+      },
+      "novaOS/kernel/src/memory/firmware.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "d7b2e83cec428364031aafe8f209390ed91a0ec74e6b0b39ad6d22fa27843acf"
+      },
+      "novaOS/kernel/src/memory/firmware_pages.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "e5a1b03210d64ed78b0d432a2a29be1648e5443fd79fe3bb1b8180b1784f3320"
+      },
+      "novaOS/kernel/src/memory/frames.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "09b78a2749f2702735253b11129c9a00acec419f140b2c0af8e315dd9d673194"
+      },
+      "novaOS/kernel/src/memory/heritage.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "c9c2bdf61b8c3c91c428a8ba02c4de59835369ce82eecde2047b25a681410654"
+      },
+      "novaOS/kernel/src/memory/mod.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "ade537efeda1a1f7d7031b177aa9758641fe09ff83dea009e40b6266ffd0d653"
+      },
+      "novaOS/kernel/src/memory/probes.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "03c44db391ca6f454ddc3bc435f5a2b8baa2687b9baaeb4ec70a8575ba3c69de"
+      },
+      "novaOS/kernel/src/memory/tables.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "917f8725519e8c2a9eaa30add0613f37effa375b5740b5b93bf0edd05ff2d50b"
+      },
+      "novaOS/kernel/src/memory/user.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "67d79c248f83c48caf19b9658d7fd258e75d941f2b76570f61f1e1ae1140d09e"
+      },
+      "novaOS/kernel/src/memory/user/elf.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "150a04b3fcf2b6d525abf545eb0de8f60ef53f54e25f2b4d38f631a3f7ae7a76"
+      },
+      "novaOS/kernel/src/memory/user/sealed.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "7d09a5d3805c02d9b5a1dea556f4bf759e771f48fc785ad82a3c070f76576224"
+      },
+      "novaOS/kernel/src/memory/user/threads.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "c50b095afdc9b45e7c89c9f66100310e52856be6b681a815a7155b63f611cfe5"
+      },
+      "novaOS/kernel/src/sched/gate.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "b158c0c591552e0332b0170a57412abe609baf2a3cc48e8e9babc80a69405847"
+      },
+      "novaOS/kernel/src/sched/mod.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "acf0eaa1d82ca51a55a05f142001e40728b2fa3dc4d5d0e2221b71d5e979f331"
+      },
+      "novaOS/kernel/src/sched/probes.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "1e9b2a44cfb6d210681299b9b6ab1ec6538558b7055d66e2ea44ecab8693a483"
+      },
+      "novaOS/kernel/src/sched/probes/endurance.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "aacf0cc45cf49a89796b04856b1ceab19bc295dad1bdccfc11b8ee3ed6fbbabd"
+      },
+      "novaOS/kernel/src/sched/process.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "9acde1f2a772b072ff0963bb171acd35fbcadfe8279078ce50018af6ec7ca2c8"
+      },
+      "novaOS/kernel/src/sched/process/abi_probe.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "648022882496735db4de994b39ae5bec9391acb7e3d292eae67f14f5517708a3"
+      },
+      "novaOS/kernel/src/sched/process/cache.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "6c4c3be97ac69e67e0f37612d6da7987fad5c277444855728489cbdaf488dfb2"
+      },
+      "novaOS/kernel/src/sched/process/demo.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "32fdbbe0f6dd506f0e2d0c526c4236bf1c0bd1542f8b49cacb57ccff6592182a"
+      },
+      "novaOS/kernel/src/sched/process/instances.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "dc3a5ce8b36c4564d9f0f483771bfa29047614688cfb5fa0901046ca5eb0a61c"
+      },
+      "novaOS/kernel/src/sched/process/ipc/bulk.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "9ff30732e3e22e98a6abff286d6cbfdd03c58fbaa94dfcd1734e382b536bd991"
+      },
+      "novaOS/kernel/src/sched/process/ipc/document_launch.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "40d185cb614fc3bcf61a873b7593bfe9f05a9c7b48f843348f0e7ff485a0037b"
+      },
+      "novaOS/kernel/src/sched/process/ipc/exec.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "f6cb2fa8131426a0cff404c11ca3cc578f9ad24dae9d70444b05ceff4b1514ad"
+      },
+      "novaOS/kernel/src/sched/process/ipc/instance_probe.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "e2f9adb9de6898bc93aa80ad6f01321606488fe5f2eb200edf254ae477dfb8c5"
+      },
+      "novaOS/kernel/src/sched/process/ipc/lifecycle.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "d4bb59a3dde2341d0b76494fcc2218527ac793548208f30a4f729a8827653678"
+      },
+      "novaOS/kernel/src/sched/process/ipc/metrics.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "5c10244814e7f697112169c2fdb21f7869c97755d955f1d29d8215f0ba971c45"
+      },
+      "novaOS/kernel/src/sched/process/ipc/mod.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "b14e227cdc59a8e3bfb8a302ec0224a1e0a1c88fb465439c6b3e4a3b3574d3ea"
+      },
+      "novaOS/kernel/src/sched/process/ipc/pipe.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "9db4ee0eb785d6b6d21de9ef88a259cd1493d1ef4131018c813c12cdef066a7a"
+      },
+      "novaOS/kernel/src/sched/process/ipc/pipe_admission.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "b14c53dc5b11693cfd470bc440f7a18450f37c2d3c2883047a3ceef16ade62c3"
+      },
+      "novaOS/kernel/src/sched/process/ipc/pool.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "7812ccfd951566ceb14fc74da1006c76c18c1aab8f3b49e3a99de4895ce8a98c"
+      },
+      "novaOS/kernel/src/sched/process/ipc/probes.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "5da254c55113749bf25d7bc39060e7ae00894823e10bbdbdf9eefa36083133b5"
+      },
+      "novaOS/kernel/src/sched/process/ipc/probes/admission.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "8854075936466903b68a8a42515dba70d5f9ff5d5a9c351b6b265330318c57b4"
+      },
+      "novaOS/kernel/src/sched/process/ipc/probes/bulk.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "cbf876275daba8459be2bf9e37979410b9e234ae61be645fbb7bb27466518256"
+      },
+      "novaOS/kernel/src/sched/process/ipc/probes/contract.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "e0075be3c71486879ae3786971826b16cbf9d6fdbdad433aafcb750c732282c6"
+      },
+      "novaOS/kernel/src/sched/process/ipc/probes/limits.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "bc2777c56ae824a8dde3fedc74c833426cdd6dd141c2016961d5869d79f31b6a"
+      },
+      "novaOS/kernel/src/sched/process/ipc/probes/perf.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "2da1760f70aa80e75d6a90c6c727ca2fd44bfd00e882225bed73e4026ea414ab"
+      },
+      "novaOS/kernel/src/sched/process/ipc/probes/pipe.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "f27e50e0ba9e19dbd7fac01625cc392998a8f033ade5f37a131c65f36a3833be"
+      },
+      "novaOS/kernel/src/sched/process/ipc/probes/races.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "78df2702feea8f0d4affbf119267a856818cd237d464d9b0d760f48ee607ce37"
+      },
+      "novaOS/kernel/src/sched/process/ipc/service.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "decd17488f643a13a226e1bf7ccfb3b1919afa64894e93cfca26170735c01048"
+      },
+      "novaOS/kernel/src/sched/process/ipc/spawn.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "e24c232471d34c20706472823b6f08f6d67e0f2d2c7c9d4e6e65d1a68eefc280"
+      },
+      "novaOS/kernel/src/sched/process/ipc/tmp_probe.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "6b944c994819907d30768af22123862f91790cc617fb28488b307785b048b4dc"
+      },
+      "novaOS/kernel/src/sched/process/ipc/tmp_probe/tickets.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "e18d3d441af6fd945a5fe029f2c855243e9b42481556c8552641ee2bd189eeb9"
+      },
+      "novaOS/kernel/src/sched/process/ipc/traffic.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "3f3a63a5786420af6e0e51826ca3ddc87fcef9064397cfcd0044b806e65b268c"
+      },
+      "novaOS/kernel/src/sched/process/storage.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "5628eb34c8f7d8c9b9fbc9f185319b37edb49e64f20aad75417343790b827387"
+      },
+      "novaOS/kernel/src/sched/process/supervision.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "eddc576b1817fa093bc72ed173081fb46a317709d64fe755019c436a050f0713"
+      },
+      "novaOS/kernel/src/sched/process/syscall.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "5dd3a644f8857d2769a13932fa3f92aaa414a15ddf28edbb87a546f4b6556cf0"
+      },
+      "novaOS/kernel/src/sched/process/threads.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "18cff80bfdc321c9a5d161db5ebc8a45ab16fbe6b12d85ba1838a587388cedf4"
+      },
+      "novaOS/kernel/src/sched/process/tmp.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "846582b0b25eecee602fea00b371e4ed18f2a0037d23e7dd2947edc6d736a8df"
+      },
+      "novaOS/kernel/src/sched/process/tmp_wait_probe.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "68c1db089a6552202c3b3f8e53f3c2f6e3603cccab0cea620ff70753a9cc7075"
+      },
+      "novaOS/kernel/src/sched/profile.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "078cc6a9f2883d5bec5c026f7ed1c4ce2bea2d280d32471e22fc6995385892d3"
+      },
+      "novaOS/kernel/src/sched/smp_probe.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "ab78495f062328f5b85efaa86f5b0a71952b426489171c1815be864a90c582d3"
+      },
+      "novaOS/kernel/src/sched/stack.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "09f4cd22596d5c8d5e7ce9a0f5724062c5929c4c7c159af5be8c3adc601669ed"
+      },
+      "novaOS/kernel/src/sched/sync.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "0b1aebfd94b4d19ed9efb7caea412243eed165331283414db61124a6f601cb8e"
+      },
+      "novaOS/kernel/src/smp.rs": {
+        "kind": "file",
+        "owner": "NovaKernel",
+        "sha256": "b98ffd78ac6a3b8d0f1f4f7af696e0e9821f4585c9a9dd0452b05a34fc3581c8"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/cache_client_test.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "d084607ad358c0a7f009e1fbf092dc21b7fa8e3b80ce2e38afc5082e2b58ccce"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/cat.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "80c0ec5aca19f70f5113f0745de8319657d38ac60c501eede39a2b8c14075d71"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/cli_catalog.rs": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "648e71a1b232c774b6ce84a3ffde5cb433c385daefab6971fbae187a7e1ef2b5"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/cp.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "07856121c2ff7f350aefb823e0a816557bb8485a71ff01ec04a45e4bd7fb59d0"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/demo.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "fb5d57263bc8d8f971eb8f70655975f41090129348b067b163d3b45e0dc6f3b3"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/devices.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "7203b28626458020ecc34e6863908df708f775de8223e5c45d4e0e2532cbc01e"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/head.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "1c1e0ab29304925de036c2d0a9029fc86b3d38759af87883e5439fc2f9afca91"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/instance_manager.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "cf512b8dabb18a8753b235ff281d25c2dc436ecffc284371026df9119200beb2"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/instance_sample.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "dc90e422a435e0c984b5a370d5af4484933ed028dcbd5f13e27a50e76d3550e8"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/ipc.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "40710a861f32a94b6085ce001bdb5f2bb643001b413c0f72b717d68c9d15dd21"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/journal_service.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "30a91bf0654cc96ac559757df21d0039c633959eeeccb506b193d6d3f90a8510"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/ls.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "3c664ea92e179997306372372986c8677315670db5e74484b943daa5b46fb007"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/mkdir.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "c793b1497005fcc7dbce62f22c144cdba5b0c8a588a1ffe022f71bae4efaadb0"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/more.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "1734f8561d60161a81a25ae51aa3741f8e1373a0b8e095083585e2e9d6294e55"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/mv.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "69adbf276a6a5428ef6c8fce468203b8f6fa59f2a9935c926973ac82f76d87be"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/nsh.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "3ba4f27ecc58a188bbf73131879e2568e6424853cf1513fe6e699aeb58e369e4"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/pipe_compute.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "2f3b1d4bafc7bb57b20e1abce2dc66348f343103f6ed5303b773ec06575a3762"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/probe.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "32611d54658f86f8bd015a509b76327c6869be903efe94f0db66aff53ad6589a"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/pwd.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "f57404aeb38b7a39b7a214fc5fc50776233d030570828d24a0ded7aaf826f7f4"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/rm.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "a544fad7f88ec1e59351bebfe132a8527041b15b4d80672d49f9cdfee04e2bdd"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/rmdir.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "1d4173c838192e41139059d382c98a62e134156be4d710269d873edf3474c781"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/service_control_test.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "2a70f4882001bb6468d4d913bb84f076eca62fa1166e013e138b813fb7dd63be"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/service_manager.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "ecae0a2b8580fe3ad1c2ab9f0c5e9c50d0bf4bd2c860a34739ffc79983667c87"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/storage-client.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "2dc77e54609a21210ee63e7693d2e51694bc583647787944b29b2679f47c8d6d"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/storage-control.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "4367c4d86896c134b9db69bb5d64ff553227272f00b528ac73fa488af232c8ac"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/storage-disk.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "61e96d1eff1477e62da4484a20834867f1c30c1bebe8dd6f200c2ea6b5b23861"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/storage-failure.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "82ea8ed690f059bd5182181150ff66059a0cb7f318eaa8df168a3061e5381d17"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/storage-fileclient.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "d90a41a85027b289de16c850d497aab03d37f89f470bc8817f967c3f3685c56f"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/storage-managed.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "17e9b292da6040821e714cd141237e9f481c0e9c17991d21dbf58100976e71c2"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/storage-media.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "2188aa76bafbc43ff070c5fcdde79c9d075989ba4f6c775db1c0b5ee85b47988"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/storage-relay.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "131aa5991913eefd94857e35f8ce5056a4fce06317c498d2974304973c197b98"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/storage-requester.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "aa9b348f9f63e2a7f1196bb477bc34f33d5c03cbb3ad5df29dd93b1e895a57b3"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/storage-service.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "d90ae2cce8d46b999e5171df47f605e18f07c71282fce7a02debda5da274f1ac"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/storage-stream_disk.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "d85724858203c2c33ab7e3eb4259d2766ea2532229f7e35e92df6a3465343908"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/system_service.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "cd56cbc6241fbd03f4172c77c8be07429f8820ecf73b2f1a1c9bb677c3996e5b"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/tail.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "fc36e4deb6a6f958d50ff7d6d0e35c986e53b06b359ab54e6214c6bc137024b3"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/tmp_sample.bin": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "21d13b7e5da099752d0a9a7d07a5d5705d4ee09dee69cf9387cb5af7c9c73ca2"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/touch.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "7cce68c5d52e1a6bd2d21d7a8b58df5071200c337f02433ada19cfd32877795c"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/vi.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "e4e0a755a2ac0d993506099cf137f135f54bad8d257f52ad0bfb627d52055d59"
+      },
+      "novaOS/target/x86_64-unknown-none/release/build/novaos-c4df392efffabc65/out/wc.elf": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "8e7ea0b128ccddbef1b2a772f5cd212c880cfb6e47c61a950462671f332d4f28"
+      },
+      "novaOS/tests/ethernet_v1": {
+        "kind": "directory",
+        "owner": "NovaOS"
+      },
+      "novaOS/user": {
+        "kind": "directory",
+        "owner": "NovaOS"
+      },
+      "novaOS/user/device_inventory.rs": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "25b9cc0231b346b6ecd120f41d84cb36b6bb9cbc545a30e7d05b88f83a0d7788"
+      },
+      "novaOS/user/ethernet": {
+        "kind": "directory",
+        "owner": "NovaOS"
+      },
+      "novaOS/user/ethernet-pci/identifiants.rs": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "e6a075879a741615c60d41997cfd881e9ec4f486a74736271fd66d0d4821b610"
+      },
+      "novaOS/user/ethernet-pci/lecture_bornee.rs": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "63afc9a34d087744825fa689fbbebe042a13b6fbf94bce0d1a051586bbd2975e"
+      },
+      "novaOS/user/ethernet-pci/selection.rs": {
+        "kind": "file",
+        "owner": "NovaOS",
+        "sha256": "0ac6feef93c4e1ff38fb803ef7bd3d8cdd098dab76cb7f26a5a1bd584732c1b7"
+      }
+    }
+  },
+  "tracked_code_mentions": {
+    "diagnostic-5u": [
+      "novaOS/Cargo.toml:3:exclude = [\"boot/diagnostic-5u\"]",
+      "novaOS/boot/diagnostic-5u/qualifier.sh:8:d=novaOS/boot/diagnostic-5u",
+      "novaOS/boot/diagnostic-5w/Cargo.toml:27:novaos-vtd-multi = { path = \"../diagnostic-5u\" }",
+      "novaOS/boot/preparation-a8/comparer_arm.py:120:            \"novaOS/boot/diagnostic-5u/Cargo.toml\",",
+      "novaOS/boot/preparation-a8/comparer_arm.py:121:            \"novaOS/boot/diagnostic-5u/lib.rs\",",
+      "novaOS/boot/preparation-a8/comparer_ecam.py:55:                fichiers.extend([A/\"arbre_pci.rs\", A.parent/\"diagnostic-5u/acs_intel.rs\"])",
+      "novaOS/boot/preparation-a8/dependances_pci.py:11:        for nom in (\"arbre_pci.rs\", \"../diagnostic-5u/acs_intel.rs\"):",
+      "novaOS/boot/preparation-a8/ressources_natives.rs:408:#[path=\"../diagnostic-5u/acs_intel.rs\"]",
+      "novaOS/docs/validation/v025-courtier-ethernet/controle.py:55:    source = (P.parents[2] / \"boot/diagnostic-5u/remise_plateforme.rs\").read_text()",
+      "novaOS/docs/validation/v025-delegation-ethernet/controle.py:55:    source = (P.parents[2] / \"boot/diagnostic-5u/remise_plateforme.rs\").read_text()",
+      "novaOS/docs/validation/v025-r05-msi/horloge.py:40:                     \"novaOS/boot/diagnostic-5u\", stdout=f)",
+      "novaOS/kernel/Cargo.toml:92:novaos-vtd-multi = { path = \"../boot/diagnostic-5u\" }",
+      "novaOS/tests/ethernet_pci/vtd_collectes/qualifier.py:14:    source = repo / \"novaOS/boot/diagnostic-5u/lib.rs\"",
+      "novaOS/tests/ethernet_pci/vtd_collectes/qualifier.py:19:    for nom in (\"diagnostic-5u/lib.rs\", \"diagnostic-5u/permissions.rs\", \"diagnostic-5e/topologie5i.rs\"):",
+      "novaOS/tests/ethernet_pci/vtd_collectes/qualifier.py:30:        for nom, src in ((\"avant\", before / \"diagnostic-5u/lib.rs\"), (\"apres\", source)):",
+      "novaOS/tests/vtd_natif/verifier_bar.py:64:        *(NOVA / n for n in (\"kernel/src/memory/delegation_mac.rs\",\"boot/diagnostic-5u/remise_plateforme.rs\",",
+      "novaOS/tests/vtd_natif/verifier_bar.py:92:        *(NOVA/\"boot/diagnostic-5u\"/n for n in (\"lib.rs\",\"acs_intel.rs\",\"ponts.rs\",\"reprise_native.rs\")),",
+      "novaOS/tests/vtd_natif/verifier_bar.py:117:        *(NOVA / n for n in (\"boot/diagnostic-5u/garde.rs\", \"boot/diagnostic-5u/tests_groupes.rs\","
+    ],
+    "novaos_vtd_multi": [
+      "novaOS/boot/diagnostic-5w/entree.rs:13:use novaos_vtd_multi::{Adresse, Fonction};",
+      "novaOS/boot/diagnostic-5w/entree.rs:212:        Some(ref t) => match novaos_vtd_multi::decrire(t, &fs) {",
+      "novaOS/boot/preparation-a8/parcours_natif_tests.rs:7:extern crate self as novaos_vtd_multi;",
+      "novaOS/kernel/src/admission_a8.rs:201:    unites: Option<novaos_vtd_multi::CouvertureDeclaree>,",
+      "novaOS/kernel/src/admission_a8.rs:202:    refus: Option<(novaos_vtd_multi::Refus, novaos_vtd_multi::Position)>,",
+      "novaOS/kernel/src/admission_a8.rs:203:    structures: Option<novaos_vtd_multi::Declarations>,",
+      "novaOS/kernel/src/admission_a8.rs:294:        .map(|f| novaos_vtd_multi::Fonction {",
+      "novaOS/kernel/src/admission_a8.rs:295:            adresse: novaos_vtd_multi::Adresse {",
+      "novaOS/kernel/src/admission_a8.rs:330:                structures = novaos_vtd_multi::structures(t);",
+      "novaOS/kernel/src/admission_a8.rs:331:                let mut pos = novaos_vtd_multi::Position::Entete;",
+      "novaOS/kernel/src/admission_a8.rs:332:                match novaos_vtd_multi::decrire_localise(t, &fs, &mut pos) {",
+      "novaOS/kernel/src/admission_a8.rs:618:        use novaos_vtd_multi::Position::*;",
+      "novaOS/kernel/src/hardware/physical_dma/banc_q35.rs:11:use novaos_vtd_multi::{Adresse, Fonction, Inventaire};",
+      "novaOS/kernel/src/hardware/physical_dma/banc_q35.rs:423:    let description = novaos_vtd_multi::decrire(&dmar, &fs).map_err(|_| \"couverture\")?;",
+      "novaOS/kernel/src/hardware/physical_dma/banc_q35.rs:437:    let capacites = || novaos_vtd_multi::CapacitesEndpoint::lire(|off| Some(ecam.r32(off)));",
+      "novaOS/kernel/src/hardware/physical_dma/banc_q35.rs:543:    let maintien=|boot,base,p:&novaos_vtd_multi::Perimetre|boot==boot_initial && base==unite && *p==perimetre && gel();",
+      "novaOS/kernel/src/hardware/physical_dma/natif.rs:10:use novaos_vtd_multi::{Perimetre, ProfilUnite};",
+      "novaOS/kernel/src/hardware/physical_dma/natif.rs:170:        novaos_vtd_multi::reprise_native::Registres::attendre_rtps(&PortRacine(r))",
+      "novaOS/kernel/src/hardware/physical_dma/natif.rs:181:impl novaos_vtd_multi::reprise_native::Registres for PortRacine {",
+      "novaOS/kernel/src/hardware/physical_dma/natif.rs:201:    pub(in crate::hardware) ponts: &'a [novaos_vtd_multi::PontIsole],",
+      "novaOS/kernel/src/hardware/physical_dma/natif.rs:394:        && novaos_vtd_multi::vierge(p, |o| r.r32(o), |o| r.r64(o))",
+      "novaOS/kernel/src/hardware/physical_dma/natif.rs:418:            Self::Express(r) => novaos_vtd_multi::CapacitesEndpoint::lire(|o| Some(r.r32(o)))",
+      "novaOS/kernel/src/hardware/physical_dma/natif.rs:421:                novaos_vtd_multi::configuration_pci_conventionnelle(|off| r.r8(off))",
+      "novaOS/kernel/src/hardware/physical_dma/natif.rs:437:    inventaire: &novaos_vtd_multi::Inventaire<'_>,",
+      "novaOS/kernel/src/hardware/physical_dma/natif.rs:438:    source: novaos_vtd_multi::Adresse,",
+      "novaOS/kernel/src/hardware/physical_dma/natif.rs:439:    configurations: &[(novaos_vtd_multi::Adresse, Configuration)],",
+      "novaOS/kernel/src/hardware/physical_dma/natif.rs:643:        novaos_vtd_multi::reprise_native::reprendre(",
+      "novaOS/kernel/src/hardware/physical_dma/natif.rs:653:        exige(novaos_vtd_multi::remise_plateforme::installer_froide(",
+      "novaOS/kernel/src/hardware/physical_dma/natif.rs:1229:        novaos_vtd_multi::commande_emission(commande, source.vue.r16(4), source.vue.r16(4))",
+      "novaOS/kernel/src/memory/mmio_passif.rs:13:use novaos_vtd_multi::CouvertureDeclaree;",
+      "novaOS/tests/ethernet_pci/vtd_collectes/qualifier.py:32:            subprocess.run([*rustc, \"--crate-name\", \"novaos_vtd_multi\", \"--crate-type=rlib\",",
+      "novaOS/tests/ethernet_pci/vtd_collectes/qualifier.py:34:            subprocess.run([*rustc, outil_avant if nom == \"avant\" else HERE / \"rejouer.rs\", \"--extern\", f\"novaos_vtd_multi={lib}\",",
+      "novaOS/tests/ethernet_pci/vtd_collectes/rejouer.rs:3:use novaos_vtd_multi::{Adresse, Fonction, Inventaire, Position, decrire_localise};",
+      "novaOS/tests/vtd_natif/observateur.py:201:                   if \" t novaos_vtd_multi::reprise_native::reprendre::<\" in l]",
+      "novaOS/tests/vtd_natif/profils_reels.rs:4:use novaos_vtd_multi::{"
+    ],
+    "topologie5i": [
+      "novaOS/boot/diagnostic-5e/main.rs:25:mod topologie5i;",
+      "novaOS/boot/diagnostic-5e/phase5i.rs:7:use crate::topologie5i::{",
+      "novaOS/boot/diagnostic-5e/tests/passif.rs:24:#[path = \"../topologie5i.rs\"]",
+      "novaOS/boot/diagnostic-5e/tests/passif.rs:25:mod topologie5i;",
+      "novaOS/boot/diagnostic-5i/relire.rs:4:#[path = \"../diagnostic-5e/topologie5i.rs\"]",
+      "novaOS/boot/diagnostic-5i/relire.rs:5:mod topologie5i;",
+      "novaOS/boot/diagnostic-5i/relire.rs:7:use topologie5i::{",
+      "novaOS/boot/diagnostic-5u/lib.rs:9:#[path = \"../diagnostic-5e/topologie5i.rs\"]",
+      "novaOS/boot/diagnostic-5u/lib.rs:10:mod topologie5i;",
+      "novaOS/boot/diagnostic-5u/lib.rs:11:use topologie5i::{Dmar, Function, Rid, validate_bridges};",
+      "novaOS/boot/diagnostic-5w/entree.rs:67:#[path = \"../diagnostic-5e/topologie5i.rs\"]",
+      "novaOS/boot/diagnostic-5w/entree.rs:68:mod topologie5i;",
+      "novaOS/boot/diagnostic-5w/entree.rs:181:    topologie5i::validate_bridges(&pci)?;",
+      "novaOS/boot/diagnostic-5w/ethernet.rs:3:use crate::topologie5i::Function;",
+      "novaOS/boot/diagnostic-5w/tests/ethernet_pci.rs:10:#[path = \"../../diagnostic-5e/topologie5i.rs\"]",
+      "novaOS/boot/diagnostic-5w/tests/ethernet_pci.rs:11:mod topologie5i;",
+      "novaOS/boot/diagnostic-5w/tests/ethernet_pci.rs:13:fn fonction(vendor: u16, device: u16) -> topologie5i::Function {",
+      "novaOS/boot/diagnostic-5w/tests/ethernet_pci.rs:14:    topologie5i::Function {",
+      "novaOS/boot/diagnostic-5w/tests/ethernet_pci.rs:15:        id: topologie5i::Rid {",
+      "novaOS/tests/ethernet_pci/vtd_collectes/qualifier.py:19:    for nom in (\"diagnostic-5u/lib.rs\", \"diagnostic-5u/permissions.rs\", \"diagnostic-5e/topologie5i.rs\"):"
+    ]
+  },
+  "workspace_lock": [
+    {
+      "archive_checked": true,
+      "checksum": "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06",
+      "license": "MIT OR Apache-2.0",
+      "license_file": null,
+      "name": "bitflags",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "2.13.2"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71",
+      "dependencies": [
+        "generic-array"
+      ],
+      "license": "MIT OR Apache-2.0",
+      "license_file": null,
+      "name": "block-buffer",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.10.4"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600",
+      "license": "MIT OR Apache-2.0",
+      "license_file": null,
+      "name": "cfg-if",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.0.5"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280",
+      "dependencies": [
+        "libc"
+      ],
+      "license": "MIT OR Apache-2.0",
+      "license_file": null,
+      "name": "cpufeatures",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.2.17"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a",
+      "dependencies": [
+        "generic-array",
+        "typenum"
+      ],
+      "license": "MIT OR Apache-2.0",
+      "license_file": null,
+      "name": "crypto-common",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.1.7"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be",
+      "dependencies": [
+        "cfg-if",
+        "cpufeatures",
+        "curve25519-dalek-derive",
+        "digest",
+        "fiat-crypto",
+        "rustc_version",
+        "subtle"
+      ],
+      "license": "BSD-3-Clause",
+      "license_file": null,
+      "name": "curve25519-dalek",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "4.1.3"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "f46882e17999c6cc590af592290432be3bce0428cb0d5f8b6715e4dc7b383eb3",
+      "dependencies": [
+        "proc-macro2",
+        "quote",
+        "syn"
+      ],
+      "license": "MIT/Apache-2.0",
+      "license_file": null,
+      "name": "curve25519-dalek-derive",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.1.1"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292",
+      "dependencies": [
+        "block-buffer",
+        "crypto-common",
+        "subtle"
+      ],
+      "license": "MIT OR Apache-2.0",
+      "license_file": null,
+      "name": "digest",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.10.7"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53",
+      "dependencies": [
+        "signature"
+      ],
+      "license": "Apache-2.0 OR MIT",
+      "license_file": null,
+      "name": "ed25519",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "2.2.3"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9",
+      "dependencies": [
+        "curve25519-dalek",
+        "ed25519",
+        "sha2",
+        "subtle"
+      ],
+      "license": "BSD-3-Clause",
+      "license_file": null,
+      "name": "ed25519-dalek",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "2.2.0"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d",
+      "license": "MIT OR Apache-2.0 OR BSD-1-Clause",
+      "license_file": null,
+      "name": "fiat-crypto",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.2.9"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "875488b8711a968268c7cf5d139578713097ca4635a76044e8fe8eedf831d07e",
+      "license": "MIT",
+      "license_file": null,
+      "name": "font8x8",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.3.1"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a",
+      "dependencies": [
+        "typenum",
+        "version_check"
+      ],
+      "license": "MIT",
+      "license_file": null,
+      "name": "generic-array",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.14.7"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e",
+      "dependencies": [
+        "digest"
+      ],
+      "license": "MIT OR Apache-2.0",
+      "license_file": null,
+      "name": "hmac",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.12.1"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a",
+      "license": "MIT OR Apache-2.0",
+      "license_file": null,
+      "name": "libc",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.2.191"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "af6d2ee42712e7bd2c787365cd1dab06ef59a61becbf87bec7b32b970bd2594b",
+      "dependencies": [
+        "bitflags"
+      ],
+      "license": "MIT OR Apache-2.0",
+      "license_file": null,
+      "name": "limine",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.5.0"
+    },
+    {
+      "name": "nova-system",
+      "version": "0.2.0"
+    },
+    {
+      "dependencies": [
+        "ed25519-dalek",
+        "font8x8",
+        "hmac",
+        "limine",
+        "novaos-vtd-multi",
+        "pc-keyboard",
+        "qrcodegen-no-heap",
+        "ruzstd",
+        "sha2"
+      ],
+      "name": "novaos",
+      "version": "0.20.0"
+    },
+    {
+      "name": "novaos-vtd-multi",
+      "version": "0.1.0"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "73c53b65bbadd653c9d125e745d2659a3a060539b17d96ab1c59f9f5bfdacce5",
+      "license": "MIT OR Apache-2.0",
+      "license_file": null,
+      "name": "pc-keyboard",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.9.0"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9",
+      "dependencies": [
+        "unicode-ident"
+      ],
+      "license": "MIT OR Apache-2.0",
+      "license_file": null,
+      "name": "proc-macro2",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.0.107"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "d0e2c0bf8be8a1c4a4f48973dabf26943f05da2bfc2d3180aae62409dbba6f0c",
+      "license": "MIT",
+      "license_file": null,
+      "name": "qrcodegen-no-heap",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.8.1"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001",
+      "dependencies": [
+        "proc-macro2"
+      ],
+      "license": "MIT OR Apache-2.0",
+      "license_file": null,
+      "name": "quote",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.0.47"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92",
+      "dependencies": [
+        "semver"
+      ],
+      "license": "MIT OR Apache-2.0",
+      "license_file": null,
+      "name": "rustc_version",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.4.1"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5",
+      "license": "MIT",
+      "license_file": null,
+      "name": "ruzstd",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.9.1"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd",
+      "license": "MIT OR Apache-2.0",
+      "license_file": null,
+      "name": "semver",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.0.28"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283",
+      "dependencies": [
+        "cfg-if",
+        "cpufeatures",
+        "digest"
+      ],
+      "license": "MIT OR Apache-2.0",
+      "license_file": null,
+      "name": "sha2",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.10.9"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de",
+      "license": "Apache-2.0 OR MIT",
+      "license_file": null,
+      "name": "signature",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "2.2.0"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292",
+      "license": "BSD-3-Clause",
+      "license_file": null,
+      "name": "subtle",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "2.6.1"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297",
+      "dependencies": [
+        "proc-macro2",
+        "quote",
+        "unicode-ident"
+      ],
+      "license": "MIT OR Apache-2.0",
+      "license_file": null,
+      "name": "syn",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "2.0.119"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20",
+      "license": "MIT OR Apache-2.0",
+      "license_file": null,
+      "name": "typenum",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.20.1"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563",
+      "license": "(MIT OR Apache-2.0) AND Unicode-3.0",
+      "license_file": null,
+      "name": "unicode-ident",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.0.27"
+    },
+    {
+      "archive_checked": true,
+      "checksum": "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a",
+      "license": "MIT/Apache-2.0",
+      "license_file": null,
+      "name": "version_check",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.9.5"
+    }
+  ]
+}

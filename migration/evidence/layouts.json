@@ -1,0 +1,134 @@
+{
+  "aarch64": {
+    "nf_t3_id": [
+      40,
+      8
+    ],
+    "nf_t3_reply": [
+      128,
+      1
+    ],
+    "nf_t3_session": [
+      64,
+      8
+    ],
+    "nova_BulkV1": [
+      32,
+      8
+    ],
+    "nova_GiveV1": [
+      48,
+      8
+    ],
+    "nova_ReceiveV1": [
+      184,
+      8
+    ],
+    "nova_Reply": [
+      16,
+      8
+    ],
+    "nova_SendV1": [
+      160,
+      8
+    ],
+    "nova_WaitInfo": [
+      32,
+      8
+    ],
+    "nova_net_v1_frame": [
+      64,
+      1
+    ],
+    "nova_net_v1_session": [
+      24,
+      8
+    ],
+    "nova_tcp_v1_info": [
+      16,
+      8
+    ],
+    "nova_tcp_v1_session": [
+      24,
+      8
+    ],
+    "nova_udp_v1_endpoint": [
+      20,
+      2
+    ],
+    "nova_udp_v1_info": [
+      24,
+      8
+    ],
+    "nova_udp_v1_session": [
+      24,
+      8
+    ]
+  },
+  "x86_64": {
+    "nf_t3_id": [
+      40,
+      8
+    ],
+    "nf_t3_reply": [
+      128,
+      1
+    ],
+    "nf_t3_session": [
+      64,
+      8
+    ],
+    "nova_BulkV1": [
+      32,
+      8
+    ],
+    "nova_GiveV1": [
+      48,
+      8
+    ],
+    "nova_ReceiveV1": [
+      184,
+      8
+    ],
+    "nova_Reply": [
+      16,
+      8
+    ],
+    "nova_SendV1": [
+      160,
+      8
+    ],
+    "nova_WaitInfo": [
+      32,
+      8
+    ],
+    "nova_net_v1_frame": [
+      64,
+      1
+    ],
+    "nova_net_v1_session": [
+      24,
+      8
+    ],
+    "nova_tcp_v1_info": [
+      16,
+      8
+    ],
+    "nova_tcp_v1_session": [
+      24,
+      8
+    ],
+    "nova_udp_v1_endpoint": [
+      20,
+      2
+    ],
+    "nova_udp_v1_info": [
+      24,
+      8
+    ],
+    "nova_udp_v1_session": [
+      24,
+      8
+    ]
+  }
+}
