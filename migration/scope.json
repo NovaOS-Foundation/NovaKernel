@@ -1,0 +1,14 @@
+[
+  "novaOS/kernel",
+  "novaOS/boot/diagnostic-5u",
+  "novaOS/boot/diagnostic-5e/topologie5i.rs",
+  "novaOS/LICENSE",
+  "novaOS/licenses/.gitattributes",
+  "novaOS/licenses/Spleen.txt",
+  "novaOS/licenses/bitflags.txt",
+  "novaOS/licenses/font8x8.txt",
+  "novaOS/licenses/limine-rust.txt",
+  "novaOS/licenses/pc-keyboard.txt",
+  "novaOS/licenses/qrcodegen-no-heap.txt",
+  "novaOS/licenses/ruzstd.txt"
+]
