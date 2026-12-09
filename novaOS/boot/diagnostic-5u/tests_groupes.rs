@@ -162,13 +162,20 @@ fn racine_partagee_lie_aussi_irq_et_reservations_du_voisin() {
 
 #[test]
 fn pch_ne_confond_pas_cap_et_controle() {
-    let lire=|ctl,entete|PontIsole::lire(PONT,|o| match o {
-        0=>Some(0xa1108086),0x100=>Some(0x14010003),0x140=>Some(entete),
-        0x144=>Some(31),0x148=>Some(ctl),_=>acs_pont(o)});
-    assert!(lire(31,0x1000d).is_ok());
-    assert_eq!(lire(0,0x1000d),Err(Refus::Permission));
-    assert_eq!(lire(15,0x1000d),Err(Refus::Permission));
-    assert_eq!(lire(31,0x1481000d),Err(Refus::Portee));
+    let lire = |ctl, entete| {
+        PontIsole::lire(PONT, |o| match o {
+            0 => Some(0xa1108086),
+            0x100 => Some(0x14010003),
+            0x140 => Some(entete),
+            0x144 => Some(31),
+            0x148 => Some(ctl),
+            _ => acs_pont(o),
+        })
+    };
+    assert!(lire(31, 0x1000d).is_ok());
+    assert_eq!(lire(0, 0x1000d), Err(Refus::Permission));
+    assert_eq!(lire(15, 0x1000d), Err(Refus::Permission));
+    assert_eq!(lire(31, 0x1481000d), Err(Refus::Portee));
 }
 
 mod partage {
@@ -185,6 +192,7 @@ mod partage {
         j: Vec<p::Intervalle>,
         borne: Cell<usize>,
         perdre_fenetres: Option<usize>,
+        perdre_commutation: Option<usize>,
         figer: Option<usize>,
         sid: Vec<u16>,
         etapes: usize,
@@ -227,7 +235,12 @@ mod partage {
                 self.borne.set(n + 1)
             }
             Some(p::Observation {
-                patrimoine: if self.perdre_fenetres == Some(n) {
+                patrimoine: if self.perdre_commutation == Some(n) {
+                    p::Patrimoine {
+                        commutation_ram: None,
+                        ..self.voisin
+                    }
+                } else if self.perdre_fenetres == Some(n) {
                     p::Patrimoine {
                         decodages: &[],
                         ..self.voisin
@@ -375,6 +388,7 @@ mod partage {
             })
             .collect();
         let voisin = p::Patrimoine {
+            commutation_ram: None,
             registres_bar: &registres,
             barres: &[p::AffectationBar {
                 adresse: NIC,
@@ -415,6 +429,7 @@ mod partage {
             lot: &lot,
             borne: Cell::new(5),
             perdre_fenetres: None,
+            perdre_commutation: None,
             figer: None,
             j: [PremierePage, RepriseEfi, SortieEfi, Recouvrement, Noyau]
                 .into_iter()
@@ -437,6 +452,134 @@ mod partage {
             perte: None,
             incident: &incident,
         };
+        // Même remise, autre mécanisme de séparation. Les deux entrées
+        // restent disjointes, aucune preuve RAM ne produit de garde Live.
+        {
+            use crate::trajets::{CommutateurRam, Entree, Flux, Lecture};
+            let ports = [Lecture::lire(PONT, pci_ram).unwrap()];
+            assert!(PontIsole::lire(PONT, pci_ram).is_err());
+            let lignes = c.map(|x| Entree {
+                sid: Adresse {
+                    segment: 9,
+                    rid: x.sid,
+                },
+                titulaire: Adresse {
+                    segment: 9,
+                    rid: x.alias,
+                },
+                port: (x.sid >> 8 == 4).then_some(PONT),
+                domaine: x.domaine,
+                requete: None,
+                completion: None,
+                traduite: None,
+            });
+            let r = CommutateurRam {
+                lien: l,
+                generation: b.incarnation,
+                ports: &ports,
+                entrees: &lignes,
+                interruptions: &[(SATA.rid, 2, 70), (NIC.rid, 3, 71)],
+            };
+            let vu = p::Patrimoine {
+                commutation_ram: Some(r),
+                ..voisin
+            };
+            let mut a = neuf();
+            a.voisin = vu;
+            assert!(
+                inv.reprendre_protegee(&mut a, vu, b, &lot, &ponts, false)
+                    .is_err()
+            );
+            let mut garde = inv
+                .reprendre_sur_trajets_ram(&mut a, vu, b, &lot, false)
+                .unwrap();
+            garde.verifier(b, &lot).unwrap();
+            incident.set(true);
+            assert!(garde.verifier(b, &lot).is_err());
+            incident.set(false);
+            assert!(garde.verifier(b, &lot).is_err());
+            drop(garde);
+            assert!(a.isole && a.reserve);
+            let mut a = neuf();
+            a.voisin = vu;
+            a.perdre_commutation = Some(9);
+            assert_eq!(
+                inv.reprendre_sur_trajets_ram(&mut a, vu, b, &lot, false)
+                    .err(),
+                Some(Issue::Quarantaine)
+            );
+            assert!(a.isole && a.reserve);
+            macro_rules! refus {
+                ($r:expr) => {{
+                    let mut a = neuf();
+                    a.voisin.commutation_ram = Some($r);
+                    let v = a.voisin;
+                    assert_eq!(
+                        inv.reprendre_sur_trajets_ram(&mut a, v, b, &lot, false)
+                            .err(),
+                        Some(Issue::Refus)
+                    );
+                    assert!(!a.reserve && a.etapes == 0);
+                }};
+            }
+            for (s, d) in [
+                (NIC, SATA),
+                (SATA, NIC),
+                (ALIAS, NIC),
+                (NIC, ALIAS),
+                (NIC, NIC),
+            ] {
+                for f in [Flux::Requete, Flux::Completion, Flux::Traduit] {
+                    assert_eq!(r.achemine(s, d, f), Ok(false));
+                    let mut e = lignes;
+                    let ligne = e.iter_mut().find(|a| a.sid == s).unwrap();
+                    match f {
+                        Flux::Requete => ligne.requete = Some(d),
+                        Flux::Completion => ligne.completion = Some(d),
+                        Flux::Traduit => ligne.traduite = Some(d),
+                    }
+                    let change = CommutateurRam { entrees: &e, ..r };
+                    assert_eq!(change.achemine(s, d, f), Ok(true));
+                    if s != d {
+                        assert_eq!(change.achemine(d, s, f), Ok(false))
+                    }
+                    refus!(change);
+                }
+            }
+            refus!(CommutateurRam {
+                generation: b.incarnation - 1,
+                ..r
+            });
+            refus!(CommutateurRam { ports: &[], ..r });
+            refus!(CommutateurRam {
+                entrees: &lignes[1..],
+                ..r
+            });
+            refus!(CommutateurRam {
+                interruptions: &[(SATA.rid, 2, 71), (NIC.rid, 3, 70)],
+                ..r
+            });
+            let mut e = lignes;
+            e[4].titulaire = NIC;
+            refus!(CommutateurRam { entrees: &e, ..r });
+            let autre =
+                [
+                    Lecture::lire(PONT, |i| if i == 0 { Some(0x19018086) } else { pci_ram(i) })
+                        .unwrap(),
+                ];
+            refus!(CommutateurRam { ports: &autre, ..r });
+            let mut gpu = fs.clone();
+            gpu[2].classe = 0x030000;
+            let mut a = neuf();
+            a.voisin = vu;
+            assert!(
+                Inventaire::decouvrir_groupes(&[&t], &gpu)
+                    .unwrap()
+                    .reprendre_sur_trajets_ram(&mut a, vu, b, &lot, false)
+                    .is_err()
+            );
+            assert!(!a.reserve);
+        }
         // Une base hors inventaire, même chez un voisin, interdit la prise.
         let mut autres = registres.clone();
         autres[1].mots = &[0xfe010000, 0, 0, 0, 0, 0];
@@ -750,4 +893,131 @@ fn journal_efi_reprises_et_pertes_irreversibles() {
         assert!(j.ajouter(Sortie { cle: 2 }, [4; 32], mesures(2)).is_none());
         assert!(j.lire(3).is_none());
     }
+}
+
+// Une projection partielle ne délivre aucun titre, même si les fenêtres sont
+// parfaitement lisibles. Essais de chaîne non monotone et des deux sens.
+fn pci_ram(i: usize) -> Option<u32> {
+    match i {
+        4 => Some((1 << 20) | 2),
+        32 | 36 => Some(0xfff0),
+        0x104 => Some(0),
+        _ => acs_pont(i),
+    }
+}
+#[test]
+fn chaines_etendues_bornees_et_dispositions() {
+    use trajets::*;
+    let lire = |p: Adresse, mods: &[(usize, u32)]| {
+        Lecture::lire(p, |i| {
+            mods.iter()
+                .find(|x| x.0 == i)
+                .map(|x| x.1)
+                .or_else(|| pci_ram(i))
+        })
+    };
+    let t = id(0, 28);
+    let mut mots = vec![
+        (0, 0xa0bf8086),
+        (8, 0x06040020),
+        (0x100, 0x22010001),
+        (0x220, 0x1501000d),
+        (0x224, 0x1f),
+        (0x150, 0x1001f),
+    ];
+    let a = lire(t, &mots).unwrap();
+    assert_eq!(a.chaine(), (3, true, true, Some(0x220)));
+    assert_eq!(a.acs(), Some((31, 0)));
+    for f in [Flux::Requete, Flux::Completion, Flux::Traduit] {
+        assert_eq!(a.controle(f), Some(false))
+    }
+    mots[0].1 = 0x9a238086;
+    assert_eq!(lire(t, &mots).unwrap().acs(), None);
+    for h in [
+        0x1001000d, 0x2241000d, 0x2221000d, 0x1101000d, 0xffc1000d, 0x0001000d,
+    ] {
+        let r = lire(
+            PONT,
+            &[
+                (0x100, h),
+                (0x104, 0),
+                (0x110, 0x1000d),
+                (0x114, 0),
+                (0xffc, 0x1000d),
+            ],
+        );
+        if h == 0x1000d {
+            assert!(r.is_ok())
+        } else {
+            assert!(r.is_err())
+        }
+    }
+    let split = [
+        (0, 0xa1108086),
+        (8, 0x060400f1),
+        (0x100, 0x14010001),
+        (0x140, 0x1000d),
+        (0x144, 15),
+    ];
+    assert!(lire(t, &split).is_err());
+    let mut v = split.to_vec();
+    v.push((0x148, 0));
+    assert_eq!(lire(t, &v).unwrap().acs(), Some((15, 0)));
+    v.last_mut().unwrap().1 = 16;
+    assert!(lire(t, &v).is_err());
+    let mut n = 0;
+    assert_eq!(
+        Lecture::lire(PONT, |i| if i == 0x104 {
+            n += 1;
+            Some(if n == 1 { 0 } else { 1 })
+        } else {
+            pci_ram(i)
+        }),
+        Err(Refus::Continuite)
+    );
+}
+#[test]
+fn deux_sens_alias_et_limites_decodeur() {
+    use trajets::*;
+    let ps = [Lecture::lire(PONT, |i| if i == 32 { Some(0x700070) } else { pci_ram(i) }).unwrap()];
+    let mut fs = fonctions();
+    let carte = Carte::verifier(&fs, &ps).unwrap();
+    let z = Plage {
+        debut: 0x700000,
+        octets: 0x100000,
+    };
+    let t = carte.vers_affectation(NIC, ALIAS, z).unwrap();
+    assert_eq!(
+        (t.entree, t.sortie, t.titulaire_destination),
+        (None, Some(PONT), Some(USB))
+    );
+    let t = carte
+        .vers_affectation(
+            ALIAS,
+            NIC,
+            Plage {
+                debut: 0x800000,
+                octets: 1,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        (t.entree, t.sortie, t.titulaire_source),
+        (Some(PONT), None, Some(USB))
+    );
+    assert!(carte.vers_affectation(ALIAS, NIC, z).is_err());
+    for (a, n) in [(0x6fffff, 2), (0x7fffff, 2), (0, 0), (u64::MAX, 2)] {
+        assert!(
+            carte
+                .decodeur(Plage {
+                    debut: a,
+                    octets: n
+                })
+                .is_err()
+        );
+    }
+    assert!(Carte::verifier(&fs, &[]).is_err());
+    assert!(Carte::verifier(&fs, &[ps[0], ps[0]]).is_err());
+    fs[2].titulaire = Some(NIC);
+    assert!(Carte::verifier(&fs, &ps).is_err());
 }

@@ -19,7 +19,7 @@ mod garde;
 pub mod reprise_native;
 pub mod remise_plateforme;
 pub use garde::{Perimetre, ProfilUnite, commande_emission, vierge};
-pub use ponts::PontIsole;
+pub use ponts::{PontIsole, trajets};
 pub use pcie::{CapacitesEndpoint, configuration_pci_conventionnelle};
 
 /// Limite de travail du résolveur de démarrage (inventaire, affectations et

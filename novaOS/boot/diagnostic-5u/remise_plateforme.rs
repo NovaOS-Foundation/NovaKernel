@@ -484,6 +484,7 @@ pub mod partage {
     /// Les témoins comprennent les droits CPU/IRQ, le stockage et ses compteurs.
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub struct Patrimoine<'a> {
+        pub commutation_ram: Option<crate::trajets::CommutateurRam<'a>>,
         pub vue: Vue<'a>,
         pub voisins: &'a [Mapping],
         pub protegees: &'a [Plage],
@@ -955,10 +956,25 @@ pub mod partage {
             let l = v.lien;
             // Le choix du silicium reste celui du Port. Exiger TES, RTPS, QIES,
             // IRES et IRTPS, sans transmission directe compatible (CFIS).
-            let (base, bits, alias) = self.groupe_avec_ponts(b.source, x2, ponts)?;
+            let (base, bits, alias) = if let Some(r) = p.commutation_ram {
+                if !ponts.is_empty() {
+                    return Err(Refus::Ambigu);
+                }
+                r.verifier(self.fonctions, p, b)?;
+                self.groupe_controle(b.source, x2, |a, _| {
+                    // Carte::verifier a déjà lié les bus exacts de chaque port.
+                    r.ports
+                        .iter()
+                        .any(|q| q.adresse() == a)
+                        .then_some(())
+                        .ok_or(Refus::Couverture)
+                })?
+            } else {
+                self.groupe_avec_ponts(b.source, x2, ponts)?
+            };
             // Premier profil protégé limité à une NIC sans alias. Les alias
             // des voisins conservent leur domaine. Tous les ponts de l'unité
-            // doivent fournir la preuve stricte, même hors chemin de la NIC.
+            // exigent une preuve, y compris les trajets hors chemin de la NIC.
             if alias != [b.source.rid]
                 || b.source.segment != l.segment
                 || b.source.rid != l.cible
@@ -1014,11 +1030,12 @@ pub mod partage {
                 }
                 if let Some(buses) = f.pont {
                     n += 1;
-                    if ponts
-                        .iter()
-                        .filter(|a| a.adresse == f.adresse && a.buses == buses)
-                        .count()
-                        != 1
+                    if p.commutation_ram.is_none()
+                        && ponts
+                            .iter()
+                            .filter(|a| a.adresse == f.adresse && a.buses == buses)
+                            .count()
+                            != 1
                     {
                         return Err(Refus::Portee);
                     }
@@ -1040,7 +1057,9 @@ pub mod partage {
                     }
                 }
             }
-            if n != ponts.len() || v.consommateurs.len() < 2 {
+            if n != p.commutation_ram.map_or(ponts.len(), |r| r.ports.len())
+                || v.consommateurs.len() < 2
+            {
                 return Err(Refus::Portee);
             }
             for (i, c) in v.consommateurs.iter().enumerate() {
@@ -1295,13 +1314,52 @@ pub mod partage {
                 && self.constater() == Some(v)
         }
     }
+    /// Résultat du commutateur en mémoire. Aucun accès à Protegee ni
+    /// conversion en origine utilisable par un courtier matériel.
+    #[must_use]
+    pub struct GardeRam<'a, P: Surveillance>(Protegee<'a, P>);
+    impl<P: Surveillance> GardeRam<'_, P> {
+        pub fn verifier(&mut self, b: Bail, lot: &[Mapping]) -> Resultat<()> {
+            self.0.verifier(b, lot)
+        }
+    }
+
     impl Inventaire<'_> {
+        pub fn reprendre_sur_trajets_ram<'a, P: Surveillance>(
+            &self,
+            p: &'a mut P,
+            attendu: Patrimoine<'a>,
+            bail: Bail,
+            lot: &'a [Mapping],
+            x2: bool,
+        ) -> core::result::Result<GardeRam<'a, P>, Issue> {
+            if attendu.commutation_ram.is_none() {
+                return Err(Issue::Refus);
+            }
+            self.garder(p, attendu, bail, lot, &[], x2).map(GardeRam)
+        }
+
         /// Origine réservée au modèle de racine active conservée. Le producteur
         /// fournit un registre complet indépendant, une génération non rejouable
         /// et une protection couvrant aussi les agents persistants et routes P2P.
         /// Aucun effet sur les tables matérielles. Lors de toute incertitude après
         /// réservation la plateforme garde la propriété et toutes les ressources.
         pub fn reprendre_protegee<'a, P: Surveillance>(
+            &self,
+            p: &'a mut P,
+            attendu: Patrimoine<'a>,
+            bail: Bail,
+            lot: &'a [Mapping],
+            ponts: &[PontIsole],
+            x2: bool,
+        ) -> core::result::Result<Protegee<'a, P>, Issue> {
+            if attendu.commutation_ram.is_some() {
+                return Err(Issue::Refus);
+            }
+            self.garder(p, attendu, bail, lot, ponts, x2)
+        }
+
+        fn garder<'a, P: Surveillance>(
             &self,
             p: &'a mut P,
             attendu: Patrimoine<'a>,

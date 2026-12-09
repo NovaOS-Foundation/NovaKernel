@@ -328,6 +328,7 @@ pub(crate) mod ethernet {
         Libre,
         Soumis,
         Livre,
+        Arret,
         Ferme,
         Incertain,
     }
@@ -338,6 +339,10 @@ pub(crate) mod ethernet {
         noeud: Reference,
         generation: u64,
         intel: bool,
+        cas: u64,
+        etape: u8,
+        horloge: u64,
+        en_vol: u8,
         cadre: KernelFrame,
         phase: Phase,
         mort: bool,
@@ -359,12 +364,142 @@ pub(crate) mod ethernet {
             // Aucune référence ne survit à ce prêt ou à la restitution.
             unsafe { &mut *(self.cadre.alias() as *mut [u8; 128]) }
         }
+        // Profil RAM uniquement. Les valeurs sont celles de la carte fixe du
+        // banc. Le courtier compare les propositions, sans interpréter une
+        // adresse comme un pointeur ni déléguer d'accès au matériel.
+        fn preparer(&mut self, w: &mut [u8; 128]) -> Res<()> {
+            let mot = |i: usize| u32::from_le_bytes(w[i..i + 4].try_into().unwrap());
+            match (self.etape, w[0]) {
+                (0, 4) if w[24..].iter().all(|&x| x == 0) => {
+                    let (a, b, x, y) = if self.intel {
+                        (0x5400, 0x5404, 2u32, 0x80000100u32)
+                    } else {
+                        (0x1488, 0x148c, 1, 0x0200)
+                    };
+                    if (mot(16), mot(20)) != (a, b) {
+                        return Err(REFUSED);
+                    }
+                    w[24..28].copy_from_slice(&x.to_le_bytes());
+                    w[28..32].copy_from_slice(&y.to_le_bytes());
+                }
+                (1, 5) if w[96..].iter().all(|&x| x == 0) => {
+                    let plan: [(u16, u32); 10] = if self.intel {
+                        [
+                            (0x3800, 4096),
+                            (0x3804, 0),
+                            (0x3808, 4096),
+                            (0x3810, 0),
+                            (0x3818, 0),
+                            (0x2800, 8192),
+                            (0x2804, 0),
+                            (0x2808, 4096),
+                            (0x2810, 0),
+                            (0x2818, 0),
+                        ]
+                    } else {
+                        [
+                            (0x1544, 0),
+                            (0x1580, 4096),
+                            (0x1584, 256),
+                            (0x1540, 0),
+                            (0x1550, 8192),
+                            (0x1560, 256),
+                            (0x1564, 2048),
+                            (0x1568, 12288),
+                            (0x1578, 256),
+                            (0x1534, 1),
+                        ]
+                    };
+                    for (i, (reg, val)) in plan.into_iter().enumerate() {
+                        let p = 16 + 8 * i;
+                        if mot(p) != u32::from(reg) | (32 << 16) || mot(p + 4) != val {
+                            return Err(REFUSED);
+                        }
+                    }
+                }
+                (2..=8, 6) if w[24..].iter().all(|&x| x == 0) => {
+                    // Identité fictive relue autour des deux BMSR et du statut.
+                    let (reg, val) = [
+                        (2, 0x1234),
+                        (3, 0x5670),
+                        (1, 0),
+                        (1, 0x24),
+                        (17, 0xa800),
+                        (2, 0x1234),
+                        (3, 0x5670),
+                    ][usize::from(self.etape - 2)];
+                    let (addr, cmd, reponse) = if self.intel && reg == 17 {
+                        (8, 0, 0x83u32) // STATUS, sans transaction MDIC
+                    } else if self.intel {
+                        let cmd = 0x08400000 | reg << 16;
+                        (0x20, cmd, cmd | (1 << 28) | val)
+                    } else {
+                        let cmd = 0x07a00000 | reg << 16;
+                        (0x1414, cmd, (cmd & !(1 << 23)) | val)
+                    };
+                    if (mot(16), mot(20)) != (addr, cmd) {
+                        return Err(REFUSED);
+                    }
+                    w[24..28].copy_from_slice(&reponse.to_le_bytes());
+                }
+                _ => return Err(REFUSED),
+            }
+            self.etape += 1;
+            Ok(())
+        }
+        fn moteurs(&self, w: &[u8; 128], marche: bool) -> Res<()> {
+            let tout = u32::MAX;
+            let plan: &[(u32, u32, u32)] = match (self.intel, marche) {
+                (true, true) => &[
+                    (0x5008, 0x8000, 0x8000),
+                    (0x100, tout, 0x04000002),
+                    (0x400, tout, 0x400fa),
+                    (0xd0, 0x85, 0x85),
+                ],
+                (false, true) => &[
+                    (0x15a0, 0xac000000, 0x80000000),
+                    (0x1590, 0xa0, 32),
+                    (0x1480, 0x0630fcef, 0x201ce3),
+                    (0x1604, tout, 0x19000),
+                ],
+                (true, false) => &[(0xd8, tout, tout), (0x100, 2, 0), (0x400, 2, 0)],
+                (false, false) => &[
+                    (0x1604, tout, 0),
+                    (0x15a0, 1 << 31, 0),
+                    (0x1590, 32, 0),
+                    (0x1480, 3, 0),
+                ],
+            };
+            let mut attendu = [0u8; 112];
+            for (dst, (reg, masque, bits)) in attendu.chunks_exact_mut(12).zip(plan) {
+                dst[..4].copy_from_slice(&reg.to_le_bytes());
+                dst[4..8].copy_from_slice(&masque.to_le_bytes());
+                dst[8..].copy_from_slice(&bits.to_le_bytes());
+            }
+            if w[16..] != attendu {
+                return Err(REFUSED);
+            }
+            Ok(())
+        }
         fn traiter(&mut self, w: &mut [u8; 128]) -> Res<()> {
             if w[1..8] != [0; 7] || w[8..16] != self.generation.to_le_bytes() {
                 return Err(REFUSED);
             }
             match (self.phase, w[0]) {
-                (Phase::Libre, 1) => {
+                (Phase::Libre, 4..=6) => return self.preparer(w),
+                (Phase::Libre, 7) if self.etape == 9 => {
+                    self.moteurs(w, true)?;
+                    self.etape = 10;
+                }
+                (Phase::Libre, 1) if self.etape == 10 => {
+                    let portes = if self.intel {
+                        [0x18, 0x28, 32, 0, 0, 0, 0, 0, 0x18, 0x38, 32, 0, 1, 0, 0, 0]
+                    } else {
+                        [0xe0, 0x15, 16, 0, 1, 0, 0, 0, 0xf2, 0x15, 16, 0, 1, 0, 0, 0]
+                    };
+                    if w[108..124] != portes || w[124..] != [0; 4] {
+                        return Err(REFUSED);
+                    }
                     // Deux descripteurs pour le seul index 0 du banc. Ne jamais
                     // interpréter les adresses de la représentation comme des pointeurs.
                     let mut tx = [0u8; 16];
@@ -382,15 +517,32 @@ pub(crate) mod ethernet {
                         || w[40..48] != [0; 8]
                         || w[48..62] != [2, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 1, 0x88, 0xb5]
                         || w[62..70] != self.generation.to_le_bytes()
-                        || w[108..] != [0; 20]
                     {
                         return Err(REFUSED);
                     }
                     *self.page() = *w;
+                    // Une paire de descripteurs et une transaction de retour
+                    // distincte, dont la fin peut manquer même après livraison.
+                    self.en_vol = 3;
                     self.phase = Phase::Soumis;
                     w[16..].fill(0);
                 }
                 (Phase::Soumis, 2) if w[16..].iter().all(|v| *v == 0) => {
+                    if self.cas == 3 {
+                        // ALX, INTx masqué pendant toute la fixture. Consommateur
+                        // avancé, aucune MSI livrée. Horloge logique du modèle.
+                        if self.intel || self.horloge >= 12 {
+                            return Err(REFUSED);
+                        }
+                        self.horloge += 1;
+                        w[16] = 1;
+                        w[120..].copy_from_slice(&self.horloge.to_le_bytes());
+                        hal::log(format_args!(
+                            "BAIL ALX t={} consommateur={} msi=absente intx=masque",
+                            self.horloge, w[16]
+                        ));
+                        return Ok(());
+                    }
                     // Le courtier construit l'événement exclusivement depuis la copie
                     // privée. Une seule livraison, associée à ce titulaire et ce bail.
                     let intel = self.intel;
@@ -416,13 +568,31 @@ pub(crate) mod ethernet {
                     for x in &mut w[70..108] {
                         *x ^= 0xa5;
                     }
+                    self.en_vol = self.en_vol.checked_sub(2).ok_or(REFUSED)?;
                     self.phase = Phase::Livre;
                 }
-                (Phase::Livre, 3)
+                (Phase::Livre, 8) => {
+                    self.moteurs(w, false)?;
+                    if self.cas != 4 {
+                        self.en_vol = self.en_vol.checked_sub(1).ok_or(REFUSED)?;
+                    }
+                    self.phase = Phase::Arret;
+                }
+                (Phase::Arret, 3)
                     if w[16..24] == 1u64.to_le_bytes()
                         && w[24..32] == 1u64.to_le_bytes()
                         && w[32..].iter().all(|v| *v == 0) =>
                 {
+                    // Les soldes du pilote ne suffisent pas. Une transaction
+                    // résiduelle de la fixture interdit de rendre le cadre.
+                    let residu = self.en_vol != 0;
+                    hal::log(format_args!(
+                        "BAIL retrait ram generation={} residu={}",
+                        self.generation, residu
+                    ));
+                    if residu {
+                        return Err(REFUSED);
+                    }
                     self.phase = Phase::Ferme
                 }
                 _ => return Err(REFUSED),
@@ -432,19 +602,17 @@ pub(crate) mod ethernet {
     }
 
     pub(in crate::sched::process) fn si_actif(
-        s: &mut Core, p: Pid, key: u64, addr: u64, size: u64,
-    ) -> Option<Res<u64>> {
-        s.ipc.bail.as_ref()?;
-        Some(appel(s, p, key, addr, size))
-    }
-
-    fn appel(
         s: &mut Core,
         p: Pid,
         key: u64,
         addr: u64,
         size: u64,
-    ) -> Res<u64> {
+    ) -> Option<Res<u64>> {
+        s.ipc.bail.as_ref()?;
+        Some(appel(s, p, key, addr, size))
+    }
+
+    fn appel(s: &mut Core, p: Pid, key: u64, addr: u64, size: u64) -> Res<u64> {
         let b = s.ipc.bail.as_ref().ok_or(DENIED)?;
         if b.titulaire != p {
             if key == b.cle && s.ipc.lookup(p, key, SEND).is_err() {
@@ -505,13 +673,16 @@ pub(crate) mod ethernet {
         assert!(d.lookup(p, k, GRANT).is_err() && d.lookup(p, k, MANAGE).is_err());
     }
     pub(crate) fn campagne() {
-        // Les quatre cas négatifs du plan gardent chacun leur cadre jusqu'à
+        // Les sept cas négatifs du plan gardent chacun leur cadre jusqu'à
         // l'arrêt de cette VM. Aucune réutilisation ni limite de production.
         let mut retenus = 0;
         let mut generation = 0u64;
         let mut ancienne = 0;
         for intel in [true, false] {
-            for cas in [1u64, 2, 0] {
+            for cas in [1u64, 2, 4, 3, 0] {
+                if intel && cas == 3 {
+                    continue;
+                }
                 generation += 1;
                 let (pilote, client, cle, retour) = {
                     let _g = Guard::new();
@@ -573,6 +744,10 @@ pub(crate) mod ethernet {
                             noeud,
                             generation,
                             intel,
+                            cas,
+                            etape: 0,
+                            horloge: 10,
+                            en_vol: 0,
                             cadre,
                             phase: Phase::Libre,
                             mort: false,
@@ -595,6 +770,16 @@ pub(crate) mod ethernet {
                 assert_eq!(client.join(), Outcome::Exit(0));
                 with(|s| {
                     let mut b = s.ipc.bail.take().unwrap();
+                    assert_eq!(b.etape, 10);
+                    assert_eq!(
+                        b.en_vol,
+                        match cas {
+                            0 => 0,
+                            4 => 1,
+                            _ => 3,
+                        }
+                    );
+                    assert_eq!(b.horloge, if cas == 3 { 12 } else { 10 });
                     assert!(b.mort && b.tiers && b.rappel == (cas == 0));
                     assert!(
                         s.ipc.lookup(p, cle, 0).is_err() && s.ipc.lookup(c, retour, 0).is_err()

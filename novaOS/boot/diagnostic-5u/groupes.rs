@@ -15,6 +15,23 @@ impl Inventaire<'_> {
         x2apic: bool,
         ponts: &[PontIsole],
     ) -> Resultat<(u64, u8, Vec<u16>)> {
+        self.groupe_controle(source, x2apic, |adresse, plage| {
+            let mut preuves = ponts
+                .iter()
+                .filter(|p| p.adresse == adresse && p.buses == plage);
+            if preuves.next().is_none() || preuves.next().is_some() {
+                return Err(Refus::Portee);
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn groupe_controle(
+        &self,
+        source: Adresse,
+        x2apic: bool,
+        mut verifier: impl FnMut(Adresse, (u8, u8)) -> Resultat<()>,
+    ) -> Resultat<(u64, u8, Vec<u16>)> {
         self.valider_titulaires()?;
         let i = self.index(source)?;
         let unite = self.affectation[i];
@@ -57,12 +74,7 @@ impl Inventaire<'_> {
                 if parents.next().is_some() {
                     return Err(Refus::Ambigu);
                 }
-                let mut preuves = ponts
-                    .iter()
-                    .filter(|p| p.adresse == parent.adresse && p.buses == plage);
-                if preuves.next().is_none() || preuves.next().is_some() {
-                    return Err(Refus::Portee);
-                }
+                verifier(parent.adresse, plage)?;
                 bus = parent.adresse.pci().bus;
             }
             ajouter(&mut sids, f.adresse.rid)?;
