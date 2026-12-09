@@ -168,6 +168,12 @@ impl UserSpace {
         Ok(())
     }
 
+    #[cfg(feature = "ethernet-bail-ram")]
+    pub(crate) fn sans_cadre(&self, m: &Memory, cadre: &KernelFrame) -> bool {
+        // Le même parcours complet que pour les 24 cadres du témoin VT-d.
+        self.audit_driver(m, &[cadre.physical; 24])
+    }
+
     pub(crate) fn audit_driver(&self, m: &Memory, dma: &[u64; 24]) -> bool {
         self.tables.audit_driver(
             &m.frames,

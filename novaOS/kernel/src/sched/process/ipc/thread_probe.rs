@@ -315,3 +315,309 @@ pub(crate) fn run() {
         initial.free_pages, current.free_pages, current.blocks, slots
     ));
 }
+
+// Banc privé. Un seul échange en vol par bail. Aucun accès PCI, aucun prêt DMA.
+// Le pair synthétique ne fournit jamais une attestation de retrait matériel.
+#[cfg(feature = "ethernet-bail-ram")]
+pub(crate) mod ethernet {
+    use super::*;
+    use crate::memory::KernelFrame;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Phase {
+        Libre,
+        Soumis,
+        Livre,
+        Ferme,
+        Incertain,
+    }
+
+    pub(in crate::sched::process::ipc) struct Bail {
+        titulaire: Pid,
+        cle: u64,
+        noeud: Reference,
+        generation: u64,
+        intel: bool,
+        cadre: KernelFrame,
+        phase: Phase,
+        mort: bool,
+        tiers: bool,
+        rappel: bool,
+    }
+
+    impl Bail {
+        pub(in crate::sched::process::ipc) fn depart(&mut self, p: Pid) {
+            if p == self.titulaire {
+                self.mort = true;
+                if self.phase != Phase::Ferme {
+                    self.phase = Phase::Incertain;
+                }
+            }
+        }
+        fn page(&mut self) -> &mut [u8; 128] {
+            // Le cadre reste possédé exclusivement sous le verrou du domaine.
+            // Aucune référence ne survit à ce prêt ou à la restitution.
+            unsafe { &mut *(self.cadre.alias() as *mut [u8; 128]) }
+        }
+        fn traiter(&mut self, w: &mut [u8; 128]) -> Res<()> {
+            if w[1..8] != [0; 7] || w[8..16] != self.generation.to_le_bytes() {
+                return Err(REFUSED);
+            }
+            match (self.phase, w[0]) {
+                (Phase::Libre, 1) => {
+                    // Deux descripteurs pour le seul index 0 du banc. Ne jamais
+                    // interpréter les adresses de la représentation comme des pointeurs.
+                    let mut tx = [0u8; 16];
+                    if self.intel {
+                        tx[..8].copy_from_slice(&0x100000u64.to_le_bytes());
+                        tx[8] = 60;
+                        tx[11] = 11
+                    } else {
+                        tx[0] = 60;
+                        tx[7] = 128;
+                        tx[8..].copy_from_slice(&0x100000u64.to_le_bytes())
+                    }
+                    if w[16..32] != tx
+                        || w[32..40] != 0x200000u64.to_le_bytes()
+                        || w[40..48] != [0; 8]
+                        || w[48..62] != [2, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 1, 0x88, 0xb5]
+                        || w[62..70] != self.generation.to_le_bytes()
+                        || w[108..] != [0; 20]
+                    {
+                        return Err(REFUSED);
+                    }
+                    *self.page() = *w;
+                    self.phase = Phase::Soumis;
+                    w[16..].fill(0);
+                }
+                (Phase::Soumis, 2) if w[16..].iter().all(|v| *v == 0) => {
+                    // Le courtier construit l'événement exclusivement depuis la copie
+                    // privée. Une seule livraison, associée à ce titulaire et ce bail.
+                    let intel = self.intel;
+                    let p = self.page();
+                    w[16..108].copy_from_slice(&p[16..108]);
+                    w[32..48].fill(0);
+                    if intel {
+                        w[28] = 1;
+                        w[40] = 3;
+                        w[44] = 60;
+                        w[108..112].copy_from_slice(&0x81u32.to_le_bytes());
+                    } else {
+                        w[16..32].fill(0);
+                        w[16] = 1;
+                        w[34] = 1;
+                        w[44] = 64;
+                        w[47] = 128;
+                        w[108..112].copy_from_slice(&0x18000u32.to_le_bytes());
+                    }
+                    w[112..120].copy_from_slice(&1u64.to_le_bytes());
+                    w[53] = 1;
+                    w[59] = 2;
+                    for x in &mut w[70..108] {
+                        *x ^= 0xa5;
+                    }
+                    self.phase = Phase::Livre;
+                }
+                (Phase::Livre, 3)
+                    if w[16..24] == 1u64.to_le_bytes()
+                        && w[24..32] == 1u64.to_le_bytes()
+                        && w[32..].iter().all(|v| *v == 0) =>
+                {
+                    self.phase = Phase::Ferme
+                }
+                _ => return Err(REFUSED),
+            }
+            Ok(())
+        }
+    }
+
+    pub(in crate::sched::process) fn appel(
+        s: &mut Core,
+        p: Pid,
+        key: u64,
+        addr: u64,
+        size: u64,
+    ) -> Res<u64> {
+        let b = s.ipc.bail.as_ref().ok_or(DENIED)?;
+        if b.titulaire != p {
+            if key == b.cle && s.ipc.lookup(p, key, SEND).is_err() {
+                s.ipc.bail.as_mut().unwrap().tiers = true;
+            }
+            return Err(DENIED);
+        }
+        if key != b.cle {
+            return Err(DENIED);
+        }
+        if b.mort || matches!(b.phase, Phase::Ferme | Phase::Incertain) {
+            if b.phase == Phase::Ferme && s.ipc.lookup(p, key, SEND).is_err() {
+                s.ipc.bail.as_mut().unwrap().rappel = true;
+            }
+            return Err(REVOKED);
+        }
+        let n = s.ipc.lookup(p, key, SEND)?;
+        if n.id != b.noeud || n.rights != SEND {
+            return Err(DENIED);
+        }
+        let espace = s.processes.get(p).space.as_ref().ok_or(REVOKED)?;
+        let b = s.ipc.bail.as_mut().unwrap();
+        let mut w = [0u8; 128];
+        let resultat = (|| {
+            if size != 128 || addr % 8 != 0 {
+                return Err(BAD_ARGUMENT);
+            }
+            if !heap::with_pages(|m| {
+                Ok(espace.writable(m, addr, 128) && espace.copy_from_user(m, addr, &mut w))
+            })
+            .unwrap()
+            {
+                return Err(BAD_ADDRESS);
+            }
+            b.traiter(&mut w)?;
+            if !heap::with_pages(|m| Ok(espace.copy_to_user(m, addr, &w))).unwrap() {
+                return Err(BAD_ADDRESS);
+            }
+            Ok(128)
+        })();
+        if resultat.is_err() {
+            b.phase = Phase::Incertain
+        }
+        let phase = b.phase;
+        hal::log(format_args!(
+            "BAIL appel pid={} op={} phase={phase:?} resultat={resultat:?}",
+            p.number, w[0]
+        ));
+        if matches!(phase, Phase::Ferme | Phase::Incertain) {
+            s.ipc.close(n);
+        }
+        resultat
+    }
+
+    fn reduire(d: &mut Domain, p: Pid, k: u64, r: u32) {
+        let n = d.lookup(p, k, ALL).unwrap();
+        d.nodes.get_mut(n.id.slot()).rights = r;
+        assert!(d.lookup(p, k, GRANT).is_err() && d.lookup(p, k, MANAGE).is_err());
+    }
+    pub(crate) fn campagne() {
+        // Les quatre cas négatifs du plan gardent chacun leur cadre jusqu'à
+        // l'arrêt de cette VM. Aucune réutilisation ni limite de production.
+        let mut retenus = 0;
+        let mut generation = 0u64;
+        let mut ancienne = 0;
+        for intel in [true, false] {
+            for cas in [1u64, 2, 0] {
+                generation += 1;
+                let (pilote, client, cle, retour) = {
+                    let _g = Guard::new();
+                    let elf = spawn::thread_witness();
+                    let pilote = create_image(elf, &[], None, None).unwrap();
+                    let client = create_image(elf, &[], None, None).unwrap();
+                    let (p, c) = (pilote.0, client.0);
+                    let (cle, retour) = with(|s| {
+                        assert!(s.ipc.bail.is_none());
+                        let cle = s.ipc.create(p).unwrap();
+                        assert_ne!(cle, ancienne);
+                        reduire(&mut s.ipc, p, cle, SEND);
+                        let req = s.ipc.create(p).unwrap();
+                        let envoi = s.ipc.derive(p, req, c, u64::from(SEND)).unwrap();
+                        reduire(&mut s.ipc, p, req, RECEIVE);
+                        let rep = s.ipc.create(p).unwrap();
+                        let retour = s.ipc.derive(p, rep, c, u64::from(RECEIVE)).unwrap();
+                        reduire(&mut s.ipc, p, rep, SEND);
+                        assert!(
+                            s.ipc.lookup(c, retour, SEND).is_err()
+                                && s.ipc.lookup(p, req, SEND).is_err()
+                        );
+                        let dp = s.processes.get(p).space.as_ref().unwrap();
+                        let cp = s.processes.get(c).space.as_ref().unwrap();
+                        assert_ne!(dp.id(), cp.id());
+                        let cadre = heap::with_pages(|m| {
+                            let cadre = m.take_kernel_frame()?;
+                            for e in [dp, cp] {
+                                assert!(e.sans_cadre(m, &cadre));
+                                for autre in s.ipc.retenus.iter().flatten() {
+                                    assert!(e.sans_cadre(m, autre));
+                                }
+                            }
+                            for (e, role, tx, rx) in [(dp, 1, rep, req), (cp, 2, envoi, retour)] {
+                                for (i, v) in [
+                                    role,
+                                    u64::from(intel),
+                                    cas,
+                                    generation,
+                                    cle,
+                                    tx,
+                                    rx,
+                                    ancienne,
+                                    p.number,
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                {
+                                    e.write_data(m, i, v);
+                                }
+                            }
+                            Ok(cadre)
+                        })
+                        .unwrap();
+                        let noeud = s.ipc.lookup(p, cle, SEND).unwrap().id;
+                        s.ipc.bail = Some(Bail {
+                            titulaire: p,
+                            cle,
+                            noeud,
+                            generation,
+                            intel,
+                            cadre,
+                            phase: Phase::Libre,
+                            mort: false,
+                            tiers: false,
+                            rappel: false,
+                        });
+                        hal::log(format_args!(
+                            "BAIL debut profil={} cas={cas} generation={generation} pilote={} client={} racines=distinctes cadre=inaccessible",
+                            if intel { "TGP" } else { "ALX" },
+                            p.number,
+                            c.number
+                        ));
+                        (cle, retour)
+                    });
+                    (pilote, client, cle, retour)
+                };
+                let (p, c) = (pilote.0, client.0);
+                let issue = pilote.join();
+                assert_eq!(issue, Outcome::Exit(if cas == 1 { REFUSED } else { 0 }));
+                assert_eq!(client.join(), Outcome::Exit(0));
+                with(|s| {
+                    let mut b = s.ipc.bail.take().unwrap();
+                    assert!(b.mort && b.tiers && b.rappel == (cas == 0));
+                    assert!(
+                        s.ipc.lookup(p, cle, 0).is_err() && s.ipc.lookup(c, retour, 0).is_err()
+                    );
+                    if cas == 0 {
+                        assert_eq!(b.phase, Phase::Ferme);
+                        b.page().fill(0);
+                        heap::with_pages(|m| {
+                            m.release_kernel_frame(b.cadre);
+                            Ok(())
+                        })
+                        .unwrap();
+                    } else {
+                        assert_eq!(b.phase, Phase::Incertain);
+                        assert_eq!(b.page()[62..70], generation.to_le_bytes());
+                        assert!(s.ipc.retenus[retenus].is_none());
+                        s.ipc.retenus[retenus] = Some(b.cadre);
+                        retenus += 1;
+                    }
+                    assert_eq!(s.ipc.retenus.iter().flatten().count(), retenus);
+                    hal::log(format_args!(
+                        "BAIL fin generation={generation} tiers=refuse mort=revoquee rappel={} retenus={retenus} issue={issue:?}",
+                        b.rappel
+                    ));
+                });
+                ancienne = cle;
+            }
+        }
+        hal::log(format_args!(
+            "BAIL termine cycles={generation} retenus={retenus}"
+        ));
+    }
+}

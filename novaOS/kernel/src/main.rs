@@ -299,6 +299,11 @@ fn main_thread() {
     if scenario == b"smp-fp" {
         sched::process::fp_test();
     }
+    #[cfg(feature = "ethernet-bail-ram")]
+    if scenario == b"ethernet-bail-ram" {
+        sched::process::ipc::thread_probe::ethernet::campagne();
+        hal::cpu::halt()
+    }
     #[cfg(feature = "thread-probe")]
     if scenario == b"sdk-example" {
         sched::process::ipc::thread_probe::run_example();

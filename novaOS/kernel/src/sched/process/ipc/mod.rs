@@ -198,6 +198,10 @@ const _: () = assert!(
             <= 512 * 1024
 );
 pub(crate) struct Domain {
+    #[cfg(feature = "ethernet-bail-ram")]
+    bail: Option<thread_probe::ethernet::Bail>,
+    #[cfg(feature = "ethernet-bail-ram")]
+    retenus: [Option<crate::memory::KernelFrame>; 4],
     ends: Endpoints,
     nodes: Nodes,
     locals: Locals,
@@ -217,6 +221,10 @@ pub(crate) struct Domain {
 impl Domain {
     pub const fn new() -> Self {
         Self {
+            #[cfg(feature = "ethernet-bail-ram")]
+            bail: None,
+            #[cfg(feature = "ethernet-bail-ram")]
+            retenus: [const { None }; 4],
             ends: Pool::new(),
             nodes: Pool::new(),
             locals: Pool::new(),
@@ -667,6 +675,10 @@ impl Domain {
         count
     }
     pub(super) fn death(&mut self, p: Pid, now: u64) {
+        #[cfg(feature = "ethernet-bail-ram")]
+        if let Some(b) = self.bail.as_mut() {
+            b.depart(p);
+        }
         self.expire(now);
         for i in self.waits.ids() {
             if self.waits.get(i).pid == p {
