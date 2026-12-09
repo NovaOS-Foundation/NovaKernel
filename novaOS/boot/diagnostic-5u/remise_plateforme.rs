@@ -518,10 +518,138 @@ pub mod partage {
     /// signaler toute rupture même transitoire et conserver la réservation
     /// durable par défaut (y compris perte de la garde ou abandon Rust).
     pub trait Surveillance: Plateforme {
-        fn observer(&self) -> Option<Observation<'_>>;
+        fn observer(&self) -> Option<Observation<'_>> {
+            None
+        }
+        /// Emprunt borné pour les producteurs qui scellent sous verrou.
+        /// L'absence de rappel refuse la borne.
+        fn consulter(&self, lire: impl FnOnce(Observation<'_>)) {
+            if let Some(o) = self.observer() {
+                lire(o)
+            }
+        }
         /// Fermer seulement la cible. Conserver la racine, les voisins et
         /// toutes les réservations incertaines. Aucun recyclage implicite.
         fn isoler(&mut self, lien: Liaison);
+    }
+
+    /// Journal produit au fil des transitions sous exclusion du banc.
+    /// Les clefs EFI sont opaques. Seule leur égalité a un sens.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Evenement {
+        Initial { cle: u64 },
+        CleRefusee { ancienne: u64, nouvelle: u64 },
+        Sortie { cle: u64 },
+        Relais,
+        Controle,
+    }
+    /// Chaque source indépendante couvre exactement la même tranche.
+    /// Un compteur d'incident non nul reste rédhibitoire même après retour
+    /// à l'état initial. Ces références locales ne sont pas des signatures.
+    #[derive(Clone, Copy)]
+    pub struct Mesure {
+        pub debut: u64,
+        pub fin: u64,
+        pub generation: u64,
+        pub incidents: u64,
+        pub piece: [u8; 32],
+    }
+
+    pub struct Chronique {
+        lien: Liaison,
+        garde: [u8; 32],
+        cle: Option<u64>,
+        perdue: bool,
+        lignes: alloc::vec::Vec<Intervalle>,
+    }
+    impl Chronique {
+        pub fn nouvelle(lien: Liaison, garde: [u8; 32]) -> Self {
+            Self {
+                lien,
+                garde,
+                cle: None,
+                perdue: false,
+                lignes: alloc::vec::Vec::new(),
+            }
+        }
+        pub fn perdre(&mut self) {
+            self.perdue = true;
+        }
+        pub fn ajouter(
+            &mut self,
+            evenement: Evenement,
+            carte: [u8; 32],
+            mesures: [Mesure; 4],
+        ) -> Option<()> {
+            use Evenement::*;
+            use Passage::*;
+            if core::mem::replace(&mut self.perdue, true) {
+                return None;
+            }
+            let precedent = self.lignes.last();
+            let debut = precedent.map_or(0, |x| x.fin);
+            let fin = mesures[0].fin;
+            if self.garde == [0; 32]
+                || self.lien.generation == 0
+                || carte == [0; 32]
+                || fin <= debut
+                || self.lignes.len() >= crate::BUDGET_DEFAUT / core::mem::size_of::<Intervalle>()
+            {
+                return None;
+            }
+            for (i, m) in mesures.iter().enumerate() {
+                if m.debut != debut
+                    || m.fin != fin
+                    || m.generation != self.lien.generation
+                    || m.incidents != 0
+                    || m.piece == [0; 32]
+                    || mesures[..i].iter().any(|a| a.piece == m.piece)
+                    || self.lignes.iter().any(|x| x.pieces.contains(&m.piece))
+                {
+                    return None;
+                }
+            }
+            let (phase, cle) = match (precedent.map(|x| x.phase), evenement) {
+                (None, Initial { cle }) => (PremierePage, Some(cle)),
+                (Some(PremierePage | RepriseEfi), CleRefusee { ancienne, nouvelle })
+                    if Some(ancienne) == self.cle && ancienne != nouvelle =>
+                {
+                    (RepriseEfi, Some(nouvelle))
+                }
+                (Some(PremierePage | RepriseEfi), Sortie { cle })
+                    if self.cle == Some(cle)
+                        && precedent?.carte == carte
+                        && carte == self.lien.carte_finale =>
+                {
+                    (SortieEfi, None)
+                }
+                (Some(SortieEfi), Relais) if carte == self.lien.carte_finale => {
+                    (Recouvrement, None)
+                }
+                (Some(Recouvrement | Noyau), Controle) if carte == self.lien.carte_finale => {
+                    (Noyau, None)
+                }
+                _ => return None,
+            };
+            self.lignes.try_reserve(1).ok()?;
+            self.lignes.push(Intervalle {
+                debut,
+                fin,
+                phase,
+                pieces: mesures.map(|m| m.piece),
+                carte,
+                lien: self.lien,
+                garde: self.garde,
+            });
+            self.cle = cle;
+            self.perdue = false;
+            Some(())
+        }
+        pub fn lire(&self, maintenant: u64) -> Option<&[Intervalle]> {
+            let fin = self.lignes.last()?;
+            (!self.perdue && fin.phase == Passage::Noyau && fin.fin == maintenant)
+                .then_some(&self.lignes)
+        }
     }
 
     // HAW ne donne pas la largeur IOVA de l'arbre. Le profil de
@@ -795,7 +923,13 @@ pub mod partage {
             if self.perdue.replace(true) {
                 return None;
             }
-            let o = self.source.observer()?;
+            let mut ok = None;
+            self.source.consulter(|o| ok = self.controler(o));
+            ok?;
+            self.perdue.set(false);
+            Some(())
+        }
+        fn controler(&self, o: Observation<'_>) -> Option<()> {
             if o.bail != self.bail
                 || o.lot != self.lot
                 || o.incident.is_some()
@@ -846,7 +980,6 @@ pub mod partage {
             let suite = &o.intervalles[j.len()..];
             j.try_reserve_exact(suite.len()).ok()?;
             j.extend_from_slice(suite);
-            self.perdue.set(false);
             Some(())
         }
         /// Veto aux bornes du bail, sous la même exclusion. Ne libère rien.

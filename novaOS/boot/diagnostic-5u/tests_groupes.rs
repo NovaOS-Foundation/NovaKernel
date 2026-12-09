@@ -470,3 +470,90 @@ mod partage {
         }
     }
 }
+
+#[test]
+fn journal_efi_reprises_et_pertes_irreversibles() {
+    use crate::remise_plateforme::{
+        Liaison,
+        partage::{Chronique, Evenement::*, Mesure},
+    };
+    let l = Liaison {
+        boot: [1; 32],
+        carte_finale: [4; 32],
+        generation: 3,
+        titulaire: [2; 32],
+        segment: 0,
+        unite: 4096,
+        cible: 5,
+        rtaddr: 8192,
+        gsts: 0xc7000000,
+        perimetre: [3; 32],
+    };
+    let mesures = |n: u64| {
+        core::array::from_fn::<_, 4, _>(|i| Mesure {
+            debut: n,
+            fin: n + 1,
+            generation: 3,
+            incidents: 0,
+            piece: [(4 * n + i as u64 + 1) as u8; 32],
+        })
+    };
+    let debut = || Chronique::nouvelle(l, [5; 32]);
+    let mut simple = debut();
+    simple
+        .ajouter(Initial { cle: 0 }, [4; 32], mesures(0))
+        .unwrap();
+    simple
+        .ajouter(Sortie { cle: 0 }, [4; 32], mesures(1))
+        .unwrap();
+    simple.ajouter(Relais, [4; 32], mesures(2)).unwrap();
+    assert!(simple.lire(3).is_none());
+    simple.ajouter(Controle, [4; 32], mesures(3)).unwrap();
+    assert_eq!(simple.lire(4).unwrap().len(), 4);
+    assert!(simple.lire(5).is_none());
+    simple.perdre();
+    assert!(simple.lire(4).is_none());
+    for faute in 0..15 {
+        let mut j = debut();
+        j.ajouter(Initial { cle: 7 }, [1; 32], mesures(0)).unwrap();
+        j.ajouter(
+            CleRefusee {
+                ancienne: 7,
+                nouvelle: 2,
+            },
+            [4; 32],
+            mesures(1),
+        )
+        .unwrap();
+        let mut e = Sortie { cle: 2 };
+        let mut carte = [4; 32];
+        let mut m = mesures(2);
+        match faute {
+            0 => e = Sortie { cle: 7 },
+            1 => e = Relais,
+            2 => {
+                e = CleRefusee {
+                    ancienne: 2,
+                    nouvelle: 2,
+                }
+            }
+            3 => carte = [1; 32],
+            4 => m[0].debut += 1,
+            5 => m[1].fin += 1,
+            6 => m[2].generation += 1,
+            7 => m[3].piece = [0; 32],
+            8 => m[1].piece = m[0].piece,
+            9 => m[0].piece = mesures(0)[0].piece,
+            10 => {
+                e = CleRefusee {
+                    ancienne: 7,
+                    nouvelle: 3,
+                }
+            }
+            n => m[n - 11].incidents = 1,
+        }
+        assert!(j.ajouter(e, carte, m).is_none());
+        assert!(j.ajouter(Sortie { cle: 2 }, [4; 32], mesures(2)).is_none());
+        assert!(j.lire(3).is_none());
+    }
+}

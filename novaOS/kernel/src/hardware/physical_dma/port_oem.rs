@@ -575,7 +575,95 @@ pub(crate) mod retrait {
         fn fermer_modele(&mut self, cle: &K) -> Option<()>;
     }
 
+    /// Transport de laboratoire, en lecture Clause 22 uniquement. La page,
+    /// l'exclusion, l'identité et la génération doivent rester acquises.
+    /// Aucun appel MMIO et aucun droit BAR pour le pilote.
+    pub(crate) trait CanalPhy {
+        fn garde(&self, cible: acquits::Cible, numero: u64) -> Option<()>;
+        fn demander(&mut self, numero: u64, registre: u8, commande: u32) -> Option<()>;
+        fn relire(&mut self) -> Option<(u64, u32)>;
+    }
+    pub(crate) fn lire_phy(
+        canal: &mut impl CanalPhy,
+        cible: acquits::Cible,
+        numero: u64,
+        registre: u8,
+        commande: u32,
+        essais: usize,
+    ) -> Option<u32> {
+        let alx = match super::profil(cible.pci.0, cible.pci.1)? {
+            Mac::Tgp => false,
+            Mac::Alx => true,
+        };
+        if numero == 0
+            || essais == 0
+            || !(matches!(registre, 1..=3) || alx && matches!(registre, 17 | 19))
+        {
+            return None;
+        }
+        let attendu = (if alx { 0x07a0_0000 } else { 0x0840_0000 }) | (u32::from(registre) << 16);
+        if commande != attendu {
+            return None;
+        }
+        canal.garde(cible, numero)?;
+        canal.demander(numero, registre, attendu)?;
+        for _ in 0..essais {
+            canal.garde(cible, numero)?;
+            let (n, v) = canal.relire()?;
+            canal.garde(cible, numero)?;
+            if n != numero || v == u32::MAX {
+                return None;
+            }
+            let pret = if alx {
+                v & ((1 << 27) | (1 << 23)) == 0
+            } else {
+                v & (1 << 28) != 0
+            };
+            if pret {
+                let echo = if alx {
+                    attendu & !(1 << 23)
+                } else {
+                    attendu | (1 << 28)
+                };
+                return (v & 0xffff_0000 == echo && v as u16 != u16::MAX).then_some(v);
+            }
+        }
+        None
+    }
+
+    /// Observations supplémentaires du chemin actif RAM. Les deux lectures
+    /// encadrent la barrière de transactions. Ni délai ni reset compensatoire.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum ReposActif {
+        Tgp { anneaux: u16, mdic: u32 },
+        Alx { mac: u32, mdio: u32 },
+    }
+    impl ReposActif {
+        fn conforme(self, mac: Mac) -> Option<Self> {
+            match (self, mac) {
+                (Self::Tgp { anneaux, mdic }, Mac::Tgp)
+                    if anneaux != u16::MAX
+                        && anneaux & 0x100 == 0
+                        && mdic & ((1 << 28) | (1 << 30)) == 1 << 28 =>
+                {
+                    Some(self)
+                }
+                (Self::Alx { mac, mdio }, Mac::Alx)
+                    if mac & 15 == 0 && mdio & ((1 << 27) | (1 << 23)) == 0 =>
+                {
+                    Some(self)
+                }
+                _ => None,
+            }
+        }
+    }
+
     pub(crate) trait Autorite<K> {
+        // Absence bloquante pour tout cycle actif. Aucun changement de la
+        // voie historique fermée qui ne consulte pas ce constat.
+        fn repos_actif(&self, _: &K) -> Option<ReposActif> {
+            None
+        }
         // Titre unique non copiable, sans libération implicite. La table reste
         // propriétaire des allocations même si le titre est perdu.
         type Lot;
@@ -859,8 +947,18 @@ pub(crate) mod retrait {
         borne(p, r, cle, lot, cible)?;
         p.detention()?;
         p.repos()?;
+        let repos = if route_active.is_some() {
+            Some(r.repos_actif(cle)?.conforme(p.mac)?)
+        } else {
+            None
+        };
         r.drainer(cle)?;
         borne(p, r, cle, lot, cible)?;
+        if let Some(avant) = repos {
+            p.repos()?;
+            (r.repos_actif(cle)?.conforme(p.mac)? == avant).then_some(())?;
+            borne(p, r, cle, lot, cible)?;
+        }
         r.purger_irq(cle)?;
         borne(p, r, cle, lot, cible)?;
         let avant = if route_active.is_some() {
@@ -884,6 +982,10 @@ pub(crate) mod retrait {
         borne(p, r, cle, lot, cible)?;
         r.fermer_sources(cle)?;
         borne(p, r, cle, lot, cible)?;
+        if let Some(debut) = repos {
+            p.repos()?;
+            (r.repos_actif(cle)?.conforme(p.mac)? == debut).then_some(())?;
+        }
         r.irq().sceller().then_some(())?;
         borne(p, r, cle, lot, cible)?;
         r.confirme_scellement(cle, &avant)?;
