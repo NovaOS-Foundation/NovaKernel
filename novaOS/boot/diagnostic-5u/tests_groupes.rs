@@ -183,6 +183,8 @@ mod partage {
         b: p::Bail,
         lot: &'a [Mapping],
         j: Vec<p::Intervalle>,
+        borne: Cell<usize>,
+        figer: Option<usize>,
         sid: Vec<u16>,
         etapes: usize,
         reserve: bool,
@@ -219,12 +221,16 @@ mod partage {
     }
     impl p::Surveillance for Banc<'_> {
         fn observer(&self) -> Option<p::Observation<'_>> {
+            let n = self.borne.get();
+            if self.figer != Some(n) {
+                self.borne.set(n + 1)
+            }
             Some(p::Observation {
                 patrimoine: self.voisin,
                 bail: self.b,
                 lot: self.lot,
-                intervalles: &self.j,
-                maintenant: 5,
+                intervalles: self.j.get(..n)?,
+                maintenant: n as u64,
                 incident: self.incident.get().then_some(2),
             })
         }
@@ -316,8 +322,11 @@ mod partage {
             voisin,
             b,
             lot: &lot,
+            borne: Cell::new(5),
+            figer: None,
             j: [PremierePage, RepriseEfi, SortieEfi, Recouvrement, Noyau]
                 .into_iter()
+                .chain(core::iter::repeat_n(Noyau, 96))
                 .enumerate()
                 .map(|(i, phase)| p::Intervalle {
                     debut: i as u64,
@@ -336,6 +345,46 @@ mod partage {
             perte: None,
             incident: &incident,
         };
+        // Même préfixe correct, mais l'horloge ne progresse plus.
+        for n in [5, 9] {
+            let mut a = neuf();
+            a.figer = Some(n);
+            assert_eq!(
+                inv.reprendre_protegee(&mut a, voisin, b, &lot, &ponts, false)
+                    .err(),
+                Some(if n == 5 {
+                    Issue::Refus
+                } else {
+                    Issue::Quarantaine
+                })
+            );
+            assert_eq!(a.isole, n != 5);
+        }
+        // Relectures partielles des deux veto observés. Toutes les
+        // autres valeurs restent celles de la fixture.
+        for gsts in [0x40000000, 0x47000000, 0xc7800000] {
+            let mut a = neuf();
+            a.voisin.vue.lien.gsts = gsts;
+            for x in &mut a.j {
+                x.lien = a.voisin.vue.lien
+            }
+            let v = a.voisin;
+            assert_eq!(
+                inv.reprendre_protegee(&mut a, v, b, &lot, &ponts, false)
+                    .err(),
+                Some(Issue::Refus)
+            );
+            assert!(!a.reserve)
+        }
+        assert_eq!(
+            PontIsole::lire(PONT, |o| match o {
+                0 => Some(0xa1138086),
+                0x104 => Some(15),
+                0x108 => Some(0),
+                _ => acs_pont(o),
+            }),
+            Err(Refus::Permission)
+        );
         for faute in 0..16 {
             let mut a = neuf();
             match faute {

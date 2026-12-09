@@ -460,6 +460,14 @@ pub(crate) mod acquits {
         destination: u32,
         iec: u32,
     }
+    impl<A> Irq<A> {
+        // Le reçu doit porter sur la destination réservée et une
+        // séquence postérieure, même si un voisin a avancé la file.
+        pub(super) fn suit(&self, origine: (u32, u32)) -> bool {
+            self.destination == origine.0 && self.iec > origine.1
+        }
+    }
+
     pub(super) fn admise(file: &impl File, cible: Cible, alias: &mut [u16]) -> Option<(u32, u32)> {
         let v = file.vue()?;
         let destination = v.destination?;
@@ -711,11 +719,14 @@ pub(crate) mod retrait {
             if self.lot.is_none() {
                 return Err(Refus::DejaRendu);
             }
-            if self.bloque || self.activite(cle).is_none() {
-                self.isoler();
+            if self.bloque {
                 return Err(Refus::Quarantaine);
             }
-            self.retirer_avec(cle, |p, r, k, l, c| {
+            let Some(route) = self.activite(cle) else {
+                self.isoler();
+                return Err(Refus::Quarantaine);
+            };
+            self.retirer_avec(cle, Some(route), |p, r, k, l, c| {
                 borne(p, r, k, l, c)?;
                 p.verifier_commande(true)?;
                 r.fermer_modele(k)?;
@@ -723,7 +734,7 @@ pub(crate) mod retrait {
             })
         }
 
-        fn activite(&mut self, cle: &K) -> Option<()>
+        fn activite(&mut self, cle: &K) -> Option<(u32, u32)>
         where
             R: ActiviteModele<K>,
         {
@@ -749,17 +760,20 @@ pub(crate) mod retrait {
             };
             let origine = controle(r, false)?;
             r.ouvrir_modele(cle)?;
-            (controle(r, true)? == origine).then_some(())?;
+            let avant = controle(r, true)?;
+            (avant.0 == origine.0 && avant.1 >= origine.1).then_some(())?;
             r.echanger_modele(cle)?;
-            (controle(r, true)? == origine).then_some(())
+            let apres = controle(r, true)?;
+            (apres.0 == avant.0 && apres.1 >= avant.1).then_some(apres)
         }
 
         pub(crate) fn retirer(&mut self, cle: &K) -> Result<R::Lot, Refus> {
-            self.retirer_avec(cle, |_, _, _, _, _| Some(()))
+            self.retirer_avec(cle, None, |_, _, _, _, _| Some(()))
         }
         fn retirer_avec(
             &mut self,
             cle: &K,
+            route_active: Option<(u32, u32)>,
             fermer: impl FnOnce(&Port<'_, K>, &mut R, &K, &R::Lot, acquits::Cible) -> Option<()>,
         ) -> Result<R::Lot, Refus> {
             if *cle != self.port.cle {
@@ -774,7 +788,16 @@ pub(crate) mod retrait {
                 .origine
                 .take()
                 .and_then(|(c, a)| {
-                    terminer(&mut self.port, cle, &mut self.regie, lot, c, a, fermer)
+                    terminer(
+                        &mut self.port,
+                        cle,
+                        &mut self.regie,
+                        lot,
+                        c,
+                        a,
+                        route_active,
+                        fermer,
+                    )
                 })
                 .is_none()
             {
@@ -805,10 +828,14 @@ pub(crate) mod retrait {
         lot: &R::Lot,
         cible: acquits::Cible,
         mut alias: R::Alias,
+        route_active: Option<(u32, u32)>,
         fermer: impl FnOnce(&Port<'_, K>, &mut R, &K, &R::Lot, acquits::Cible) -> Option<()>,
     ) -> Option<()> {
         borne(p, r, cle, lot, cible)?;
-        acquits::admise(&r.unite(), cible, alias.as_mut())?;
+        let debut = acquits::admise(&r.unite(), cible, alias.as_mut())?;
+        if let Some((destination, minimum)) = route_active {
+            (debut.0 == destination && debut.1 >= minimum).then_some(())?;
+        }
         if p.etat != Etat::Pris(0) || !r.irq().ouvert() {
             return None;
         }
@@ -836,7 +863,17 @@ pub(crate) mod retrait {
         borne(p, r, cle, lot, cible)?;
         r.purger_irq(cle)?;
         borne(p, r, cle, lot, cible)?;
+        let avant = if route_active.is_some() {
+            let v = acquits::admise(&r.unite(), cible, alias.as_mut())?;
+            (v.0 == debut.0 && v.1 >= debut.1).then_some(())?;
+            Some(v)
+        } else {
+            None
+        };
         let irq = acquits::retirer_irq(&mut r.unite(), cible, alias)?;
+        if let Some(v) = avant {
+            irq.suit(v).then_some(())?
+        }
         borne(p, r, cle, lot, cible)?;
         // La purge antérieure ne couvre pas la fenêtre de retrait de l'IRTE.
         r.purger_irq(cle)?;

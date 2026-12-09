@@ -603,14 +603,29 @@ pub mod partage {
             {
                 return Err(Refus::Permission);
             }
+            // Tout pont du segment doit être couvert, même si sa propre
+            // fonction dépend d'une autre unité. Un chemin incomplet bloque.
             let mut n = 0;
             for (f, &u) in self.fonctions.iter().zip(&self.affectation) {
                 // Un GPU ou une fonction opaque reste un veto, même hors DRHD.
-                if !matches!(
-                    f.classe,
-                    0x020000 | 0x060400 | 0x010601 | 0x010802 | 0x0c0330
-                ) {
+                if (f.classe == 0x060400) != f.pont.is_some()
+                    || !matches!(
+                        f.classe,
+                        0x020000 | 0x060400 | 0x010601 | 0x010802 | 0x0c0330
+                    )
+                {
                     return Err(Refus::Role);
+                }
+                if let Some(buses) = f.pont {
+                    n += 1;
+                    if ponts
+                        .iter()
+                        .filter(|a| a.adresse == f.adresse && a.buses == buses)
+                        .count()
+                        != 1
+                    {
+                        return Err(Refus::Portee);
+                    }
                 }
                 if u != base {
                     continue;
@@ -626,17 +641,6 @@ pub mod partage {
                         || !p.routes.iter().any(|r| r.0 == sid)
                     {
                         return Err(Refus::Stockage);
-                    }
-                }
-                if let Some(buses) = f.pont {
-                    n += 1;
-                    if ponts
-                        .iter()
-                        .filter(|a| a.adresse == f.adresse && a.buses == buses)
-                        .count()
-                        != 1
-                    {
-                        return Err(Refus::Portee);
                     }
                 }
             }
@@ -704,6 +708,8 @@ pub mod partage {
                     return Err(Refus::Permission);
                 }
             }
+            // Les fenêtres réservées à un voisin restent en identité.
+            // Le bail Ethernet ne peut jamais partager leur mémoire.
             let tous = || p.voisins.iter().chain(lot);
             for (i, &m) in tous().enumerate() {
                 let r = m.traduction.ram;
@@ -799,14 +805,20 @@ pub mod partage {
                 return None;
             }
             let mut j = self.journal.try_borrow_mut().ok()?;
-            if !o.intervalles.starts_with(&j) {
+            // Le producteur scelle une nouvelle borne à chaque observation.
+            // Le préfixe précédent est immuable. Rejouer la dernière vue
+            // ne couvre jamais une commande venant de se terminer.
+            if o.intervalles.len() <= j.len()
+                || o.intervalles.len() > crate::BUDGET_DEFAUT / core::mem::size_of::<Intervalle>()
+                || !o.intervalles.starts_with(&j)
+            {
                 return None;
             }
             let l = self.attendu.vue.lien;
-            let mut fin = 0;
-            let mut phase = None;
+            let mut fin = j.last().map_or(0, |x| x.fin);
+            let mut phase = j.last().map(|x| x.phase);
             use Passage::*;
-            for x in o.intervalles {
+            for x in &o.intervalles[j.len()..] {
                 if x.debut != fin
                     || x.fin <= fin
                     || x.lien != l
@@ -829,9 +841,6 @@ pub mod partage {
                 phase = Some(x.phase);
             }
             if phase != Some(Noyau) || fin != o.maintenant {
-                return None;
-            }
-            if o.intervalles.len() > crate::BUDGET_DEFAUT / core::mem::size_of::<Intervalle>() {
                 return None;
             }
             let suite = &o.intervalles[j.len()..];
