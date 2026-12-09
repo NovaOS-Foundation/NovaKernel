@@ -98,6 +98,12 @@ impl<'a, K: Eq> Port<'a, K> {
         unsafe { self.mac.lire(self.bar + page, page, o) }
     }
     fn verifier(&self) -> Option<()> {
+        self.verifier_commande(false)
+    }
+    // Profil actif strictement borné au modèle. Seul BME peut différer du
+    // relevé fermé. INTx reste masqué, MSI/MSI-X désactivés (sondage).
+    fn verifier_commande(&self, actif: bool) -> Option<()> {
+        let bme = if actif { 4 } else { 0 };
         let mut precedent = None;
         for _ in 0..2 {
             // La liste ECAM déjà qualifiée limite chaque relecture. Seul
@@ -105,11 +111,13 @@ impl<'a, K: Eq> Port<'a, K> {
             let vu = |o: usize| {
                 let mut it = self.titres.iter().filter(|x| usize::from(x.0) == o);
                 let x = it.next()?.1;
-                it.next().is_none().then_some(x)
+                it.next()
+                    .is_none()
+                    .then_some(if o == 4 { x | bme } else { x })
             };
             let c = lecture::config(self.id, self.cr, vu, |o| Some(self.pci(o))).ok()?;
             if c.base != self.bus
-                || c.commande & 0x407 != 0x402
+                || c.commande & 0x407 != (0x402 | bme as u16)
                 || c.msi.is_some_and(|v| v & 1 != 0)
                 || c.msix.is_some_and(|v| v & 0x8000 != 0)
             {
@@ -550,6 +558,15 @@ pub(crate) mod retrait {
     use super::super::suivi_irq::Suivi;
     use super::{Etat, Mac, Ordre, Port, acquits};
 
+    /// Seul le banc RAM implémente cette interface. Aucun ordre MMIO ou
+    /// droit supplémentaire. Le producteur maintient exclusion, domaine,
+    /// identité, état des voisins et journal aux bornes et entre elles.
+    pub(crate) trait ActiviteModele<K>: Autorite<K> {
+        fn ouvrir_modele(&mut self, cle: &K) -> Option<()>;
+        fn echanger_modele(&mut self, cle: &K) -> Option<()>;
+        fn fermer_modele(&mut self, cle: &K) -> Option<()>;
+    }
+
     pub(crate) trait Autorite<K> {
         // Titre unique non copiable, sans libération implicite. La table reste
         // propriétaire des allocations même si le titre est perdu.
@@ -682,7 +699,69 @@ pub(crate) mod retrait {
             self.bloque && self.lot.is_some()
         }
 
+        /// Un cycle sous exclusion unique. Ne rendre le titre qu'après
+        /// le même retrait terminal que pour le chemin fermé.
+        pub(crate) fn cycle_modele(&mut self, cle: &K) -> Result<R::Lot, Refus>
+        where
+            R: ActiviteModele<K>,
+        {
+            if *cle != self.port.cle {
+                return Err(Refus::Perime);
+            }
+            if self.lot.is_none() {
+                return Err(Refus::DejaRendu);
+            }
+            if self.bloque || self.activite(cle).is_none() {
+                self.isoler();
+                return Err(Refus::Quarantaine);
+            }
+            self.retirer_avec(cle, |p, r, k, l, c| {
+                borne(p, r, k, l, c)?;
+                p.verifier_commande(true)?;
+                r.fermer_modele(k)?;
+                p.detention()
+            })
+        }
+
+        fn activite(&mut self, cle: &K) -> Option<()>
+        where
+            R: ActiviteModele<K>,
+        {
+            let lot = self.lot.as_ref()?;
+            let (c, a) = self.origine.as_mut()?;
+            let p = &self.port;
+            let r = &mut self.regie;
+            let mut controle = |r: &mut R, actif: bool| {
+                borne(p, r, cle, lot, *c)?;
+                if p.etat != Etat::Pris(0) || !r.irq().ouvert() {
+                    return None;
+                }
+                if actif {
+                    p.verifier_commande(true)?;
+                    if p.mac == Mac::Tgp && p.valeur()? != p.initial | 32 {
+                        return None;
+                    }
+                } else {
+                    p.detention()?;
+                    p.repos()?;
+                }
+                acquits::admise(&r.unite(), *c, a.as_mut())
+            };
+            let origine = controle(r, false)?;
+            r.ouvrir_modele(cle)?;
+            (controle(r, true)? == origine).then_some(())?;
+            r.echanger_modele(cle)?;
+            (controle(r, true)? == origine).then_some(())
+        }
+
         pub(crate) fn retirer(&mut self, cle: &K) -> Result<R::Lot, Refus> {
+            self.retirer_avec(cle, |_, _, _, _, _| Some(()))
+        }
+        fn retirer_avec(
+            &mut self,
+            cle: &K,
+            fermer: impl FnOnce(&Port<'_, K>, &mut R, &K, &R::Lot, acquits::Cible) -> Option<()>,
+        ) -> Result<R::Lot, Refus> {
             if *cle != self.port.cle {
                 return Err(Refus::Perime);
             }
@@ -694,7 +773,9 @@ pub(crate) mod retrait {
             if self
                 .origine
                 .take()
-                .and_then(|(c, a)| terminer(&mut self.port, cle, &mut self.regie, lot, c, a))
+                .and_then(|(c, a)| {
+                    terminer(&mut self.port, cle, &mut self.regie, lot, c, a, fermer)
+                })
                 .is_none()
             {
                 self.isoler();
@@ -724,6 +805,7 @@ pub(crate) mod retrait {
         lot: &R::Lot,
         cible: acquits::Cible,
         mut alias: R::Alias,
+        fermer: impl FnOnce(&Port<'_, K>, &mut R, &K, &R::Lot, acquits::Cible) -> Option<()>,
     ) -> Option<()> {
         borne(p, r, cle, lot, cible)?;
         acquits::admise(&r.unite(), cible, alias.as_mut())?;
@@ -734,6 +816,9 @@ pub(crate) mod retrait {
         borne(p, r, cle, lot, cible)?;
         r.masquer_irq(cle)?;
         r.irq().geler().then_some(())?;
+        fermer(p, r, cle, lot, cible)?;
+        // La première opération Arreter exige de nouveau la détention
+        // fermée, y compris BME éteint et le titre de la MAC.
         let (nombre, acquis) = match p.mac {
             Mac::Tgp => (3, p.initial | 32),
             Mac::Alx => (4, p.initial), // INTx reste masqué, y compris au retour.

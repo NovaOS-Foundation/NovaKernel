@@ -443,3 +443,477 @@ fn aucune_ecriture_sur_heritage_ou_interruption() {
         assert_eq!(appels, usize::from(ok));
     }
 }
+
+/// Remise protégée de laboratoire. L'unité conserve sa racine traduite.
+/// Ce chemin ne construit ni Token natif ni autorisation de changer RTADDR.
+/// Les plages et comptes sont ceux du gestionnaire privilégié indépendant.
+/// Une plateforme réelle devrait garantir l'exhaustivité depuis la première
+/// page, les agents persistants et le gel jusque dans les échecs. Aucun
+/// producteur Live. Les observations du banc sont strictement synthétiques.
+pub mod partage {
+    use super::*;
+    use crate::{Adresse, Inventaire, Mapping, Plage, PontIsole, Refus, Resultat};
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Passage {
+        PremierePage,
+        RepriseEfi,
+        SortieEfi,
+        Recouvrement,
+        Noyau,
+    }
+
+    /// Intervalles semi-ouverts d'un même compteur. Chaque intervalle
+    /// atteste une couverture continue, jamais une paire de photos finales.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Intervalle {
+        pub debut: u64,
+        pub fin: u64,
+        pub phase: Passage,
+        /// Références aux quatre observations du producteur privilégié
+        /// (traduction, interruptions, agents persistants, exclusion PCI).
+        /// Le modèle exige chaque pièce à chaque intervalle. Leur authenticité
+        /// et la couverture temporelle sont des hypothèses explicites du banc.
+        pub pieces: [[u8; 32]; 4],
+        pub carte: [u8; 32],
+        pub lien: Liaison,
+        pub garde: [u8; 32],
+    }
+
+    /// Tous les domaines voisins, y compris ceux sans traduction de pages.
+    /// Les témoins comprennent les droits CPU/IRQ, le stockage et ses compteurs.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct Patrimoine<'a> {
+        pub vue: Vue<'a>,
+        pub voisins: &'a [Mapping],
+        pub protegees: &'a [Plage],
+        pub routes: &'a [(u16, u16, u8)], // SID, index, vecteur
+        pub stockage: [u8; 32],
+        pub garde: [u8; 32], // identité des barrières et exclusion des autres écrivains
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct Bail {
+        pub source: Adresse,
+        pub incarnation: u64,
+        pub bar: Plage,
+        pub epoque: u64,
+        pub titulaire: u64,
+        pub demarrage: [u8; 16],
+        pub pci: (u32, u32),
+        /// Racine, IRTA (256 entrées), file et page WAIT du profil.
+        pub service: [u64; 4],
+        pub did: u16,
+        pub index: u16,
+        pub vecteur: u8,
+    }
+    pub struct Observation<'a> {
+        pub patrimoine: Patrimoine<'a>,
+        pub bail: Bail,
+        pub lot: &'a [Mapping],
+        pub intervalles: &'a [Intervalle],
+        pub maintenant: u64,
+        pub incident: Option<u64>,
+    }
+    /// L'observateur doit figer le journal append-only avant chaque réponse,
+    /// signaler toute rupture même transitoire et conserver la réservation
+    /// durable par défaut (y compris perte de la garde ou abandon Rust).
+    pub trait Surveillance: Plateforme {
+        fn observer(&self) -> Option<Observation<'_>>;
+        /// Fermer seulement la cible. Conserver la racine, les voisins et
+        /// toutes les réservations incertaines. Aucun recyclage implicite.
+        fn isoler(&mut self, lien: Liaison);
+    }
+
+    // HAW ne donne pas la largeur IOVA de l'arbre. Le profil de
+    // laboratoire impose 4 niveaux et des pages de 4 Kio.
+    fn fin(p: Plage, bits: u8) -> Resultat<u64> {
+        if p.debut == 0 || p.octets == 0 || (p.debut | p.octets) & 4095 != 0 {
+            return Err(Refus::Plage);
+        }
+        let f = p.debut.checked_add(p.octets - 1).ok_or(Refus::Plage)?;
+        if bits < 64 && f >= 1u64 << bits {
+            return Err(Refus::Plage);
+        }
+        Ok(f)
+    }
+    fn croise(a: Plage, b: Plage, bits: u8) -> Resultat<bool> {
+        let (x, y) = (fin(a, bits)?, fin(b, bits)?);
+        Ok(a.debut <= y && b.debut <= x)
+    }
+    fn iova(m: Mapping) -> Plage {
+        Plage {
+            debut: m.traduction.iova,
+            octets: m.traduction.ram.octets,
+        }
+    }
+
+    impl Inventaire<'_> {
+        fn partage(
+            &self,
+            p: Patrimoine<'_>,
+            b: Bail,
+            ponts: &[PontIsole],
+            x2: bool,
+            lot: &[Mapping],
+        ) -> Resultat<()> {
+            let v = p.vue;
+            let l = v.lien;
+            // Le choix du silicium reste celui du Port. Exiger TES, RTPS, QIES,
+            // IRES et IRTPS, sans transmission directe compatible (CFIS).
+            let (base, bits, alias) = self.groupe_avec_ponts(b.source, x2, ponts)?;
+            // Premier profil protégé limité à une NIC sans alias. Les alias
+            // des voisins conservent leur domaine. Tous les ponts de l'unité
+            // doivent fournir la preuve stricte, même hors chemin de la NIC.
+            if alias != [b.source.rid]
+                || b.source.segment != l.segment
+                || b.source.rid != l.cible
+                || self.classe(b.source)? != 0x020000
+                || base != l.unite
+                || b.incarnation == 0
+                || b.epoque != l.generation
+                || b.titulaire == 0
+                || b.demarrage == [0; 16]
+                || b.demarrage != l.boot[..16]
+                || b.pci.1 >> 8 != 0x020000
+                || b.did == 0
+                || b.vecteur < 32
+                || b.vecteur == 255
+                || lot.is_empty()
+                || l.rtaddr & 4095 != 0
+                || l.gsts & 0xc780_0000 != 0xc700_0000
+                || p.garde == [0; 32]
+                || p.stockage == [0; 32]
+            {
+                return Err(Refus::Portee);
+            }
+            fin(b.bar, bits)?;
+            if p.protegees
+                .iter()
+                .any(|&a| croise(a, b.bar, bits) != Ok(false))
+                || self.unites.iter().any(|&a| {
+                    croise(
+                        Plage {
+                            debut: a,
+                            octets: 4096,
+                        },
+                        b.bar,
+                        bits,
+                    ) != Ok(false)
+                })
+            {
+                return Err(Refus::Permission);
+            }
+            let mut n = 0;
+            for (f, &u) in self.fonctions.iter().zip(&self.affectation) {
+                // Un GPU ou une fonction opaque reste un veto, même hors DRHD.
+                if !matches!(
+                    f.classe,
+                    0x020000 | 0x060400 | 0x010601 | 0x010802 | 0x0c0330
+                ) {
+                    return Err(Refus::Role);
+                }
+                if u != base {
+                    continue;
+                }
+                if matches!(f.classe, 0x010601 | 0x010802) {
+                    let sid = f.adresse.rid;
+                    let c = v
+                        .consommateurs
+                        .iter()
+                        .find(|c| c.sid == sid)
+                        .ok_or(Refus::Stockage)?;
+                    if !p.voisins.iter().any(|m| m.domaine.did == c.domaine)
+                        || !p.routes.iter().any(|r| r.0 == sid)
+                    {
+                        return Err(Refus::Stockage);
+                    }
+                }
+                if let Some(buses) = f.pont {
+                    n += 1;
+                    if ponts
+                        .iter()
+                        .filter(|a| a.adresse == f.adresse && a.buses == buses)
+                        .count()
+                        != 1
+                    {
+                        return Err(Refus::Portee);
+                    }
+                }
+            }
+            if n != ponts.len() || v.consommateurs.len() < 2 {
+                return Err(Refus::Portee);
+            }
+            for (i, c) in v.consommateurs.iter().enumerate() {
+                if c.domaine == 0
+                    || (c.sid == l.cible) != (c.domaine == b.did)
+                    || v.consommateurs[..i]
+                        .iter()
+                        .any(|a| (a.alias == c.alias) != (a.domaine == c.domaine))
+                {
+                    return Err(Refus::Domaine);
+                }
+            }
+            for (i, &(s, k, t)) in p.routes.iter().enumerate() {
+                if s == l.cible
+                    || k == b.index
+                    || t == b.vecteur
+                    || t < 32
+                    || t == 255
+                    || !v.consommateurs.iter().any(|c| c.sid == s)
+                    || p.routes[..i].iter().any(|&(_, a, z)| a == k || z == t)
+                {
+                    return Err(Refus::Ambigu);
+                }
+            }
+            let racine = Plage {
+                debut: l.rtaddr,
+                octets: 4096,
+            };
+            fin(racine, bits)?;
+            if !p.protegees.iter().any(|&z| {
+                z.debut <= racine.debut && fin(z, bits).is_ok_and(|f| f >= racine.debut + 4095)
+            }) {
+                return Err(Refus::Permission);
+            }
+            for &z in p.protegees {
+                fin(z, bits)?;
+            }
+            // Profil IRTA de 256 entrées, sans compatibilité IRQ directe.
+            if b.index >= 256
+                || p.routes.iter().any(|r| r.1 >= 256)
+                || b.service[0] != l.rtaddr
+                || b.service[1] & 4095 != 7
+            {
+                return Err(Refus::Portee);
+            }
+            let [rt, ir, q, w] = b.service;
+            let pages = [rt, ir & !4095, q, w];
+            for (i, &addr) in pages.iter().enumerate() {
+                let z = Plage {
+                    debut: addr,
+                    octets: 4096,
+                };
+                fin(z, bits)?;
+                if pages[..i].contains(&addr)
+                    || self.unites.contains(&addr)
+                    || !p
+                        .protegees
+                        .iter()
+                        .any(|&a| a.debut <= addr && fin(a, bits).is_ok_and(|f| f >= addr + 4095))
+                {
+                    return Err(Refus::Permission);
+                }
+            }
+            let tous = || p.voisins.iter().chain(lot);
+            for (i, &m) in tous().enumerate() {
+                let r = m.traduction.ram;
+                fin(r, bits)?;
+                if croise(r, b.bar, bits)? {
+                    return Err(Refus::Permission);
+                }
+                fin(iova(m), 48)?;
+                // Quatre niveaux et une page par entrée du bail Ethernet.
+                if i >= p.voisins.len() && r.octets != 4096 {
+                    return Err(Refus::Plage);
+                }
+                if m.domaine.unite != base
+                    || (i >= p.voisins.len()) != (m.domaine.did == b.did)
+                    || !v.consommateurs.iter().any(|c| c.domaine == m.domaine.did)
+                {
+                    return Err(Refus::Domaine);
+                }
+                for &z in p.protegees {
+                    if croise(r, z, bits)? {
+                        return Err(Refus::Permission);
+                    }
+                }
+                for &a in &self.unites {
+                    if croise(
+                        r,
+                        Plage {
+                            debut: a,
+                            octets: 4096,
+                        },
+                        bits,
+                    )? {
+                        return Err(Refus::Permission);
+                    }
+                }
+                for &a in tous().take(i) {
+                    if croise(r, a.traduction.ram, bits)?
+                        || (m.domaine == a.domaine && croise(iova(m), iova(a), 48)?)
+                    {
+                        return Err(Refus::Permission);
+                    }
+                }
+            }
+            for &(sid, z) in v.reservations {
+                let did = v
+                    .consommateurs
+                    .iter()
+                    .find(|c| c.sid == sid)
+                    .ok_or(Refus::Reservation)?
+                    .domaine;
+                if !p
+                    .voisins
+                    .iter()
+                    .any(|m| m.domaine.did == did && m.traduction.ram == z && iova(*m) == z)
+                {
+                    return Err(Refus::Reservation);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Origine protégée non copiable, sans conversion en origine froide
+    /// ou dormante. La racine, les voisins et les réservations restent en place.
+    #[must_use]
+    pub struct Protegee<'a, P: Surveillance> {
+        source: &'a mut P,
+        attendu: Patrimoine<'a>,
+        bail: Bail,
+        lot: &'a [Mapping],
+        journal: core::cell::RefCell<alloc::vec::Vec<Intervalle>>,
+        perdue: core::cell::Cell<bool>,
+        reserve: bool,
+    }
+    impl<P: Surveillance> Protegee<'_, P> {
+        fn isoler(&mut self) {
+            if self.reserve {
+                self.source.isoler(self.attendu.vue.lien);
+                self.reserve = false;
+            }
+        }
+        fn continuite(&self) -> Option<()> {
+            if self.perdue.replace(true) {
+                return None;
+            }
+            let o = self.source.observer()?;
+            if o.bail != self.bail
+                || o.lot != self.lot
+                || o.incident.is_some()
+                || o.patrimoine != self.attendu
+                || self.source.constater() != Some(self.attendu.vue)
+            {
+                return None;
+            }
+            let mut j = self.journal.try_borrow_mut().ok()?;
+            if !o.intervalles.starts_with(&j) {
+                return None;
+            }
+            let l = self.attendu.vue.lien;
+            let mut fin = 0;
+            let mut phase = None;
+            use Passage::*;
+            for x in o.intervalles {
+                if x.debut != fin
+                    || x.fin <= fin
+                    || x.lien != l
+                    || x.pieces.contains(&[0; 32])
+                    || x.garde != self.attendu.garde
+                    || x.carte == [0; 32]
+                    || !matches!(
+                        (phase, x.phase),
+                        (None, PremierePage)
+                            | (Some(PremierePage | RepriseEfi), RepriseEfi | SortieEfi)
+                            | (Some(SortieEfi), Recouvrement)
+                            | (Some(Recouvrement | Noyau), Noyau)
+                    )
+                    || (matches!(x.phase, SortieEfi | Recouvrement | Noyau)
+                        && x.carte != l.carte_finale)
+                {
+                    return None;
+                }
+                fin = x.fin;
+                phase = Some(x.phase);
+            }
+            if phase != Some(Noyau) || fin != o.maintenant {
+                return None;
+            }
+            if o.intervalles.len() > crate::BUDGET_DEFAUT / core::mem::size_of::<Intervalle>() {
+                return None;
+            }
+            let suite = &o.intervalles[j.len()..];
+            j.try_reserve_exact(suite.len()).ok()?;
+            j.extend_from_slice(suite);
+            self.perdue.set(false);
+            Some(())
+        }
+        /// Veto aux bornes du bail, sous la même exclusion. Ne libère rien.
+        pub fn verifier(&mut self, b: Bail, lot: &[Mapping]) -> Resultat<()> {
+            if b != self.bail || lot != self.lot || self.continuite().is_none() {
+                self.perdue.set(true);
+                self.isoler();
+                return Err(Refus::Continuite);
+            }
+            Ok(())
+        }
+    }
+    impl<P: Surveillance> Drop for Protegee<'_, P> {
+        fn drop(&mut self) {
+            self.isoler();
+        }
+    }
+
+    // Adaptateur privé : chaque constat de la remise historique contrôle
+    // également la continuité. Aucun appelant ne peut rejouer la cession
+    // en invoquant directement les méthodes de Plateforme sur la garde.
+    struct Controle<'b, 'a, P: Surveillance>(&'b mut Protegee<'a, P>);
+    impl<P: Surveillance> Plateforme for Controle<'_, '_, P> {
+        fn constater(&self) -> Option<Vue<'_>> {
+            self.0.continuite()?;
+            Some(self.0.attendu.vue)
+        }
+        fn reserver_ferme(&mut self, v: Vue<'_>) -> Reservation {
+            if self.constater() != Some(v) {
+                return Reservation::Refus;
+            }
+            self.0.reserve = true;
+            let r = self.0.source.reserver_ferme(v);
+            self.0.reserve = r != Reservation::Refus;
+            r
+        }
+        fn achever(&mut self, e: Etape, n: u64) -> Option<Accuse<'_>> {
+            self.0.continuite()?;
+            self.0.source.achever(e, n)
+        }
+        fn sceller_ferme(&mut self, v: Vue<'_>) -> bool {
+            self.constater() == Some(v)
+                && self.0.source.sceller_ferme(v)
+                && self.constater() == Some(v)
+        }
+    }
+    impl Inventaire<'_> {
+        /// Origine réservée au modèle de racine active conservée. Le producteur
+        /// fournit un registre complet indépendant, une génération non rejouable
+        /// et une protection couvrant aussi les agents persistants et routes P2P.
+        /// Aucun effet sur les tables matérielles. Lors de toute incertitude après
+        /// réservation la plateforme garde la propriété et toutes les ressources.
+        pub fn reprendre_protegee<'a, P: Surveillance>(
+            &self,
+            p: &'a mut P,
+            attendu: Patrimoine<'a>,
+            bail: Bail,
+            lot: &'a [Mapping],
+            ponts: &[PontIsole],
+            x2: bool,
+        ) -> core::result::Result<Protegee<'a, P>, Issue> {
+            self.partage(attendu, bail, ponts, x2, lot)
+                .map_err(|_| Issue::Refus)?;
+            let mut g = Protegee {
+                source: p,
+                reserve: false,
+                attendu,
+                bail,
+                lot,
+                journal: Default::default(),
+                perdue: core::cell::Cell::new(false),
+            };
+            match self.remettre_ferme(&mut Controle(&mut g), attendu.vue) {
+                Issue::GardeFermee => Ok(g),
+                e => Err(e),
+            }
+        }
+    }
+}

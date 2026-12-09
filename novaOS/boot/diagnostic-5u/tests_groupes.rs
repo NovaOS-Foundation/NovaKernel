@@ -170,3 +170,254 @@ fn pch_ne_confond_pas_cap_et_controle() {
     assert_eq!(lire(15,0x1000d),Err(Refus::Permission));
     assert_eq!(lire(31,0x1481000d),Err(Refus::Portee));
 }
+
+mod partage {
+    use super::*;
+    use crate::remise_plateforme::{
+        partage::{self as p, Passage::*},
+        *,
+    };
+    use core::cell::Cell;
+    struct Banc<'a> {
+        voisin: p::Patrimoine<'a>,
+        b: p::Bail,
+        lot: &'a [Mapping],
+        j: Vec<p::Intervalle>,
+        sid: Vec<u16>,
+        etapes: usize,
+        reserve: bool,
+        isole: bool,
+        perte: Option<usize>,
+        incident: &'a Cell<bool>,
+    }
+    impl Plateforme for Banc<'_> {
+        fn constater(&self) -> Option<Vue<'_>> {
+            Some(self.voisin.vue)
+        }
+        fn reserver_ferme(&mut self, v: Vue<'_>) -> Reservation {
+            if v != self.voisin.vue || self.reserve {
+                return Reservation::Refus;
+            }
+            self.reserve = true;
+            Reservation::Gelee
+        }
+        fn achever(&mut self, etape: Etape, numero: u64) -> Option<Accuse<'_>> {
+            assert!(self.reserve);
+            assert_eq!(ORDRE[self.etapes], etape);
+            self.etapes += 1;
+            let n = self.sid.len() - usize::from(self.perte == Some(self.etapes));
+            Some(Accuse {
+                vue: self.voisin.vue,
+                etape,
+                numero,
+                termines: &self.sid[..n],
+            })
+        }
+        fn sceller_ferme(&mut self, v: Vue<'_>) -> bool {
+            v == self.voisin.vue && self.etapes == 11
+        }
+    }
+    impl p::Surveillance for Banc<'_> {
+        fn observer(&self) -> Option<p::Observation<'_>> {
+            Some(p::Observation {
+                patrimoine: self.voisin,
+                bail: self.b,
+                lot: self.lot,
+                intervalles: &self.j,
+                maintenant: 5,
+                incident: self.incident.get().then_some(2),
+            })
+        }
+        fn isoler(&mut self, l: Liaison) {
+            assert!(self.reserve && !self.isole);
+            assert_eq!(l, self.voisin.vue.lien);
+            self.isole = true
+        }
+    }
+    #[test]
+    fn unite_conservee_groupe_strict_voisin_rmrr_et_journal() {
+        let mut fs = fonctions();
+        fs[2].classe = 0x0c0330;
+        let mut t = table(&[
+            defaut(),
+            record(1, 0, 9, Z, Some(Z + 4095), &scope(1, 0, &[[12, 0]])),
+        ]);
+        t[37] = 1;
+        checksum(&mut t);
+        let inv = Inventaire::decouvrir_groupes(&[&t], &fs).unwrap();
+        assert!(inv.unite_froide_singleton(NIC, false).is_err());
+        let ponts = [PontIsole::lire(PONT, acs_pont).unwrap()];
+        let l = Liaison {
+            boot: [1; 32],
+            carte_finale: [2; 32],
+            generation: 7,
+            titulaire: [3; 32],
+            segment: 9,
+            unite: U2,
+            cible: NIC.rid,
+            rtaddr: 0x100000,
+            gsts: 0xc7000000,
+            perimetre: [4; 32],
+        };
+        let c = [
+            (PONT, PONT, 1),
+            (NIC, NIC, 2),
+            (SATA, SATA, 3),
+            (USB, USB, 4),
+            (ALIAS, USB, 4),
+        ]
+        .map(|(s, a, d)| Consommateur {
+            sid: s.rid,
+            alias: a.rid,
+            domaine: d,
+            contrat: [5; 32],
+        });
+        let v = Vue {
+            lien: l,
+            consommateurs: &c,
+            irq: &[],
+            reservations: &[(SATA.rid, page(Z))],
+        };
+        let m = |did, z| Mapping {
+            domaine: domaine(U2, did),
+            traduction: Traduction {
+                iova: z,
+                ram: page(z),
+                droits: Droits::LectureEcriture,
+            },
+        };
+        let voisin = p::Patrimoine {
+            vue: v,
+            voisins: &[m(3, Z)],
+            protegees: &[Plage {
+                debut: l.rtaddr,
+                octets: 16384,
+            }],
+            routes: &[(SATA.rid, 2, 70)],
+            stockage: [6; 32],
+            garde: [7; 32],
+        };
+        let b = p::Bail {
+            source: NIC,
+            incarnation: 8,
+            bar: page(0x700000),
+            epoque: 7,
+            titulaire: 3,
+            demarrage: [1; 16],
+            pci: (0x15fc8086, 0x02000020),
+            service: [l.rtaddr, 0x101007, 0x102000, 0x103000],
+            did: 2,
+            index: 3,
+            vecteur: 71,
+        };
+        let incident = Cell::new(false);
+        let lot = [m(2, 0x600000)];
+        let neuf = || Banc {
+            voisin,
+            b,
+            lot: &lot,
+            j: [PremierePage, RepriseEfi, SortieEfi, Recouvrement, Noyau]
+                .into_iter()
+                .enumerate()
+                .map(|(i, phase)| p::Intervalle {
+                    debut: i as u64,
+                    fin: i as u64 + 1,
+                    phase,
+                    carte: l.carte_finale,
+                    lien: l,
+                    garde: voisin.garde,
+                    pieces: [[8; 32]; 4],
+                })
+                .collect(),
+            sid: c.iter().map(|c| c.sid).collect(),
+            etapes: 0,
+            reserve: false,
+            isole: false,
+            perte: None,
+            incident: &incident,
+        };
+        for faute in 0..16 {
+            let mut a = neuf();
+            match faute {
+                0 => a.j[2].debut += 1,
+                1 => a.j[3].carte = [9; 32],
+                2 => a.j[0].phase = Noyau,
+                3 => a.j[1].lien.generation += 1,
+                4 => a.j[4].garde = [0; 32],
+                5 => a.j[4].fin += 1,
+                6 => a.voisin.routes = &[],
+                7 => a.voisin.stockage = [9; 32],
+                8 => a.b.incarnation += 1,
+                9 => a.voisin.vue.reservations = &[],
+                10 => a.voisin.protegees = &[],
+                11 => a.voisin.voisins = &[],
+                12 => a.voisin.routes = &[(SATA.rid, 3, 70)],
+                13 => a.reserve = true,
+                14 => a.j[2].pieces[2] = [0; 32],
+                _ => a.j[2].phase = RepriseEfi,
+            }
+            let attendu = if (6..=12).contains(&faute) && faute != 7 {
+                a.voisin
+            } else {
+                voisin
+            };
+            assert_eq!(
+                inv.reprendre_protegee(&mut a, attendu, b, &lot, &ponts, false)
+                    .err(),
+                Some(Issue::Refus)
+            );
+            assert!(!a.isole && a.etapes == 0);
+        }
+        for z in [Z, U2, l.rtaddr, u64::MAX, 0, 1 << 48] {
+            let autre = [m(2, z)];
+            let mut a = neuf();
+            a.lot = &autre;
+            assert_eq!(
+                inv.reprendre_protegee(&mut a, voisin, b, &autre, &ponts, false)
+                    .err(),
+                Some(Issue::Refus)
+            );
+            assert!(!a.reserve)
+        }
+        assert!(
+            inv.reprendre_protegee(&mut neuf(), voisin, b, &lot, &[], false)
+                .is_err()
+        );
+        let mut gpu = fs.clone();
+        gpu[2].classe = 0x030000;
+        assert!(
+            Inventaire::decouvrir_groupes(&[&t], &gpu)
+                .unwrap()
+                .reprendre_protegee(&mut neuf(), voisin, b, &lot, &ponts, false)
+                .is_err()
+        );
+        for n in 1..=11 {
+            let mut a = neuf();
+            a.perte = Some(n);
+            assert_eq!(
+                inv.reprendre_protegee(&mut a, voisin, b, &lot, &ponts, false)
+                    .err(),
+                Some(Issue::Quarantaine)
+            );
+            assert!(a.reserve && a.isole && a.etapes == n)
+        }
+        for tardif in [false, true] {
+            incident.set(false);
+            let mut a = neuf();
+            let mut g = inv
+                .reprendre_protegee(&mut a, voisin, b, &lot, &ponts, false)
+                .unwrap();
+            g.verifier(b, &lot).unwrap();
+            incident.set(tardif);
+            let mut ancien = b;
+            if !tardif {
+                ancien.incarnation -= 1
+            }
+            assert!(g.verifier(ancien, &lot).is_err());
+            incident.set(false);
+            assert!(g.verifier(b, &lot).is_err());
+            drop(g);
+            assert!(a.isole && a.reserve)
+        }
+    }
+}
