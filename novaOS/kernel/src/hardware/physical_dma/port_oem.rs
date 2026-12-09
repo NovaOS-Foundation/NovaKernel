@@ -303,6 +303,243 @@ pub fn transition_initiale<K: Eq>(p: &Port<K>) -> Option<([u32; 2], usize)> {
     }
 }
 
+/// Preuves internes de fin de commandes VT-d legacy. Aucun constructeur
+/// depuis un message pilote. Les objets de progression sont consommés une fois.
+/// Le test hôte substitue le transport et les lectures, jamais les critères.
+pub(crate) mod acquits {
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) struct Cible {
+        pub boot: [u8; 16],
+        pub titulaire: u64,
+        pub incarnation: u64,
+        pub epoque: u64,
+        pub unite: u64,
+        pub segment: u16,
+        pub sid: u16,
+        pub pci: (u32, u32),
+        pub did: u16,
+        pub index: u16,
+        pub vecteur: u8,
+        // Racine, IRTA complète, file et page WAIT épinglées.
+        pub service: [u64; 4],
+    }
+
+    pub(crate) struct Vue<'a> {
+        pub cible: Cible,
+        pub alias: &'a [u16],
+        pub destination: Option<u32>,
+        pub present: bool,
+        pub sequence: u32,
+    }
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct Lecture {
+        pub faute: u32,
+        pub tete: u64,
+        pub queue: u64,
+        pub statut: u32,
+    }
+
+    // WAIT avec écriture de statut et barrière, sous propriété exclusive
+    // de la file. Le délai ne fournit jamais d'acquittement. Relire même
+    // après le réveil. Un statut non nul étranger rend l'origine ambiguë.
+    pub(crate) struct Recu {
+        origine: (u64, [u64; 4]),
+        sequence: u32,
+        premier: u64,
+        second: Option<u64>,
+        nombre: usize,
+    }
+
+    pub(crate) fn achever(
+        origine: (u64, [u64; 4]),
+        commandes: &[u64],
+        sequence: u32,
+        fin: u64,
+        mut lire: impl FnMut() -> Lecture,
+        attendre: impl FnOnce(&mut dyn FnMut() -> bool) -> bool,
+    ) -> Option<Recu> {
+        if sequence == 0 || fin >= 4096 || fin & 15 != 0 || commandes.is_empty() {
+            return None;
+        }
+        let mut invalide = false;
+        let mut vu = false;
+        let mut pret = || {
+            let v = lire();
+            invalide |= v.faute != 0
+                || v.queue != fin
+                || v.tete >= 4096
+                || v.tete & 15 != 0
+                || (v.statut != 0 && v.statut != sequence);
+            vu = v.tete == fin && v.statut == sequence;
+            invalide || vu
+        };
+        if !attendre(&mut pret) || !vu || invalide {
+            return None;
+        }
+        let v = lire();
+        if v.faute != 0 || v.queue != fin || v.tete != fin || v.statut != sequence {
+            return None;
+        }
+        Some(Recu {
+            origine,
+            sequence,
+            premier: commandes[0],
+            second: commandes.get(1).copied(),
+            nombre: commandes.len(),
+        })
+    }
+
+    /// Sous le verrou de l'unité, conserver les tables, les pages, les
+    /// réservations et le compteur monotone même sur échec. La vue décrit
+    /// la réservation détenue. Elle ne lit pas le PHY après remise locale.
+    pub(crate) trait File {
+        fn vue(&self) -> Option<Vue<'_>>;
+        fn enlever_route(&mut self) -> Option<()>;
+        fn enlever_contextes(&mut self) -> Option<()>;
+        fn soumettre(&mut self, commandes: &[u64]) -> Option<Recu>;
+    }
+
+    struct Operation<A> {
+        cible: Cible,
+        alias: A,
+        sequence: u32,
+    }
+    impl<A: AsRef<[u16]>> Operation<A> {
+        fn verifier(&self, file: &impl File, present: bool) -> Option<()> {
+            let v = file.vue()?;
+            (v.cible == self.cible
+                && v.alias == self.alias.as_ref()
+                && v.destination.is_none()
+                && v.present == present
+                && v.sequence == self.sequence)
+                .then_some(())
+        }
+        fn ordre(&mut self, file: &mut impl File, present: bool, cmd: &[u64]) -> Option<()> {
+            self.verifier(file, present)?;
+            let suivant = self.sequence.checked_add(1)?;
+            let r = file.soumettre(cmd)?;
+            if r.origine != (self.cible.unite, self.cible.service)
+                || r.sequence != suivant
+                || r.nombre != cmd.len()
+                || r.premier != cmd[0]
+                || r.second != cmd.get(1).copied()
+                || cmd.len() > 2
+            {
+                return None;
+            }
+            self.sequence = suivant;
+            self.verifier(file, present)
+        }
+        fn contexte(&mut self, file: &mut impl File, present: bool) -> Option<()> {
+            let did = u64::from(self.cible.did) << 16;
+            for i in 0..self.alias.as_ref().len() {
+                let cc = (u64::from(self.alias.as_ref()[i]) << 32) | did | 0x31;
+                if i + 1 == self.alias.as_ref().len() {
+                    self.ordre(file, present, &[cc, did | 0xe2])?;
+                } else {
+                    self.ordre(file, present, &[cc])?;
+                }
+            }
+            Some(())
+        }
+    }
+
+    // IEC ne prouve ni purge LAPIC, ni arrêt MAC, ni fin du DMA.
+    pub(crate) struct Irq<A> {
+        op: Operation<A>,
+        destination: u32,
+        iec: u32,
+    }
+    pub(super) fn admise(file: &impl File, cible: Cible, alias: &mut [u16]) -> Option<(u32, u32)> {
+        let v = file.vue()?;
+        let destination = v.destination?;
+        if v.cible != cible
+            || !v.present
+            || destination == u32::MAX
+            || cible.did == 0
+            || cible.epoque == 0
+            || cible.incarnation == 0
+            || !v.alias.contains(&cible.sid)
+            || v.alias.len() > usize::from(u16::MAX) + 1
+        {
+            return None;
+        }
+        // Taille découverte. Rejeter les doublons en conservant l'ordre de
+        // publication, même pour des SID discontinus. Aucun quota arbitraire.
+        if v.alias != alias {
+            return None;
+        }
+        alias.sort_unstable();
+        if alias.windows(2).any(|p| p[0] == p[1]) {
+            return None;
+        }
+        alias.copy_from_slice(v.alias);
+        Some((destination, v.sequence))
+    }
+
+    pub(crate) fn retirer_irq<A: AsRef<[u16]> + AsMut<[u16]>>(
+        file: &mut impl File,
+        cible: Cible,
+        mut alias: A,
+    ) -> Option<Irq<A>> {
+        let (destination, sequence) = admise(file, cible, alias.as_mut())?;
+        let mut op = Operation {
+            cible,
+            alias,
+            sequence,
+        };
+        file.enlever_route()?;
+        op.ordre(file, true, &[(u64::from(cible.index) << 32) | 0x14])?;
+        Some(Irq {
+            iec: op.sequence,
+            op,
+            destination,
+        })
+    }
+
+    pub(crate) struct Fin<A> {
+        irq: Irq<A>,
+        avant_retrait: u32,
+    }
+    pub(crate) fn retirer_dma<A: AsRef<[u16]>>(
+        file: &mut impl File,
+        cible: Cible,
+        mut irq: Irq<A>,
+    ) -> Option<Fin<A>> {
+        let op = &mut irq.op;
+        // Pendant la purge du LAPIC un voisin peut avancer la file commune.
+        // Le domaine et son index restent réservés au même bail sous garde.
+        let courant = file.vue()?.sequence;
+        if op.cible != cible || courant < irq.iec {
+            return None;
+        }
+        op.sequence = courant;
+        op.verifier(file, true)?;
+        op.contexte(file, true)?;
+        let avant_retrait = op.sequence;
+        file.enlever_contextes()?;
+        op.contexte(file, false)?;
+        Some(Fin { irq, avant_retrait })
+    }
+    impl<A: AsRef<[u16]>> Fin<A> {
+        pub(crate) fn verifier(&self, file: &impl File, cible: Cible) -> Option<()> {
+            (self.irq.op.cible == cible).then_some(())?;
+            self.irq.op.verifier(file, false)
+        }
+        // Diagnostic seulement. Aucun chemin de reconstruction depuis ces nombres.
+        pub(crate) fn mesures(self) -> (Cible, usize, u32, [u32; 3]) {
+            (
+                self.irq.op.cible,
+                self.irq.op.alias.as_ref().len(),
+                self.irq.destination,
+                [self.irq.iec, self.avant_retrait, self.irq.op.sequence],
+            )
+        }
+    }
+}
+
 /// Fin d'un bail déjà pris. Aucun constructeur de titre, aucune entrée Live.
 /// Les méthodes sont celles du gestionnaire privilégié sous exclusion continue.
 /// Elles doivent vérifier les effets achevés, refuser tout délai ou doute et
@@ -311,21 +548,18 @@ pub fn transition_initiale<K: Eq>(p: &Port<K>) -> Option<([u32; 2], usize)> {
 #[allow(dead_code)]
 pub(crate) mod retrait {
     use super::super::suivi_irq::Suivi;
-    use super::{Etat, Mac, Ordre, Port};
+    use super::{Etat, Mac, Ordre, Port, acquits};
 
     pub(crate) trait Autorite<K> {
         // Titre unique non copiable, sans libération implicite. La table reste
         // propriétaire des allocations même si le titre est perdu.
         type Lot;
+        type Alias: AsRef<[u16]> + AsMut<[u16]>;
+        fn alias(&self, cle: &K, lot: &Self::Lot) -> Option<Self::Alias>;
         // Même fonction, incarnation, domaine, pages et voisins à chaque borne.
         // Après restitution, ce contrôle ne doit pas nécessiter le PHY.
-        fn garde(
-            &self,
-            cle: &K,
-            lot: &Self::Lot,
-            pci: (u32, u32),
-            bar: (u64, usize),
-        ) -> Option<()>;
+        fn garde(&self, cle: &K, lot: &Self::Lot, pci: (u32, u32), bar: (u64, usize))
+        -> Option<()>;
         // Fermer aussi les délégations CPU et attendre leurs utilisateurs.
         fn revoquer(&mut self, cle: &K) -> Option<()>;
         // Même compteur pour toute l'incarnation. Aucun recyclage du compteur.
@@ -337,9 +571,10 @@ pub(crate) mod retrait {
         // Inclut les écritures postées et prêts. Le repos du MAC ne suffit pas.
         fn drainer(&mut self, cle: &K) -> Option<()>;
         fn purger_irq(&mut self, cle: &K) -> Option<()>;
-        // Retirer les traductions, attendre les invalidations DMA et IRQ.
-        fn invalider_irq(&mut self, cle: &K) -> Option<()>;
-        fn invalider_dma(&mut self, cle: &K) -> Option<()>;
+        // Identité réservée dans le registre du gestionnaire. Refuser si la
+        // garde héritée est inconnue. Aucun WAIT terminal ne peut la créer.
+        fn cible(&self, cle: &K, lot: &Self::Lot) -> Option<acquits::Cible>;
+        fn unite(&mut self) -> impl acquits::File + '_;
         // Deux observations par famille et rapprochement des prêts du gestionnaire.
         type Constat: Eq;
         fn corroborer(&self, cle: &K) -> Option<Self::Constat>;
@@ -347,6 +582,15 @@ pub(crate) mod retrait {
         // gestionnaires concurrents. Tenir cette exclusion jusqu'au transfert
         // du lot. Aucun échantillonnage final ne remplace cette obligation.
         fn fermer_sources(&mut self, cle: &K) -> Option<()>;
+        // Vérifier chaque prêt et l'absence de tout autre utilisateur sous
+        // exclusion. Aucun retour de page ici. Le lot reste épinglé jusqu'au
+        // transfert final, y compris si un contrôle ultérieur échoue.
+        fn solder_prets(
+            &mut self,
+            cle: &K,
+            avant: &Self::Constat,
+            fin: &acquits::Fin<Self::Alias>,
+        ) -> Option<()>;
         // Après restitution locale, sans reprendre la main sur le PHY.
         fn confirme_scellement(&self, cle: &K, avant: &Self::Constat) -> Option<()>;
         // Interdire toute nouvelle utilisation dans la table, même si les
@@ -369,6 +613,7 @@ pub(crate) mod retrait {
         port: Port<'a, K>,
         regie: R,
         lot: Option<R::Lot>,
+        origine: Option<(acquits::Cible, R::Alias)>,
         bloque: bool,
     }
 
@@ -392,7 +637,11 @@ pub(crate) mod retrait {
             const {
                 assert!(!core::mem::needs_drop::<R::Lot>());
             }
+            let origine = regie
+                .cible(&port.cle, &lot)
+                .zip(regie.alias(&port.cle, &lot));
             Self {
+                origine,
                 port,
                 regie,
                 lot: Some(lot),
@@ -411,7 +660,10 @@ pub(crate) mod retrait {
             };
             if self.port.etat != Etat::Pris(0)
                 || !self.regie.irq().ouvert()
-                || borne(&self.port, &self.regie, cle, lot).is_none()
+                || self.origine.as_mut().is_none_or(|(c, a)| {
+                    borne(&self.port, &self.regie, cle, lot, *c).is_none()
+                        || acquits::admise(&self.regie.unite(), *c, a.as_mut()).is_none()
+                })
             {
                 self.isoler();
                 return true;
@@ -439,7 +691,12 @@ pub(crate) mod retrait {
                 return Err(Refus::Quarantaine);
             }
             self.bloque = true;
-            if terminer(&mut self.port, cle, &mut self.regie, lot).is_none() {
+            if self
+                .origine
+                .take()
+                .and_then(|(c, a)| terminer(&mut self.port, cle, &mut self.regie, lot, c, a))
+                .is_none()
+            {
                 self.isoler();
                 return Err(Refus::Quarantaine);
             }
@@ -447,9 +704,16 @@ pub(crate) mod retrait {
         }
     }
 
-    fn borne<K, R: Autorite<K>>(p: &Port<'_, K>, r: &R, cle: &K, lot: &R::Lot) -> Option<()> {
+    fn borne<K, R: Autorite<K>>(
+        p: &Port<'_, K>,
+        r: &R,
+        cle: &K,
+        lot: &R::Lot,
+        cible: acquits::Cible,
+    ) -> Option<()> {
         (!r.irq().incident()).then_some(())?;
         r.garde(cle, lot, (p.id, p.cr), (p.bus, p.taille))?;
+        (r.cible(cle, lot)? == cible && cible.pci == (p.id, p.cr)).then_some(())?;
         (!r.irq().incident()).then_some(())
     }
 
@@ -458,13 +722,16 @@ pub(crate) mod retrait {
         cle: &K,
         r: &mut R,
         lot: &R::Lot,
+        cible: acquits::Cible,
+        mut alias: R::Alias,
     ) -> Option<()> {
-        borne(p, r, cle, lot)?;
+        borne(p, r, cle, lot, cible)?;
+        acquits::admise(&r.unite(), cible, alias.as_mut())?;
         if p.etat != Etat::Pris(0) || !r.irq().ouvert() {
             return None;
         }
         r.revoquer(cle)?;
-        borne(p, r, cle, lot)?;
+        borne(p, r, cle, lot, cible)?;
         r.masquer_irq(cle)?;
         r.irq().geler().then_some(())?;
         let (nombre, acquis) = match p.mac {
@@ -472,36 +739,44 @@ pub(crate) mod retrait {
             Mac::Alx => (4, p.initial), // INTx reste masqué, y compris au retour.
         };
         for i in 0..nombre {
-            borne(p, r, cle, lot)?;
+            borne(p, r, cle, lot, cible)?;
             p.appliquer(cle, Ordre::Arreter(i), None)?;
-            borne(p, r, cle, lot)?;
+            borne(p, r, cle, lot, cible)?;
             r.apres_ordre(cle, i)?;
         }
-        borne(p, r, cle, lot)?;
+        borne(p, r, cle, lot, cible)?;
         p.detention()?;
         p.repos()?;
         r.drainer(cle)?;
-        borne(p, r, cle, lot)?;
+        borne(p, r, cle, lot, cible)?;
         r.purger_irq(cle)?;
-        borne(p, r, cle, lot)?;
-        r.invalider_irq(cle)?;
-        borne(p, r, cle, lot)?;
-        r.invalider_dma(cle)?;
-        borne(p, r, cle, lot)?;
+        borne(p, r, cle, lot, cible)?;
+        let irq = acquits::retirer_irq(&mut r.unite(), cible, alias)?;
+        borne(p, r, cle, lot, cible)?;
+        // La purge antérieure ne couvre pas la fenêtre de retrait de l'IRTE.
+        r.purger_irq(cle)?;
+        borne(p, r, cle, lot, cible)?;
+        let fin = acquits::retirer_dma(&mut r.unite(), cible, irq)?;
+        borne(p, r, cle, lot, cible)?;
         let avant = r.corroborer(cle)?;
-        borne(p, r, cle, lot)?;
+        borne(p, r, cle, lot, cible)?;
         r.fermer_sources(cle)?;
-        borne(p, r, cle, lot)?;
+        borne(p, r, cle, lot, cible)?;
         r.irq().sceller().then_some(())?;
-        borne(p, r, cle, lot)?;
+        borne(p, r, cle, lot, cible)?;
         r.confirme_scellement(cle, &avant)?;
-        borne(p, r, cle, lot)?;
+        borne(p, r, cle, lot, cible)?;
         (r.corroborer(cle)? == avant).then_some(())?;
-        borne(p, r, cle, lot)?;
+        borne(p, r, cle, lot, cible)?;
+        fin.verifier(&r.unite(), cible)?;
+        r.solder_prets(cle, &avant, &fin)?;
+        borne(p, r, cle, lot, cible)?;
+        fin.verifier(&r.unite(), cible)?;
         p.appliquer(cle, Ordre::Rendre, Some([acquis, p.initial]))?;
-        borne(p, r, cle, lot)?;
+        borne(p, r, cle, lot, cible)?;
         r.confirme_scellement(cle, &avant)?;
-        borne(p, r, cle, lot)
+        fin.verifier(&r.unite(), cible)?;
+        borne(p, r, cle, lot, cible)
     }
 }
 

@@ -2,7 +2,7 @@
 //! Traduction VT-d legacy. Une racine neuve exige la maîtrise exclusive de toute
 //! l’unité. Chaque groupe et son titulaire sont ensuite admis indépendamment.
 //! Les pages de service restent épinglées après la première écriture dans RTADDR.
-use super::{Error, Group, Result, Token, tables};
+use super::{Error, Group, Result, Token, port_oem::acquits, tables};
 use crate::hardware::block::io::{EMPTY, Frame, Region, barrier, wait};
 use crate::sched::sync::Mutex;
 use alloc::vec::Vec;
@@ -812,7 +812,7 @@ impl Unite {
         Ok(())
     }
 
-    fn publier_contextes(&mut self, k: usize, present: bool) -> Result<()> {
+    fn ecrire_contextes(&mut self, k: usize, present: bool) -> Result<()> {
         let d = &self.domaines[k];
         for &sid in &d.alias {
             let f = self.contexte(sid)?;
@@ -829,6 +829,11 @@ impl Unite {
             publier(f, self.ligne);
         }
         self.domaines[k].did_present = present;
+        Ok(())
+    }
+
+    fn publier_contextes(&mut self, k: usize, present: bool) -> Result<()> {
+        self.ecrire_contextes(k, present)?;
         self.invalider(k, present)
     }
 
@@ -848,14 +853,22 @@ impl Unite {
         }
         self.verifier()
     }
-    fn soumettre(&mut self, descripteurs: &[u64]) -> Result<()> {
+    fn service_qi(&self) -> [u64; 4] {
+        [
+            self.service[0].pa,
+            self.irta(),
+            self.service[3].pa,
+            self.service[4].pa,
+        ]
+    }
+    fn soumettre(&mut self, descripteurs: &[u64]) -> Result<acquits::Recu> {
         let resultat = self.soumettre_et_attendre(descripteurs);
         if resultat.is_err() {
             self.disponible.set(false);
         }
         resultat
     }
-    fn soumettre_et_attendre(&mut self, descripteurs: &[u64]) -> Result<()> {
+    fn soumettre_et_attendre(&mut self, descripteurs: &[u64]) -> Result<acquits::Recu> {
         let r = self.registres;
         self.sequence = self.sequence.checked_add(1).ok_or(Error::Exhausted)?;
         let q = self.service[3];
@@ -883,18 +896,30 @@ impl Unite {
         }
         publier(q, self.ligne);
         r.w64(0x88, self.queue as u64);
-        let recu = || {
-            if self.ligne != 0 {
-                unsafe {
-                    core::arch::x86_64::_mm_clflush(statut.mem.base() as *const u8);
+        acquits::achever(
+            (self.base, self.service_qi()),
+            descripteurs,
+            self.sequence,
+            self.queue as u64,
+            || {
+                let tete = r.r64(0x80);
+                let queue = r.r64(0x88);
+                if self.ligne != 0 {
+                    unsafe {
+                        core::arch::x86_64::_mm_clflush(statut.mem.base() as *const u8);
+                    }
+                    barrier();
                 }
-                barrier();
-            }
-            statut.mem.r32(0) == self.sequence
-        };
-        wait(|| r.r32(0x34) != 0 || (r.r64(0x80) == self.queue as u64 && recu()))
-            .map_err(|_| Error::Quarantined)?;
-        exige(recu() && r.r32(0x34) == 0 && r.r64(0x80) == self.queue as u64)
+                acquits::Lecture {
+                    tete,
+                    queue,
+                    statut: statut.mem.r32(0),
+                    faute: r.r32(0x34),
+                }
+            },
+            |pret| wait(pret).is_ok(),
+        )
+        .ok_or(Error::Quarantined)
     }
 }
 
@@ -1160,7 +1185,7 @@ pub(in crate::hardware) fn router(
     Ok(index)
 }
 
-fn publier_route(u: &mut Unite, k: usize, destination: Option<u32>) -> Result<()> {
+fn ecrire_route(u: &mut Unite, k: usize, destination: Option<u32>) -> Result<()> {
     let (index, vecteur) = u.domaines[k].irq.ok_or(Error::Denied)?;
     u.domaines[k].route = destination.map(|d| (vecteur, d));
     let (lo, hi) = u.irte(&u.domaines[k]);
@@ -1174,6 +1199,12 @@ fn publier_route(u: &mut Unite, k: usize, destination: Option<u32>) -> Result<()
     barrier();
     t.mem.w64(o, lo);
     publier(t, u.ligne);
+    Ok(())
+}
+
+fn publier_route(u: &mut Unite, k: usize, destination: Option<u32>) -> Result<()> {
+    let (index, _) = u.domaines[k].irq.ok_or(Error::Denied)?;
+    ecrire_route(u, k, destination)?;
     u.verifier()?;
     u.soumettre(&[(index as u64) << 32 | 0x14])?;
     u.verifier()?;
@@ -1298,12 +1329,113 @@ pub(super) fn avec_buffers<T>(
     avec_pages(token, armer, 0x1000, [3, 3, 1, 2], action)
 }
 
+// Seul le propriétaire de UNITES peut construire cette vue. Aucun accès
+// Ring 3, aucun titre issu d'une observation tardive ou d'une autre famille.
+struct FileRetrait<'a> {
+    u: &'a mut Unite,
+    k: usize,
+    token: Token,
+}
+impl acquits::File for FileRetrait<'_> {
+    fn vue(&self) -> Option<acquits::Vue<'_>> {
+        let u = &self.u;
+        let d = u.domaines.get(self.k)?;
+        let (index, vecteur) = d.irq?;
+        let nic = d.identites.iter().find(|i| i.rid == d.sid)?;
+        if !u.disponible.get()
+            || !d.quarantaine
+            || d.emprunt
+            || d.token != Some(self.token)
+            || d.groupe != self.token.group
+            || d.titulaire != self.token.owner
+            || u.boot != self.token.demarrage
+            || d.incarnation != self.token.incarnation
+            || d.epoque != self.token.epoch
+            || vecteur != d.vecteur
+            || d.route.is_some_and(|(v, _)| v != vecteur)
+        {
+            return None;
+        }
+        Some(acquits::Vue {
+            cible: acquits::Cible {
+                boot: u.boot,
+                titulaire: d.titulaire,
+                incarnation: d.incarnation,
+                epoque: d.epoque,
+                unite: u.base,
+                segment: u.segment,
+                sid: d.sid,
+                pci: (nic.id, nic.classe_revision),
+                did: d.did,
+                index: u16::try_from(index).ok()?,
+                vecteur,
+                service: u.service_qi(),
+            },
+            alias: &d.alias,
+            destination: d.route.map(|(_, dest)| dest),
+            present: d.did_present,
+            sequence: u.sequence,
+        })
+    }
+    fn enlever_route(&mut self) -> Option<()> {
+        self.u.verifier().ok()?;
+        ecrire_route(self.u, self.k, None).ok()
+    }
+    fn enlever_contextes(&mut self) -> Option<()> {
+        self.u.verifier().ok()?;
+        self.u.ecrire_contextes(self.k, false).ok()
+    }
+    fn soumettre(&mut self, commandes: &[u64]) -> Option<acquits::Recu> {
+        self.u.verifier().ok()?;
+        let recu = self.u.soumettre(commandes).ok()?;
+        self.u.verifier().ok()?;
+        Some(recu)
+    }
+}
+
+// Conserver l'index, le vecteur et tous les cadres pendant la purge locale.
+// La preuve IEC revient uniquement au chemin de fermeture du même titulaire.
+#[cfg(feature = "vtd-natif-q35")]
+pub(super) fn retirer_route_ethernet(token: Token) -> Result<acquits::Irq<Vec<u16>>> {
+    use acquits::File;
+    let mut slot = UNITES.lock();
+    let (u, k) = chercher(&mut slot, token.group)?;
+    let d = &u.domaines[k];
+    exige(
+        u.disponible.get()
+            && !d.quarantaine
+            && d.token == Some(token)
+            && !d.emprunt
+            && d.did_present
+            && d.moteurs
+            && d.vecteur == VECTEUR
+            && d.route.is_some(),
+    )?;
+    u.domaines[k].quarantaine = true;
+    let mut file = FileRetrait { u, k, token };
+    let cible = file.vue().ok_or(Error::Quarantined)?.cible;
+    let source = file.vue().ok_or(Error::Quarantined)?.alias;
+    let mut alias = Vec::new();
+    alias
+        .try_reserve_exact(source.len())
+        .map_err(|_| Error::Exhausted)?;
+    alias.extend_from_slice(source);
+    let preuve = acquits::retirer_irq(&mut file, cible, alias).ok_or(Error::Quarantined)?;
+    // Comme auparavant, l'absence de route interdit les accès et l'index
+    // réservé interdit le réarmement. Une faute pendant la purge doit
+    // rester distinguable et bloquera confirme_drainage.
+    u.domaines[k].quarantaine = false;
+    Ok(preuve)
+}
+
 #[cfg(feature = "vtd-natif-q35")]
 pub(super) fn confirme_drainage(
     token: Token,
     _: super::port_82574::Drainage,
+    irq: acquits::Irq<Vec<u16>>,
     sceller: impl FnOnce() -> bool,
-) -> Result<()> {
+) -> Result<acquits::Fin<Vec<u16>>> {
+    use acquits::File;
     // Conserver le vecteur et les cadres sous le même verrou jusqu'au WAIT
     // final. Toute sortie anticipée après fermeture conserve la quarantaine.
     let mut slot = UNITES.lock();
@@ -1321,19 +1453,22 @@ pub(super) fn confirme_drainage(
     )?;
     u.domaines[k].quarantaine = true;
     u.verifier()?;
-    u.invalider(k, false)?;
-    u.publier_contextes(k, false)?;
+    let mut file = FileRetrait { u, k, token };
+    let cible = file.vue().ok_or(Error::Quarantined)?.cible;
+    let fin = acquits::retirer_dma(&mut file, cible, irq).ok_or(Error::Quarantined)?;
     u.domaines[k].moteurs = false;
     u.verifier()?;
     if !sceller() {
         return Err(Error::Quarantined);
     }
+    fin.verifier(&FileRetrait { u, k, token }, cible)
+        .ok_or(Error::Quarantined)?;
     let d = &mut u.domaines[k];
     d.irq = None;
     liberer_pages(d);
     d.token = None;
     d.quarantaine = false;
-    Ok(())
+    Ok(fin)
 }
 
 #[cfg(feature = "vtd-natif-q35")]

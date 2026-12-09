@@ -631,7 +631,7 @@ impl Port {
                 exige(x.pba.r64(i * 8) == 0)?;
             }
         }
-        natif::router(self.token, natif::VECTEUR, None)?;
+        let irq = natif::retirer_route_ethernet(self.token)?;
         wait(crate::arch::vecteur_vide).map_err(|_| Error::Quarantined)?;
         if super::banc_q35::multi() {
             crate::hardware::block::temoin_vtd::progression("retrait NIC en cours")?;
@@ -643,7 +643,7 @@ impl Port {
             exige(self.nombre_irq() == Some(4))?;
             exige((0..x.n.div_ceil(64)).all(|i| x.pba.r64(i * 8) == 0))?;
         }
-        natif::confirme_drainage(self.token, Drainage(()), || {
+        let fin = natif::confirme_drainage(self.token, Drainage(()), irq, || {
             pci(self.rid, 4, 2) & 4 == 0
                 && pci(self.rid, self.pcie + 10, 2) & 32 == 0
                 && self
@@ -654,6 +654,11 @@ impl Port {
         })?;
         self.etat = Etat::Retire;
         AUTORISE.store(0, Ordering::Release);
+        let (c, n, d, [iec, avant, apres]) = fin.mesures();
+        crate::hal::log(format_args!(
+            "VTDM QI terminal incarnation={} epoque={} sid={} did={} alias={} index={} vecteur={} destination={} WAIT={}/{}/{}",
+            c.incarnation, c.epoque, c.sid, c.did, n, c.index, c.vecteur, d, iec, avant, apres
+        ));
         // Une pénurie du témoin CPU ne peut annuler le retrait matériel achevé.
         if super::banc_q35::qualifier_reemploi() {
             Ok(())
