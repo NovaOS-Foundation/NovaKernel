@@ -63,7 +63,6 @@ mod annexe_optique;
 #[path = "../../boot/preparation-a8/collecte_pi.rs"]
 mod collecte_pi;
 
-#[cfg(any(feature="photo-decodeurs",feature="novalogs-diagnostic-q35"))]
 fn interruption(t:&firmware::mmio::Traces)->alloc::string::String {
     match (t.arret.get(),t.interruption.get()) {
         (Some(m),Some((s,b,d)))=>format!("dernier acces {s:04x}:{b:02x}:{:02x}.{} | {m}",d>>3,d&7),

@@ -1394,7 +1394,7 @@ pub(in crate::hardware) unsafe fn prendre_et_rendre_oem_ferme(
     bus: u64,
     titres: &[(u16, u32)],
 ) -> Result<()> {
-    use super::port_oem::{Ordre, Port, transition_initiale};
+    use super::port_oem::Port;
     let mut slot = UNITES.lock();
     let (u, k) = chercher(&mut slot, token.group)?;
     let d = &u.domaines[k];
@@ -1437,7 +1437,7 @@ pub(in crate::hardware) unsafe fn prendre_et_rendre_oem_ferme(
             .ok_or(Error::Quarantined)
     };
     let vue = verifier()?;
-    let mut port = unsafe {
+    let port = unsafe {
         Port::lier(
             token,
             cfg,
@@ -1450,22 +1450,11 @@ pub(in crate::hardware) unsafe fn prendre_et_rendre_oem_ferme(
         )
     }
     .ok_or(Error::Quarantined)?;
-    let (prise, n) = transition_initiale(&port).ok_or(Error::Quarantined)?;
-    verifier()?;
-    port.appliquer(&token, Ordre::Prendre, Some(prise))
-        .ok_or(Error::Quarantined)?;
-    for i in 0..n {
-        u.verifier()?;
-        verifier()?;
-        port.appliquer(&token, Ordre::Arreter(i), None)
-            .ok_or(Error::Quarantined)?;
-    }
-    u.verifier()?;
-    verifier()?;
-    port.appliquer(&token, Ordre::Rendre, Some([prise[1], prise[0]]))
-        .ok_or(Error::Quarantined)?;
-    u.verifier()?;
-    verifier()?;
+    port.cycle_ferme(&token, || {
+        u.verifier().ok()?;
+        (verifier().ok()? == vue).then_some(())
+    })
+    .ok_or(Error::Quarantined)?;
     u.domaines[k].quarantaine = false;
     Ok(())
 }

@@ -238,6 +238,28 @@ impl<'a, K: Eq> Port<'a, K> {
         self.detention()
     }
 
+    /// Le courtier conserve le domaine en quarantaine jusqu'au succès complet.
+    /// Sous son verrou, il revalide unité et traduction à chaque borne. Aucun
+    /// accès compensatoire après un refus, même si le port a déjà été rendu.
+    /// Ces contrôles ponctuels présupposent la garde continue de la plateforme.
+    pub(super) fn cycle_ferme(
+        mut self,
+        cle: &K,
+        mut garde: impl FnMut() -> Option<()>,
+    ) -> Option<()> {
+        garde()?;
+        let (prise, n) = transition_initiale(&self)?;
+        garde()?;
+        self.appliquer(cle, Ordre::Prendre, Some(prise))?;
+        for i in 0..n {
+            garde()?;
+            self.appliquer(cle, Ordre::Arreter(i), None)?;
+        }
+        garde()?;
+        self.appliquer(cle, Ordre::Rendre, Some([prise[1], prise[0]]))?;
+        garde()
+    }
+
     /// Rendre n'est appelé qu'après retrait, drainage, invalidations, purge
     /// et rapprochement des prêts par l'autorité. Aucun droit ni cadre rendu ici.
     /// Le défaut, y compris une commande répétée, est irréversible pour ce port.
@@ -403,6 +425,120 @@ mod tests {
             assert!(p.mot(0xc0).is_none() && p.mot(0x1600).is_none());
         }
     }
+    #[test]
+    fn cycle_ferme_au_repos_et_cle_incorrecte() {
+        for intel in [false, true] {
+            for cle in [7, 8] {
+                let (mut b, t) = banc(intel);
+                let mut attendu = (b.pci, b.bar);
+                let port = unsafe { ouvrir(&raw mut *b, &t) }.unwrap();
+                let mut appels = 0;
+                let resultat = port.cycle_ferme(&cle, || {
+                    appels += 1;
+                    Some(())
+                });
+                assert_eq!(resultat.is_some(), cle == 7);
+                assert_eq!(
+                    appels,
+                    match (cle == 7, intel) {
+                        (false, _) => 2,
+                        (true, true) => 7,
+                        (true, false) => 8,
+                    }
+                );
+                if intel && cle == 7 {
+                    attendu.1[0xd8 / 4] = u32::MAX;
+                }
+                assert_eq!(b.pci, attendu.0);
+                assert!(b.bar == attendu.1);
+            }
+        }
+    }
+
+    // Trace RAM des bornes du véritable enchaînement. Après prise, rendre
+    // les écritures d'arrêt observables en armant des bits fictifs sur RAM
+    // seulement. Aucun effet de silicium ni événement IRQ n'est simulé.
+    #[test]
+    fn cycle_ferme_ordre_et_refus_a_chaque_borne() {
+        for intel in [false, true] {
+            let commandes: &[(usize, u32)] = if intel {
+                &[(0xd8, u32::MAX), (0x100, 2), (0x400, 2)]
+            } else {
+                &[(0x1604, 7), (0x15a0, 1 << 31), (0x1590, 32), (0x1480, 3)]
+            };
+            let fin = commandes.len() + 3;
+            // Une exécution jusqu'au bout puis un refus à chacune des bornes,
+            // y compris après Rendre, quand les registres semblent déjà rendus.
+            for refus in (0..=fin + 1).rev() {
+                let (mut b, t) = banc(intel);
+                let mut attendu = (b.pci, b.bar);
+                let ptr = &raw mut *b;
+                let port = unsafe { ouvrir(ptr, &t) }.unwrap();
+                let mut borne = 0;
+                let resultat = port.cycle_ferme(&7, || {
+                    assert!(borne <= fin && borne <= refus);
+                    // Même thread, entre deux opérations volatiles, sans
+                    // conserver de référence à la RAM pendant ces opérations.
+                    let ram = unsafe { &mut *ptr };
+                    if intel {
+                        attendu.1[0xf00 / 4] = if (2..fin).contains(&borne) {
+                            0x12340020
+                        } else {
+                            0x12340000
+                        };
+                    }
+                    if (3..fin).contains(&borne) {
+                        let (o, _) = commandes[borne - 3];
+                        attendu.1[o / 4] = if intel && o == 0xd8 { u32::MAX } else { 0 };
+                    }
+                    assert_eq!(ram.pci, attendu.0);
+                    assert!(ram.bar == attendu.1, "borne {borne}");
+                    if borne == 2 && refus != borne {
+                        for &(o, v) in commandes {
+                            if !intel || o != 0xd8 {
+                                ram.bar[o / 4] = v;
+                                attendu.1[o / 4] = v;
+                            }
+                        }
+                    }
+                    let admis = borne != refus;
+                    borne += 1;
+                    admis.then_some(())
+                });
+                assert_eq!(resultat.is_some(), refus > fin);
+                assert_eq!(borne, refus.min(fin) + 1);
+                assert_eq!(b.pci, attendu.0);
+                assert!(b.bar == attendu.1);
+            }
+        }
+    }
+
+    #[test]
+    fn cycle_ferme_sans_compensation_si_perte_locale() {
+        for intel in [false, true] {
+            let (mut b, t) = banc(intel);
+            let ptr = &raw mut *b;
+            let port = unsafe { ouvrir(ptr, &t) }.unwrap();
+            let mut appels = 0;
+            let resultat = port.cycle_ferme(&7, || {
+                appels += 1;
+                if appels == 3 {
+                    // Perturbation RAM après prise, avant la première commande.
+                    unsafe { (*ptr).pci[1] |= 4 };
+                }
+                Some(())
+            });
+            assert!(resultat.is_none());
+            assert_eq!(appels, 3);
+            assert_eq!(b.pci[1], 0x80100406);
+            assert_eq!(b.bar[0xd8 / 4], 0);
+            assert_eq!(
+                b.bar[0xf00 / 4],
+                if intel { 0x12340020 } else { 0x12340000 }
+            );
+        }
+    }
+
     #[test]
     fn indices_tgp_ne_valent_pas_remise_phy() {
         for (o, x) in [
