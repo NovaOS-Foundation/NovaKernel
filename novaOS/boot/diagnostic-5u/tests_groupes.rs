@@ -249,6 +249,67 @@ mod partage {
         }
     }
     #[test]
+    fn bases_et_attributions_independantes() {
+        let reg = |mots| p::RegistresBar { adresse: NIC, mots };
+        let regs = reg(&[0x8004, 0, 1, 0x100c, 64, 0]);
+        assert_eq!(
+            regs.bases().unwrap(),
+            [Some(0x8000), None, None, Some(0x4000001000), None, None]
+        );
+        for r in [
+            reg(&[4, 0]),
+            reg(&[0, 4]),
+            reg(&[6, 0]),
+            reg(&[0x8000, 0x8000]),
+            reg(&[u32::MAX, 0]),
+        ] {
+            assert!(r.bases().is_err());
+        }
+        let fs = [pci(NIC, 0x020000)];
+        let bar = page(0x8000);
+        let zones = [bar, page(0x4000001000)].map(|pci| p::Fenetre {
+            cpu: pci.debut,
+            pci,
+        });
+        let x = p::Exclusions::verifier(&zones, 48, bar).unwrap();
+        let [a, b] = zones.map(|z| p::AffectationBar {
+            adresse: NIC,
+            pci: z.pci,
+        });
+        let verifier = |liste: &[p::AffectationBar]| x.confronter(&fs, &[regs], liste, NIC, bar);
+        assert!(verifier(&[a, b]).is_ok());
+        for v in [
+            [b, a],
+            [a, a],
+            [a, p::AffectationBar { adresse: USB, ..b }],
+            [
+                a,
+                p::AffectationBar {
+                    pci: page(0x9000),
+                    ..b
+                },
+            ],
+            [
+                p::AffectationBar {
+                    pci: Plage {
+                        debut: bar.debut,
+                        octets: 2048,
+                    },
+                    ..a
+                },
+                b,
+            ],
+        ] {
+            assert!(verifier(&v).is_err());
+        }
+        assert!(verifier(&[a]).is_err());
+        assert!(
+            x.confronter(&fs, &[reg(&[0x8000, 0, 0, 0, 0, 0])], &[a, b], NIC, bar)
+                .is_err()
+        );
+        assert!(x.confronter(&fs, &[], &[a, b], NIC, bar).is_err());
+    }
+    #[test]
     fn unite_conservee_groupe_strict_voisin_rmrr_et_journal() {
         let mut fs = fonctions();
         fs[2].classe = 0x0c0330;
@@ -300,7 +361,25 @@ mod partage {
                 droits: Droits::LectureEcriture,
             },
         };
+        let registres: Vec<_> = fs
+            .iter()
+            .map(|f| p::RegistresBar {
+                adresse: f.adresse,
+                mots: if f.adresse == NIC {
+                    &[0x700000, 0, 0, 0, 0, 0]
+                } else if f.pont.is_some() {
+                    &[0; 2]
+                } else {
+                    &[0; 6]
+                },
+            })
+            .collect();
         let voisin = p::Patrimoine {
+            registres_bar: &registres,
+            barres: &[p::AffectationBar {
+                adresse: NIC,
+                pci: page(0x700000),
+            }],
             vue: v,
             voisins: &[m(3, Z)],
             decodages: &[p::Fenetre {
@@ -358,6 +437,18 @@ mod partage {
             perte: None,
             incident: &incident,
         };
+        // Une base hors inventaire, même chez un voisin, interdit la prise.
+        let mut autres = registres.clone();
+        autres[1].mots = &[0xfe010000, 0, 0, 0, 0, 0];
+        let mut a = neuf();
+        a.voisin.registres_bar = &autres;
+        let v = a.voisin;
+        assert_eq!(
+            inv.reprendre_protegee(&mut a, v, b, &lot, &ponts, false)
+                .err(),
+            Some(Issue::Refus)
+        );
+        assert!(!a.reserve);
         // Conflit avec la RAM, le voisin ou le service avant toute réservation.
         for cible in [0x600000, Z, l.rtaddr] {
             let mut zones = [

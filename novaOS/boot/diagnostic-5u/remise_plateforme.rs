@@ -452,7 +452,7 @@ fn aucune_ecriture_sur_heritage_ou_interruption() {
 /// producteur Live. Les observations du banc sont strictement synthétiques.
 pub mod partage {
     use super::*;
-    use crate::{Adresse, Inventaire, Mapping, Plage, PontIsole, Refus, Resultat};
+    use crate::{Adresse, Fonction, Inventaire, Mapping, Plage, PontIsole, Refus, Resultat};
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub enum Passage {
@@ -487,6 +487,8 @@ pub mod partage {
         pub vue: Vue<'a>,
         pub voisins: &'a [Mapping],
         pub protegees: &'a [Plage],
+        pub registres_bar: &'a [RegistresBar<'a>],
+        pub barres: &'a [AffectationBar],
         pub decodages: &'a [Fenetre], // fenêtres stables sous la même garde
         pub routes: &'a [(u16, u16, u8)], // SID, index, vecteur
         pub stockage: [u8; 32],
@@ -750,6 +752,124 @@ pub mod partage {
         }
     }
 
+    /// Les mots PCI suivent l'ordre des emplacements physiques. Un BAR 64 bits
+    /// en occupe deux. Les indices du producteur PI ne servent pas de numéros PCI.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct RegistresBar<'a> {
+        pub adresse: Adresse,
+        pub mots: &'a [u32],
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct AffectationBar {
+        pub adresse: Adresse,
+        pub pci: Plage,
+    }
+
+    impl RegistresBar<'_> {
+        /// Conserver aussi les bases affectées avec décodage temporairement coupé.
+        /// Un mot nul ne prouve pas l'absence de décodeur. L'inventaire des
+        /// ressources non affectées, alias, ROM et fenêtres fixes reste exigé.
+        pub fn bases(self) -> Resultat<[Option<u64>; 6]> {
+            if !matches!(self.mots.len(), 2 | 6) {
+                return Err(Refus::Portee);
+            }
+            let mut bases = [None; 6];
+            let mut i = 0;
+            while i < self.mots.len() {
+                let slot = i;
+                let bas = self.mots[i];
+                i += 1;
+                if bas == u32::MAX || bas & 3 == 3 {
+                    return Err(Refus::Portee);
+                }
+                if bas == 0 || bas & 1 != 0 {
+                    continue;
+                }
+                let mut a = u64::from(bas & !15);
+                match bas & 6 {
+                    0 => (),
+                    4 => {
+                        a |= u64::from(*self.mots.get(i).ok_or(Refus::Portee)?) << 32;
+                        i += 1;
+                    }
+                    _ => return Err(Refus::Portee),
+                }
+                if a == 0 || bases.contains(&Some(a)) {
+                    return Err(Refus::Ambigu);
+                }
+                bases[slot] = Some(a);
+            }
+            Ok(bases)
+        }
+    }
+
+    impl Exclusions<'_> {
+        /// Vérifier les deux inventaires sous la même garde. L'ordre des fonctions
+        /// est celui de l'inventaire déjà unique. Les attributions mémoire sont
+        /// triées par adresse de bus. Le rapprochement ne délivre aucun titre PI.
+        pub fn confronter(
+            &self,
+            fonctions: &[Fonction],
+            registres: &[RegistresBar<'_>],
+            barres: &[AffectationBar],
+            cible: Adresse,
+            bar0: Plage,
+        ) -> Resultat<()> {
+            if fonctions.len() != registres.len() {
+                return Err(Refus::Portee);
+            }
+            let mut precedent = None;
+            for a in barres {
+                let p = a.pci;
+                if p.octets < 16
+                    || !p.octets.is_power_of_two()
+                    || p.debut % p.octets != 0
+                    || precedent.is_some_and(|fin| fin >= p.debut)
+                {
+                    return Err(Refus::Plage);
+                }
+                let dernier = p.debut.checked_add(p.octets - 1).ok_or(Refus::Plage)?;
+                let i = self.zones.partition_point(|z| z.pci.debut <= p.debut);
+                if i == 0 || dernier > fin(self.zones[i - 1].pci, self.bits)? {
+                    return Err(Refus::Couverture);
+                }
+                precedent = Some(dernier);
+            }
+            let mut trouve = false;
+            let mut n = 0usize;
+            for (f, r) in fonctions.iter().zip(registres) {
+                if r.adresse != f.adresse || r.mots.len() != if f.pont.is_some() { 2 } else { 6 } {
+                    return Err(Refus::Portee);
+                }
+                for (i, base) in r.bases()?.into_iter().enumerate() {
+                    let Some(a) = base else { continue };
+                    let j = barres
+                        .binary_search_by_key(&a, |x| x.pci.debut)
+                        .map_err(|_| Refus::Couverture)?;
+                    let x = barres[j];
+                    if x.adresse != f.adresse {
+                        return Err(Refus::Permission);
+                    }
+                    if r.mots[i] & 6 == 0 && a + (x.pci.octets - 1) > u64::from(u32::MAX) {
+                        return Err(Refus::Plage);
+                    }
+                    if f.adresse == cible && i == 0 {
+                        if trouve || x.pci != bar0 {
+                            return Err(Refus::Ambigu);
+                        }
+                        trouve = true;
+                    }
+                    n = n.checked_add(1).ok_or(Refus::Limite)?;
+                }
+            }
+            if !trouve || n != barres.len() {
+                return Err(Refus::Couverture);
+            }
+            Ok(())
+        }
+    }
+
     #[cfg(test)]
     #[test]
     fn exclusions_avant_et_apres_traduction() {
@@ -862,6 +982,7 @@ pub mod partage {
                 return Err(Refus::Portee);
             }
             let exclusions = Exclusions::verifier(p.decodages, bits, b.bar)?;
+            exclusions.confronter(self.fonctions, p.registres_bar, p.barres, b.source, b.bar)?;
             if p.protegees
                 .iter()
                 .any(|&a| croise(a, b.bar, bits) != Ok(false))
