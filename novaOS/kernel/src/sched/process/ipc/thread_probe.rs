@@ -431,7 +431,14 @@ pub(crate) mod ethernet {
         }
     }
 
-    pub(in crate::sched::process) fn appel(
+    pub(in crate::sched::process) fn si_actif(
+        s: &mut Core, p: Pid, key: u64, addr: u64, size: u64,
+    ) -> Option<Res<u64>> {
+        s.ipc.bail.as_ref()?;
+        Some(appel(s, p, key, addr, size))
+    }
+
+    fn appel(
         s: &mut Core,
         p: Pid,
         key: u64,

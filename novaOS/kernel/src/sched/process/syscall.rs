@@ -262,12 +262,16 @@ fn device_page(key: u64, desc: u64, addr: u64) -> Result<u64, u64> {
 
 fn device(key: u64, addr: u64, size: u64) -> Result<u64, u64> {
     #[cfg(feature = "ethernet-bail-ram")]
-    if crate::boot::scenario() == b"ethernet-bail-ram" {
+    {
+        // La ligne Limine est déjà retirée lors des appels utilisateur.
+        // Seule la présence du bail privé sous le verrou du domaine sélectionne le banc.
         let _guard = Guard::new();
-        return with(|s| {
+        if let Some(r) = with(|s| {
             let pid = caller(s);
-            ipc::thread_probe::ethernet::appel(s, pid, key, addr, size)
-        });
+            ipc::thread_probe::ethernet::si_actif(s, pid, key, addr, size)
+        }) {
+            return r;
+        }
     }
     use crate::hardware::block;
     let pid = with(|s| caller(s));
