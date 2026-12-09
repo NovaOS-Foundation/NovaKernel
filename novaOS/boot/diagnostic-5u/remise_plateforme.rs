@@ -563,12 +563,14 @@ pub mod partage {
         lignes: alloc::vec::Vec<Intervalle>,
     }
     impl Chronique {
+        /// Au départ, la carte de sortie est inconnue. Refuser toute valeur
+        /// anticipée. Aucun intervalle n'est visible avant le relais complet.
         pub fn nouvelle(lien: Liaison, garde: [u8; 32]) -> Self {
             Self {
                 lien,
                 garde,
                 cle: None,
-                perdue: false,
+                perdue: lien.carte_finale != [0; 32],
                 lignes: alloc::vec::Vec::new(),
             }
         }
@@ -617,9 +619,7 @@ pub mod partage {
                     (RepriseEfi, Some(nouvelle))
                 }
                 (Some(PremierePage | RepriseEfi), Sortie { cle })
-                    if self.cle == Some(cle)
-                        && precedent?.carte == carte
-                        && carte == self.lien.carte_finale =>
+                    if self.cle == Some(cle) && precedent?.carte == carte =>
                 {
                     (SortieEfi, None)
                 }
@@ -631,7 +631,21 @@ pub mod partage {
                 }
                 _ => return None,
             };
-            self.lignes.try_reserve(1).ok()?;
+            if self.lignes.len() == self.lignes.capacity() {
+                // Croissance par petits blocs dans le quota logique existant.
+                let places = crate::BUDGET_DEFAUT / core::mem::size_of::<Intervalle>();
+                self.lignes
+                    .try_reserve_exact((places - self.lignes.len()).min(16))
+                    .ok()?;
+            }
+            if phase == SortieEfi {
+                // Sceller une seule fois le rattachement au démarrage. Garder
+                // intactes les cartes successives, mesures, bornes et phases.
+                self.lien.carte_finale = carte;
+                for x in &mut self.lignes {
+                    x.lien.carte_finale = carte
+                }
+            }
             self.lignes.push(Intervalle {
                 debut,
                 fin,

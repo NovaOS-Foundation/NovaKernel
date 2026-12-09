@@ -479,7 +479,7 @@ fn journal_efi_reprises_et_pertes_irreversibles() {
     };
     let l = Liaison {
         boot: [1; 32],
-        carte_finale: [4; 32],
+        carte_finale: [0; 32],
         generation: 3,
         titulaire: [2; 32],
         segment: 0,
@@ -495,7 +495,11 @@ fn journal_efi_reprises_et_pertes_irreversibles() {
             fin: n + 1,
             generation: 3,
             incidents: 0,
-            piece: [(4 * n + i as u64 + 1) as u8; 32],
+            piece: {
+                let mut p = [0; 32];
+                p[..8].copy_from_slice(&(4 * n + i as u64 + 1).to_le_bytes());
+                p
+            },
         })
     };
     let debut = || Chronique::nouvelle(l, [5; 32]);
@@ -513,6 +517,44 @@ fn journal_efi_reprises_et_pertes_irreversibles() {
     assert!(simple.lire(5).is_none());
     simple.perdre();
     assert!(simple.lire(4).is_none());
+    let mut annonce = Chronique::nouvelle(
+        Liaison {
+            carte_finale: [4; 32],
+            ..l
+        },
+        [5; 32],
+    );
+    assert!(
+        annonce
+            .ajouter(Initial { cle: 7 }, [4; 32], mesures(0))
+            .is_none()
+    );
+    let mut j = debut();
+    j.ajouter(Initial { cle: 7 }, [1; 32], mesures(0)).unwrap();
+    j.ajouter(
+        CleRefusee {
+            ancienne: 7,
+            nouvelle: 2,
+        },
+        [9; 32],
+        mesures(1),
+    )
+    .unwrap();
+    j.ajouter(Sortie { cle: 2 }, [9; 32], mesures(2)).unwrap();
+    assert!(j.lire(3).is_none());
+    j.ajouter(Relais, [9; 32], mesures(3)).unwrap();
+    j.ajouter(Controle, [9; 32], mesures(4)).unwrap();
+    let v = j.lire(5).unwrap();
+    assert!(v.iter().all(|x| x.lien.carte_finale == [9; 32]));
+    assert_eq!(v[0].carte, [1; 32]);
+    assert_eq!(v[0].pieces, mesures(0).map(|m| m.piece));
+    let limite = (crate::BUDGET_DEFAUT / core::mem::size_of_val(&v[0])) as u64;
+    for n in 5..limite {
+        j.ajouter(Controle, [9; 32], mesures(n)).unwrap()
+    }
+    assert!(j.lire(limite).is_some());
+    assert!(j.ajouter(Controle, [9; 32], mesures(limite)).is_none());
+    assert!(j.lire(limite).is_none());
     for faute in 0..15 {
         let mut j = debut();
         j.ajouter(Initial { cle: 7 }, [1; 32], mesures(0)).unwrap();
