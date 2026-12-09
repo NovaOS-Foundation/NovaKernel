@@ -487,6 +487,7 @@ pub mod partage {
         pub vue: Vue<'a>,
         pub voisins: &'a [Mapping],
         pub protegees: &'a [Plage],
+        pub decodages: &'a [Fenetre], // fenêtres stables sous la même garde
         pub routes: &'a [(u16, u16, u8)], // SID, index, vecteur
         pub stockage: [u8; 32],
         pub garde: [u8; 32], // identité des barrières et exclusion des autres écrivains
@@ -689,6 +690,138 @@ pub mod partage {
         }
     }
 
+    /// Fenêtre productrice en coordonnées PCI et base correspondante côté CPU.
+    /// La collecte doit couvrir les décodeurs, alias et changements sous garde.
+    /// Une liste seule ne démontre ni cette couverture ni le routage ACS.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct Fenetre {
+        pub pci: Plage,
+        pub cpu: u64,
+    }
+
+    /// Vue empruntée sans allocation, triée par base. Ce premier consommateur
+    /// n'admet que les fenêtres sans translation des deux configurations étudiées.
+    pub struct Exclusions<'a> {
+        zones: &'a [Fenetre],
+        bits: u8,
+    }
+
+    impl<'a> Exclusions<'a> {
+        pub fn verifier(zones: &'a [Fenetre], bits: u8, bar: Plage) -> Resultat<Self> {
+            if !(12..=64).contains(&bits) {
+                return Err(Refus::Plage);
+            }
+            let dernier = fin(bar, bits)?;
+            let mut couvert = false;
+            let mut precedent = None;
+            for z in zones {
+                let borne = fin(z.pci, bits)?;
+                if z.cpu != z.pci.debut || precedent.is_some_and(|p| p >= z.pci.debut) {
+                    return Err(Refus::Portee);
+                }
+                couvert |= z.cpu <= bar.debut && dernier <= borne;
+                precedent = Some(borne);
+            }
+            if !couvert {
+                return Err(Refus::Portee);
+            }
+            Ok(Self { zones, bits })
+        }
+
+        fn hors(&self, plage: Plage, bits: u8) -> Resultat<()> {
+            let dernier = fin(plage, bits)?;
+            // La dernière fenêtre dont la base précède la fin suffit,
+            // y compris si la traduction commence avant la fenêtre.
+            let i = self.zones.partition_point(|z| z.pci.debut <= dernier);
+            if i != 0 && fin(self.zones[i - 1].pci, self.bits)? >= plage.debut {
+                return Err(Refus::Permission);
+            }
+            Ok(())
+        }
+
+        /// Deux vérifications indépendantes. L'adresse émise sur le bus peut
+        /// rencontrer un décodeur avant même la marche des tables VT-d.
+        pub fn traduction(&self, bus: Plage, ram: Plage) -> Resultat<()> {
+            if bus.octets != ram.octets {
+                return Err(Refus::Plage);
+            }
+            self.hors(bus, 48)?;
+            self.hors(ram, self.bits)
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn exclusions_avant_et_apres_traduction() {
+        let p = |debut| Plage {
+            debut,
+            octets: 4096,
+        };
+        let z = |debut| Fenetre {
+            pci: p(debut),
+            cpu: debut,
+        };
+        let (a, b) = (z(0x700000), z(0x603c000000));
+        let zones = [a, b];
+        let x = Exclusions::verifier(&zones, 48, a.pci).unwrap();
+        assert_eq!(x.traduction(p(0x6ff000), p(0x701000)), Ok(()));
+        for v in zones {
+            assert_eq!(x.traduction(v.pci, p(4096)), Err(Refus::Permission));
+            assert_eq!(x.traduction(p(4096), v.pci), Err(Refus::Permission));
+            let traverse = Plage {
+                debut: v.cpu - 4096,
+                octets: 12288,
+            };
+            assert_eq!(
+                x.traduction(
+                    traverse,
+                    Plage {
+                        debut: 4096,
+                        ..traverse
+                    }
+                ),
+                Err(Refus::Permission)
+            );
+        }
+        for mauvais in [
+            &[][..],
+            &[b],
+            &[b, a],
+            &[a, a],
+            &[a, Fenetre { cpu: 4096, ..b }],
+            &[a, z(1 << 48)],
+            &[a, z(0x700001)],
+        ] {
+            assert!(Exclusions::verifier(mauvais, 48, a.pci).is_err());
+        }
+        assert!(x.traduction(p(1 << 48), p(4096)).is_err());
+        assert!(
+            x.traduction(
+                p(4096),
+                Plage {
+                    debut: 4096,
+                    octets: 8192
+                }
+            )
+            .is_err()
+        );
+        let dernier = z(u64::MAX - 4095);
+        let bord = [dernier];
+        let y = Exclusions::verifier(&bord, 64, dernier.pci).unwrap();
+        assert_eq!(y.traduction(p(4096), dernier.pci), Err(Refus::Permission));
+        assert!(
+            Exclusions::verifier(
+                &bord,
+                64,
+                Plage {
+                    debut: dernier.cpu,
+                    octets: 8192
+                }
+            )
+            .is_err()
+        );
+    }
+
     impl Inventaire<'_> {
         fn partage(
             &self,
@@ -728,7 +861,7 @@ pub mod partage {
             {
                 return Err(Refus::Portee);
             }
-            fin(b.bar, bits)?;
+            let exclusions = Exclusions::verifier(p.decodages, bits, b.bar)?;
             if p.protegees
                 .iter()
                 .any(|&a| croise(a, b.bar, bits) != Ok(false))
@@ -840,6 +973,7 @@ pub mod partage {
                     octets: 4096,
                 };
                 fin(z, bits)?;
+                exclusions.hors(z, bits)?;
                 if pages[..i].contains(&addr)
                     || self.unites.contains(&addr)
                     || !p
@@ -859,7 +993,7 @@ pub mod partage {
                 if croise(r, b.bar, bits)? {
                     return Err(Refus::Permission);
                 }
-                fin(iova(m), 48)?;
+                exclusions.traduction(iova(m), r)?;
                 // Quatre niveaux et une page par entrée du bail Ethernet.
                 if i >= p.voisins.len() && r.octets != 4096 {
                     return Err(Refus::Plage);

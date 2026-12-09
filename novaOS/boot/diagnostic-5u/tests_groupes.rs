@@ -184,6 +184,7 @@ mod partage {
         lot: &'a [Mapping],
         j: Vec<p::Intervalle>,
         borne: Cell<usize>,
+        perdre_fenetres: Option<usize>,
         figer: Option<usize>,
         sid: Vec<u16>,
         etapes: usize,
@@ -226,7 +227,14 @@ mod partage {
                 self.borne.set(n + 1)
             }
             Some(p::Observation {
-                patrimoine: self.voisin,
+                patrimoine: if self.perdre_fenetres == Some(n) {
+                    p::Patrimoine {
+                        decodages: &[],
+                        ..self.voisin
+                    }
+                } else {
+                    self.voisin
+                },
                 bail: self.b,
                 lot: self.lot,
                 intervalles: self.j.get(..n)?,
@@ -295,6 +303,10 @@ mod partage {
         let voisin = p::Patrimoine {
             vue: v,
             voisins: &[m(3, Z)],
+            decodages: &[p::Fenetre {
+                pci: page(0x700000),
+                cpu: 0x700000,
+            }],
             protegees: &[Plage {
                 debut: l.rtaddr,
                 octets: 16384,
@@ -323,6 +335,7 @@ mod partage {
             b,
             lot: &lot,
             borne: Cell::new(5),
+            perdre_fenetres: None,
             figer: None,
             j: [PremierePage, RepriseEfi, SortieEfi, Recouvrement, Noyau]
                 .into_iter()
@@ -345,6 +358,54 @@ mod partage {
             perte: None,
             incident: &incident,
         };
+        // Conflit avec la RAM, le voisin ou le service avant toute réservation.
+        for cible in [0x600000, Z, l.rtaddr] {
+            let mut zones = [
+                voisin.decodages[0],
+                p::Fenetre {
+                    pci: page(cible),
+                    cpu: cible,
+                },
+            ];
+            zones.sort_unstable_by_key(|z| z.cpu);
+            let mut a = neuf();
+            a.voisin.decodages = &zones;
+            let v = a.voisin;
+            assert_eq!(
+                inv.reprendre_protegee(&mut a, v, b, &lot, &ponts, false)
+                    .err(),
+                Some(Issue::Refus)
+            );
+            assert!(!a.reserve && a.etapes == 0);
+        }
+        // Collision sur le bus uniquement. La destination RAM reste valide.
+        let mut bus_seul = lot;
+        bus_seul[0].traduction.iova = b.bar.debut;
+        let mut a = neuf();
+        a.lot = &bus_seul;
+        assert_eq!(
+            inv.reprendre_protegee(&mut a, voisin, b, &bus_seul, &ponts, false)
+                .err(),
+            Some(Issue::Refus)
+        );
+        assert!(!a.reserve && a.etapes == 0);
+        let mut a = neuf();
+        a.voisin.decodages = &[];
+        assert_eq!(
+            inv.reprendre_protegee(&mut a, voisin, b, &lot, &ponts, false)
+                .err(),
+            Some(Issue::Refus)
+        );
+        assert!(!a.reserve);
+        // Perte de la carte des décodeurs après la réservation.
+        let mut a = neuf();
+        a.perdre_fenetres = Some(9);
+        assert_eq!(
+            inv.reprendre_protegee(&mut a, voisin, b, &lot, &ponts, false)
+                .err(),
+            Some(Issue::Quarantaine)
+        );
+        assert!(a.reserve && a.isole);
         // Même préfixe correct, mais l'horloge ne progresse plus.
         for n in [5, 9] {
             let mut a = neuf();
