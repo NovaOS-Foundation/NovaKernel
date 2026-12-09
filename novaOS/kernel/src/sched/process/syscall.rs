@@ -156,7 +156,7 @@ pub(crate) fn call(id: u64, args: [u64; 3], pc: u64, sp: u64, level: &'static st
         IPC_PUT | IPC_TAKE => ipc::transfer(id, a, b, c),
         IPC_CREATE..=IPC_BOOTSTRAP => ipc::call(id, args),
         crate::hardware::block::wire::PAGE_PORTAL => device_page(a, b, c),
-        crate::hardware::block::PORTAL => device(a, b, c),
+        crate::hardware::block::PORTAL => portail(a, b, c),
         HEAP_RESIZE if c == 0 => with(|s| {
             let pid = caller(s);
             let space = s.processes.get_mut(pid).space.as_mut().unwrap();
@@ -260,7 +260,7 @@ fn device_page(key: u64, desc: u64, addr: u64) -> Result<u64, u64> {
     Ok(4096)
 }
 
-fn device_materiel(key: u64, addr: u64, size: u64) -> Result<u64, u64> {
+fn device(key: u64, addr: u64, size: u64) -> Result<u64, u64> {
     use crate::hardware::block;
     let pid = with(|s| caller(s));
     #[cfg(all(target_arch="x86_64",feature="vtd-natif-q35"))]
@@ -580,10 +580,10 @@ fn console_io(port: u64, address: u64, len: u64) -> Result<u64, u64> {
 // La variante de laboratoire ajoute uniquement un destinataire privé.
 // Hors campagne, conserver la résolution du portail matériel existant.
 #[cfg(not(feature = "ethernet-bail-ram"))]
-use self::device_materiel as device;
+use self::device as portail;
 
 #[cfg(feature = "ethernet-bail-ram")]
-fn device(key: u64, addr: u64, size: u64) -> Result<u64, u64> {
+fn portail(key: u64, addr: u64, size: u64) -> Result<u64, u64> {
     {
         // La ligne Limine est déjà retirée lors des appels utilisateur.
         // Seule la présence du bail privé sous le verrou du domaine sélectionne le banc.
@@ -595,5 +595,5 @@ fn device(key: u64, addr: u64, size: u64) -> Result<u64, u64> {
             return r;
         }
     }
-    device_materiel(key, addr, size)
+    device(key, addr, size)
 }
