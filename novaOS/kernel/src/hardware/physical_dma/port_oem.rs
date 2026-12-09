@@ -303,6 +303,208 @@ pub fn transition_initiale<K: Eq>(p: &Port<K>) -> Option<([u32; 2], usize)> {
     }
 }
 
+/// Fin d'un bail déjà pris. Aucun constructeur de titre, aucune entrée Live.
+/// Les méthodes sont celles du gestionnaire privilégié sous exclusion continue.
+/// Elles doivent vérifier les effets achevés, refuser tout délai ou doute et
+/// conserver les réservations dans le registre durable (y compris sur abandon).
+/// Une réponse du client ne peut qu'opposer un veto.
+#[allow(dead_code)]
+pub(crate) mod retrait {
+    use super::super::suivi_irq::Suivi;
+    use super::{Etat, Mac, Ordre, Port};
+
+    pub(crate) trait Autorite<K> {
+        // Titre unique non copiable, sans libération implicite. La table reste
+        // propriétaire des allocations même si le titre est perdu.
+        type Lot;
+        // Même fonction, incarnation, domaine, pages et voisins à chaque borne.
+        // Après restitution, ce contrôle ne doit pas nécessiter le PHY.
+        fn garde(
+            &self,
+            cle: &K,
+            lot: &Self::Lot,
+            pci: (u32, u32),
+            bar: (u64, usize),
+        ) -> Option<()>;
+        // Fermer aussi les délégations CPU et attendre leurs utilisateurs.
+        fn revoquer(&mut self, cle: &K) -> Option<()>;
+        // Même compteur pour toute l'incarnation. Aucun recyclage du compteur.
+        fn irq(&self) -> &Suivi;
+        fn masquer_irq(&mut self, cle: &K) -> Option<()>;
+        // Barrière après chaque commande du port. Sur RAM seulement, le
+        // modèle reproduit ici l'effet IMC sur IMS.
+        fn apres_ordre(&mut self, cle: &K, indice: usize) -> Option<()>;
+        // Inclut les écritures postées et prêts. Le repos du MAC ne suffit pas.
+        fn drainer(&mut self, cle: &K) -> Option<()>;
+        fn purger_irq(&mut self, cle: &K) -> Option<()>;
+        // Retirer les traductions, attendre les invalidations DMA et IRQ.
+        fn invalider_irq(&mut self, cle: &K) -> Option<()>;
+        fn invalider_dma(&mut self, cle: &K) -> Option<()>;
+        // Deux observations par famille et rapprochement des prêts du gestionnaire.
+        type Constat: Eq;
+        fn corroborer(&self, cle: &K) -> Option<Self::Constat>;
+        // Établir la fin de toute production jusque dans les files et les
+        // gestionnaires concurrents. Tenir cette exclusion jusqu'au transfert
+        // du lot. Aucun échantillonnage final ne remplace cette obligation.
+        fn fermer_sources(&mut self, cle: &K) -> Option<()>;
+        // Après restitution locale, sans reprendre la main sur le PHY.
+        fn confirme_scellement(&self, cle: &K, avant: &Self::Constat) -> Option<()>;
+        // Interdire toute nouvelle utilisation dans la table, même si les
+        // délégations antérieures n'ont pas toutes pu être retirées. Conserver
+        // aussi les dépendances des mappings et la garde. Aucun accès matériel.
+        fn isoler(&mut self, cle: &K);
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) enum Refus {
+        Perime,
+        Quarantaine,
+        DejaRendu,
+    }
+
+    /// Le propriétaire conserve cette entrée dans sa table. Seul Ok transfère
+    /// les réservations. Un jeton périmé ne peut pas fermer le bail courant.
+    #[must_use]
+    pub(crate) struct Retenue<'a, K, R: Autorite<K>> {
+        port: Port<'a, K>,
+        regie: R,
+        lot: Option<R::Lot>,
+        bloque: bool,
+    }
+
+    impl<K, R: Autorite<K>> Drop for Retenue<'_, K, R> {
+        fn drop(&mut self) {
+            // Si le gestionnaire abandonne un bail ouvert, verrouiller son
+            // entrée. Le titre n'a pas de destructeur pouvant libérer les
+            // réservations, qui restent inscrites dans le registre externe.
+            if self.lot.is_some() && !self.bloque {
+                self.regie.irq().bloquer();
+                self.regie.isoler(&self.port.cle);
+            }
+        }
+    }
+
+    impl<'a, K: Eq, R: Autorite<K>> Retenue<'a, K, R> {
+        /// La clé n'est jamais recyclée. Sous exclusion continue, le
+        /// gestionnaire transfère le port déjà pris et le titre unique du lot.
+        /// Les pages et droits sont épinglés indépendamment dans sa table.
+        pub(crate) fn lier(port: Port<'a, K>, regie: R, lot: R::Lot) -> Self {
+            const {
+                assert!(!core::mem::needs_drop::<R::Lot>());
+            }
+            Self {
+                port,
+                regie,
+                lot: Some(lot),
+                bloque: false,
+            }
+        }
+
+        /// Veto supplémentaire pour toute utilisation sous le même verrou.
+        /// Aucun résultat ne dispense de contrôler les droits et la garde.
+        pub(crate) fn interdit(&mut self, cle: &K) -> bool {
+            if *cle != self.port.cle || self.bloque {
+                return true;
+            }
+            let Some(lot) = self.lot.as_ref() else {
+                return true;
+            };
+            if self.port.etat != Etat::Pris(0)
+                || !self.regie.irq().ouvert()
+                || borne(&self.port, &self.regie, cle, lot).is_none()
+            {
+                self.isoler();
+                return true;
+            }
+            false
+        }
+
+        fn isoler(&mut self) {
+            self.bloque = true;
+            self.port.etat = Etat::Quarantaine;
+            self.regie.irq().bloquer();
+            self.regie.isoler(&self.port.cle);
+        }
+
+        pub(crate) fn en_quarantaine(&self) -> bool {
+            self.bloque && self.lot.is_some()
+        }
+
+        pub(crate) fn retirer(&mut self, cle: &K) -> Result<R::Lot, Refus> {
+            if *cle != self.port.cle {
+                return Err(Refus::Perime);
+            }
+            let lot = self.lot.as_ref().ok_or(Refus::DejaRendu)?;
+            if self.bloque {
+                return Err(Refus::Quarantaine);
+            }
+            self.bloque = true;
+            if terminer(&mut self.port, cle, &mut self.regie, lot).is_none() {
+                self.isoler();
+                return Err(Refus::Quarantaine);
+            }
+            self.lot.take().ok_or(Refus::Quarantaine)
+        }
+    }
+
+    fn borne<K, R: Autorite<K>>(p: &Port<'_, K>, r: &R, cle: &K, lot: &R::Lot) -> Option<()> {
+        (!r.irq().incident()).then_some(())?;
+        r.garde(cle, lot, (p.id, p.cr), (p.bus, p.taille))?;
+        (!r.irq().incident()).then_some(())
+    }
+
+    fn terminer<K: Eq, R: Autorite<K>>(
+        p: &mut Port<'_, K>,
+        cle: &K,
+        r: &mut R,
+        lot: &R::Lot,
+    ) -> Option<()> {
+        borne(p, r, cle, lot)?;
+        if p.etat != Etat::Pris(0) || !r.irq().ouvert() {
+            return None;
+        }
+        r.revoquer(cle)?;
+        borne(p, r, cle, lot)?;
+        r.masquer_irq(cle)?;
+        r.irq().geler().then_some(())?;
+        let (nombre, acquis) = match p.mac {
+            Mac::Tgp => (3, p.initial | 32),
+            Mac::Alx => (4, p.initial), // INTx reste masqué, y compris au retour.
+        };
+        for i in 0..nombre {
+            borne(p, r, cle, lot)?;
+            p.appliquer(cle, Ordre::Arreter(i), None)?;
+            borne(p, r, cle, lot)?;
+            r.apres_ordre(cle, i)?;
+        }
+        borne(p, r, cle, lot)?;
+        p.detention()?;
+        p.repos()?;
+        r.drainer(cle)?;
+        borne(p, r, cle, lot)?;
+        r.purger_irq(cle)?;
+        borne(p, r, cle, lot)?;
+        r.invalider_irq(cle)?;
+        borne(p, r, cle, lot)?;
+        r.invalider_dma(cle)?;
+        borne(p, r, cle, lot)?;
+        let avant = r.corroborer(cle)?;
+        borne(p, r, cle, lot)?;
+        r.fermer_sources(cle)?;
+        borne(p, r, cle, lot)?;
+        r.irq().sceller().then_some(())?;
+        borne(p, r, cle, lot)?;
+        r.confirme_scellement(cle, &avant)?;
+        borne(p, r, cle, lot)?;
+        (r.corroborer(cle)? == avant).then_some(())?;
+        borne(p, r, cle, lot)?;
+        p.appliquer(cle, Ordre::Rendre, Some([acquis, p.initial]))?;
+        borne(p, r, cle, lot)?;
+        r.confirme_scellement(cle, &avant)?;
+        borne(p, r, cle, lot)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
