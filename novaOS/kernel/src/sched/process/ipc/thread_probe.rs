@@ -329,6 +329,7 @@ pub(crate) mod ethernet {
         Soumis,
         Livre,
         Arret,
+        ArretIncomplet,
         Ferme,
         Incertain,
     }
@@ -343,6 +344,8 @@ pub(crate) mod ethernet {
         etape: u8,
         horloge: u64,
         en_vol: u8,
+        // Registre Command du modèle privé. Aucune opération ne peut lever le masque.
+        commande_ram: u16,
         cadre: KernelFrame,
         phase: Phase,
         mort: bool,
@@ -485,6 +488,9 @@ pub(crate) mod ethernet {
             if w[1..8] != [0; 7] || w[8..16] != self.generation.to_le_bytes() {
                 return Err(REFUSED);
             }
+            if self.commande_ram & (1 << 10) == 0 {
+                return Err(REFUSED);
+            }
             match (self.phase, w[0]) {
                 (Phase::Libre, 4..=6) => return self.preparer(w),
                 (Phase::Libre, 7) if self.etape == 9 => {
@@ -570,6 +576,11 @@ pub(crate) mod ethernet {
                     }
                     self.en_vol = self.en_vol.checked_sub(2).ok_or(REFUSED)?;
                     self.phase = Phase::Livre;
+                }
+                (Phase::Soumis, 8) if !self.intel && self.cas == 3 && self.horloge == 12 => {
+                    // L'arrêt reste possible. Aucun crédit ni preuve de repos.
+                    self.moteurs(w, false)?;
+                    self.phase = Phase::ArretIncomplet;
                 }
                 (Phase::Livre, 8) => {
                     self.moteurs(w, false)?;
@@ -748,6 +759,7 @@ pub(crate) mod ethernet {
                             etape: 0,
                             horloge: 10,
                             en_vol: 0,
+                            commande_ram: 1 << 10,
                             cadre,
                             phase: Phase::Libre,
                             mort: false,
@@ -770,6 +782,7 @@ pub(crate) mod ethernet {
                 assert_eq!(client.join(), Outcome::Exit(0));
                 with(|s| {
                     let mut b = s.ipc.bail.take().unwrap();
+                    assert_eq!(b.commande_ram, 1 << 10);
                     assert_eq!(b.etape, 10);
                     assert_eq!(
                         b.en_vol,
@@ -801,8 +814,8 @@ pub(crate) mod ethernet {
                     }
                     assert_eq!(s.ipc.retenus.iter().flatten().count(), retenus);
                     hal::log(format_args!(
-                        "BAIL fin generation={generation} tiers=refuse mort=revoquee rappel={} retenus={retenus} issue={issue:?}",
-                        b.rappel
+                        "BAIL fin generation={generation} tiers=refuse mort=revoquee rappel={} retenus={retenus} en_vol={} issue={issue:?}",
+                        b.rappel, b.en_vol
                     ));
                 });
                 ancienne = cle;

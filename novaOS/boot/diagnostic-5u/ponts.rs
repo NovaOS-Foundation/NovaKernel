@@ -150,6 +150,8 @@ pub mod trajets {
         revision: u8,
         buses: (u8, u8),
         commande: u16,
+        // Une absence de relevé à 3c ne signifie pas ISA/VGA désactivés.
+        heritage: Option<u16>,
         memoire: [Option<Plage>; 2],
         disposition: Disposition,
         acs: Option<(u16, u16)>,
@@ -223,13 +225,19 @@ pub mod trajets {
         /// Observation élémentaire, jamais une décision globale. Aucun bit
         /// absent ne devient une propriété fixe présumée du complexe racine.
         pub fn controle(self, flux: Flux) -> Option<bool> {
-            let (cap, ctl) = self.acs?;
             let masque = match flux {
                 Flux::Requete => 4,
                 Flux::Completion => 8,
                 Flux::Traduit => 2,
             };
+            self.bit(masque)
+        }
+        fn bit(self, masque: u16) -> Option<bool> {
+            let (cap, ctl) = self.acs?;
             (cap & masque != 0).then_some(ctl & masque != 0)
+        }
+        pub fn heritage(self) -> Option<u16> {
+            self.heritage
         }
         pub fn chaine(self) -> (u16, bool, bool, Option<u16>) {
             (self.nombre, self.retour, self.opaque, self.position)
@@ -237,6 +245,10 @@ pub mod trajets {
         /// Deux lectures cohérentes d'un instantané sous garde externe.
         /// L'égalité des mots n'établit aucune continuité entre les lectures.
         pub fn lire(a: Adresse, mut mot: impl FnMut(usize) -> Option<u32>) -> Resultat<Self> {
+            let controle_pont = mot(0x3c);
+            if controle_pont == Some(u32::MAX) {
+                return Err(Refus::Couverture);
+            }
             let mut journal = Vec::new();
             let mut r = |n: usize| -> Resultat<u32> {
                 let v = mot(n).ok_or(Refus::Couverture)?;
@@ -314,6 +326,7 @@ pub mod trajets {
                 revision,
                 buses,
                 commande: commande as u16,
+                heritage: controle_pont.map(|x| (x >> 16) as u16),
                 memoire,
                 disposition,
                 acs: None,
@@ -418,7 +431,7 @@ pub mod trajets {
                 l.retour |= suivant != 0 && suivant < p;
                 p = suivant;
             }
-            if journal.into_iter().any(|(i, v)| mot(i) != Some(v)) {
+            if journal.into_iter().any(|(i, v)| mot(i) != Some(v)) || mot(0x3c) != controle_pont {
                 return Err(Refus::Continuite);
             }
             Ok(l)
@@ -506,6 +519,15 @@ pub mod trajets {
                 sortie: self.parent(d)?,
             })
         }
+        /// L'absence de titulaire exclut toute décision de réemploi, même
+        /// si chaque plage PI a une sortie ordinaire unique.
+        pub fn attribuer(&self, s: Adresse, d: Adresse) -> Resultat<(Adresse, Adresse)> {
+            let t = self.trajet(s, d)?;
+            Ok((
+                t.titulaire_source.ok_or(Refus::Alias)?,
+                t.titulaire_destination.ok_or(Refus::Alias)?,
+            ))
+        }
         /// Décodage mémoire ordinaire descendant seulement. Un résultat
         /// négatif ne couvre ni un alias, ni le complexe racine, ni une IRQ.
         pub fn decodeur(&self, z: Plage) -> Resultat<Option<Adresse>> {
@@ -540,10 +562,22 @@ pub mod trajets {
         Inactive,
         Active,
     }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct AllerRetour {
+        pub aller: Trajet,
+        pub requete: Portee,
+        pub traduit: Portee,
+        pub retour: Portee,
+        pub validation: [Portee; 2],
+        pub amont: [Portee; 2],
+    }
     impl Carte<'_> {
-        pub fn redirection(&self, s: Adresse, d: Adresse, flux: Flux) -> Resultat<Portee> {
-            let trajet = self.trajet(s, d)?;
-            let Some(a) = trajet.entree else {
+        fn local(
+            &self,
+            port: Option<Adresse>,
+            f: impl FnOnce(Lecture) -> Option<bool>,
+        ) -> Resultat<Portee> {
+            let Some(a) = port else {
                 return Ok(Portee::Racine);
             };
             let p = self
@@ -551,10 +585,33 @@ pub mod trajets {
                 .iter()
                 .find(|p| p.adresse == a)
                 .ok_or(Refus::Couverture)?;
-            Ok(match p.controle(flux) {
+            Ok(match f(*p) {
                 None => Portee::Inconnue,
                 Some(false) => Portee::Inactive,
                 Some(true) => Portee::Active,
+            })
+        }
+        pub fn redirection(&self, s: Adresse, d: Adresse, flux: Flux) -> Resultat<Portee> {
+            self.local(self.trajet(s, d)?.entree, |p| p.controle(flux))
+        }
+        /// Lecture non postée s -> d. La complétion est émise par d.
+        /// Ne jamais utiliser CR du demandeur comme preuve de son retour.
+        /// UF est relevé sans présumer si la racine exige cette fonction.
+        pub fn lecture_non_postee(&self, s: Adresse, d: Adresse) -> Resultat<AllerRetour> {
+            let t = self.trajet(s, d)?;
+            Ok(AllerRetour {
+                aller: t,
+                requete: self.redirection(s, d, Flux::Requete)?,
+                traduit: self.redirection(s, d, Flux::Traduit)?,
+                retour: self.redirection(d, s, Flux::Completion)?,
+                validation: [
+                    self.local(t.entree, |p| p.bit(1))?,
+                    self.local(t.sortie, |p| p.bit(1))?,
+                ],
+                amont: [
+                    self.local(t.entree, |p| p.bit(16))?,
+                    self.local(t.sortie, |p| p.bit(16))?,
+                ],
             })
         }
         /// Preuve spatiale bornée à un décodeur mémoire de pont descendant.
@@ -645,7 +702,8 @@ pub mod trajets {
             for port in self.ports {
                 // Seule la fabrique RAM possède cette sémantique fermée.
                 // Même des bits ACS identiques sur du silicium ne suffisent pas.
-                if port.disposition != Disposition::Banc
+                if port.heritage.is_none_or(|x| x & 0x5c != 0)
+                    || port.disposition != Disposition::Banc
                     || port.opaque
                     || port.nombre != 1
                     || port.acs != Some((0, 0))
@@ -668,7 +726,7 @@ pub mod trajets {
                     .iter()
                     .find(|c| c.sid == a.rid)
                     .ok_or(Refus::Couverture)?;
-                if Some(e.titulaire) != f.titulaire
+                if carte.attribuer(a, b.source)? != (e.titulaire, b.source)
                     || e.titulaire.rid != c.alias
                     || e.domaine != c.domaine
                     || e.port != carte.parent(a)?

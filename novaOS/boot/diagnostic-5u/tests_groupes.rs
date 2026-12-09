@@ -568,6 +568,12 @@ mod partage {
                         .unwrap(),
                 ];
             refus!(CommutateurRam { ports: &autre, ..r });
+            for legacy in [None, Some(8 << 16), Some(1 << 22)] {
+                let ports = [
+                    Lecture::lire(PONT, |i| if i == 0x3c { legacy } else { pci_ram(i) }).unwrap(),
+                ];
+                refus!(CommutateurRam { ports: &ports, ..r });
+            }
             let mut gpu = fs.clone();
             gpu[2].classe = 0x030000;
             let mut a = neuf();
@@ -901,6 +907,7 @@ fn pci_ram(i: usize) -> Option<u32> {
     match i {
         4 => Some((1 << 20) | 2),
         32 | 36 => Some(0xfff0),
+        0x3c => Some(0),
         0x104 => Some(0),
         _ => acs_pont(i),
     }
@@ -986,6 +993,23 @@ fn deux_sens_alias_et_limites_decodeur() {
         debut: 0x700000,
         octets: 0x100000,
     };
+    let actif = [Lecture::lire(PONT, |i| {
+        if i == 0x104 {
+            Some(0x0008000f)
+        } else {
+            pci_ram(i)
+        }
+    })
+    .unwrap()];
+    let asym = Carte::verifier(&fs, &actif).unwrap();
+    let sens = asym.lecture_non_postee(NIC, ALIAS).unwrap();
+    assert_eq!(sens.requete, Portee::Racine);
+    assert_eq!(sens.retour, Portee::Active);
+    assert_eq!(sens.amont, [Portee::Racine, Portee::Inconnue]);
+    let inverse = asym.lecture_non_postee(ALIAS, NIC).unwrap();
+    assert_eq!(inverse.requete, Portee::Inactive);
+    assert_eq!(inverse.retour, Portee::Racine);
+    assert_eq!(asym.attribuer(ALIAS, NIC), Ok((USB, NIC)));
     let t = carte.vers_affectation(NIC, ALIAS, z).unwrap();
     assert_eq!(
         (t.entree, t.sortie, t.titulaire_destination),
