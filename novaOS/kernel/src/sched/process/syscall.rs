@@ -260,19 +260,7 @@ fn device_page(key: u64, desc: u64, addr: u64) -> Result<u64, u64> {
     Ok(4096)
 }
 
-fn device(key: u64, addr: u64, size: u64) -> Result<u64, u64> {
-    #[cfg(feature = "ethernet-bail-ram")]
-    {
-        // La ligne Limine est déjà retirée lors des appels utilisateur.
-        // Seule la présence du bail privé sous le verrou du domaine sélectionne le banc.
-        let _guard = Guard::new();
-        if let Some(r) = with(|s| {
-            let pid = caller(s);
-            ipc::thread_probe::ethernet::si_actif(s, pid, key, addr, size)
-        }) {
-            return r;
-        }
-    }
+fn device_materiel(key: u64, addr: u64, size: u64) -> Result<u64, u64> {
     use crate::hardware::block;
     let pid = with(|s| caller(s));
     #[cfg(all(target_arch="x86_64",feature="vtd-natif-q35"))]
@@ -587,4 +575,25 @@ fn console_io(port: u64, address: u64, len: u64) -> Result<u64, u64> {
     }
     LINE_OPEN.store(!text.ends_with('\n'), Ordering::Relaxed);
     Ok(len)
+}
+
+// La variante de laboratoire ajoute uniquement un destinataire privé.
+// Hors campagne, conserver la résolution du portail matériel existant.
+#[cfg(not(feature = "ethernet-bail-ram"))]
+use self::device_materiel as device;
+
+#[cfg(feature = "ethernet-bail-ram")]
+fn device(key: u64, addr: u64, size: u64) -> Result<u64, u64> {
+    {
+        // La ligne Limine est déjà retirée lors des appels utilisateur.
+        // Seule la présence du bail privé sous le verrou du domaine sélectionne le banc.
+        let _guard = Guard::new();
+        if let Some(r) = with(|s| {
+            let pid = caller(s);
+            ipc::thread_probe::ethernet::si_actif(s, pid, key, addr, size)
+        }) {
+            return r;
+        }
+    }
+    device_materiel(key, addr, size)
 }
