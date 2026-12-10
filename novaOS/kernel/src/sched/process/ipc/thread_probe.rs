@@ -1702,7 +1702,7 @@ pub(crate) mod ethernet {
                 if g >= 14 && !force { 2 } else { 1 }
             );
             hal::log(format_args!(
-                "NET4 pression g={g} tx=8 rx=255 retour=0 ipc=delai_repris fifo=8_plein_reprise"
+                "NET4 pression g={g} boot_inconnu=refuse tx=8 rx=255 retour=0 ipc=delai_repris fifo=8_plein_reprise"
             ));
             if g >= 14 && !force {
                 hal::log(format_args!(
@@ -1712,9 +1712,23 @@ pub(crate) mod ethernet {
             }
         }
         if force {
-            // Le pilote est encore vivant, arrêté de l'extérieur à la
-            // barrière, sans acquittement de sortie ni retrait volontaire.
+            let canal = word(pilote_id, 6, None);
+            let attend = |s: &Core| {
+                let ep = s.ipc.lookup(pilote_id, canal, RECEIVE).unwrap().endpoint;
+                s.ipc.waits.ids().any(|i| {
+                    let w = s.ipc.waits.get(i);
+                    w.pid == pilote_id
+                        && w.ep == ep
+                        && w.done.is_none()
+                        && matches!(w.op, Operation::Receive { .. })
+                })
+            };
+            until(|| with(|s| attend(s)));
+            word(station.0, 12, Some(2 * g));
+            until(|| word(station.0, 13, None) == 2 * g);
+            // Vérifier encore sous la même exclusion que l'arrêt imposé.
             with(|s| {
+                assert!(attend(s));
                 let b = s.ipc.bail.as_ref().unwrap();
                 assert!(
                     !b.mort
@@ -1745,7 +1759,7 @@ pub(crate) mod ethernet {
             word(station.0, 12, Some(g));
             until(|| word(station.0, 13, None) == g);
             hal::log(format_args!(
-                "NET4 arret g={g} pid={} impose=125 avant={} apres=incertain station=active",
+                "NET4 arret g={g} pid={} attente=rx impose=125 avant={} apres=incertain station=avant_apres",
                 pilote_id.number,
                 if g < 14 { "scelle" } else { "ouvert" }
             ));
