@@ -1591,12 +1591,34 @@ pub mod partage {
         }
         #[must_use]
         pub struct Remise<'a> {
+            cartes: alloc::vec::Vec<(u64, Empreinte)>,
             portee: Portee,
             journal: Chronique,
             avant: Patrimoine<'a>,
             lot: &'a [Mapping],
             ponts: &'a [PontIsole],
             x2: bool,
+        }
+        impl<'a> Remise<'a> {
+            /// Recouper avec le journal du transport EFI avant consommation.
+            /// Chaque ligne porte clé, empreinte brute et succès de la sortie.
+            /// Une seule notification finale est exigée par ce profil de banc.
+            /// Une divergence consomme la pièce, sans libérer le gel.
+            pub fn recouper_sorties(
+                self,
+                appels: &[(u64, [u8; 32], bool)],
+                notifications: usize,
+            ) -> Option<Self> {
+                if notifications != 1 || appels.is_empty() || appels.len() != self.cartes.len() {
+                    return None;
+                }
+                for (i, &(cle, carte, succes)) in appels.iter().enumerate() {
+                    if self.cartes[i] != (cle, carte) || succes != (i + 1 == appels.len()) {
+                        return None;
+                    }
+                }
+                Some(self)
+            }
         }
         pub fn produire<'a>(
             inv: &Inventaire<'_>,
@@ -1667,6 +1689,7 @@ pub mod partage {
             g.exact(c, false).then_some(())?;
             let mut j = Chronique::nouvelle(l, t.garde);
             let mut tentative = 1u64;
+            let mut cartes = alloc::vec::Vec::new();
             let mut precedente = None;
             let carte = loop {
                 let q = point(Operation::Carte, tentative)?;
@@ -1683,6 +1706,12 @@ pub mod partage {
                     },
                 };
                 j.ajouter(e, empreinte, p.sceller(e, empreinte)?)?;
+                // Même budget d'inventaire que la chronique. Réserver avant la sortie.
+                if cartes.len() >= crate::BUDGET_DEFAUT / core::mem::size_of::<(u64, Empreinte)>() {
+                    return None;
+                }
+                cartes.try_reserve(1).ok()?;
+                cartes.push((cle, empreinte));
                 let q = point(Operation::Sortir { cle }, tentative)?;
                 let (a, r) = p.avancer(q)?;
                 a.verifier(q)?;
@@ -1714,6 +1743,7 @@ pub mod partage {
                 j.ajouter(e, carte, p.sceller(e, carte)?)?;
             }
             Some(Remise {
+                cartes,
                 portee: t,
                 journal: j,
                 avant,
