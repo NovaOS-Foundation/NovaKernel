@@ -554,7 +554,7 @@ pub(crate) fn executer_pilote_vtd(
     cfg[..8].copy_from_slice(b"NVTD8257");
     cfg[8..16].copy_from_slice(&key.to_le_bytes());
     cfg[16..32].copy_from_slice(&crate::boot_id::current().ok_or("epoque")?);
-    cfg[32..].copy_from_slice(&u64::from(matches!(crate::boot::scenario(),b"vtd-natif-piloteperdu"|b"vtd-natif-multi-piloteperdu")).to_le_bytes());
+    cfg[32..].copy_from_slice(&u64::from(matches!(crate::boot::scenario(),b"vtd-natif-piloteperdu"|b"vtd-natif-multi-piloteperdu"|b"vtd-natif-multi-attente")).to_le_bytes());
     let espace=heap::with_pages(|m| UserSpace::new(m,include_bytes!(concat!(env!("OUT_DIR"),"/82574-natif.elf")),&cfg,None))
         .map_err(|_|"espace Ring 3")?;
     let groupe = {

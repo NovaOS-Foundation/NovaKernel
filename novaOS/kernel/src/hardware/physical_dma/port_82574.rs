@@ -174,6 +174,10 @@ fn lecture_mdic(r: Region, reg: u8) -> Result<u32> {
 fn phy(r: Region, reg: u8) -> Result<u16> {
     Ok(lecture_mdic(r, reg)? as u16)
 }
+pub(super) fn titulaire_present() -> bool {
+    PROPRIETAIRE.load(Ordering::Acquire) != 0
+}
+
 pub(crate) fn signaler(isr: bool) {
     IRQ.signaler(isr && crate::smp::index() == 0);
 }
@@ -406,7 +410,13 @@ impl Port {
                     |commande| cfg(self.rid, 4, 2, u32::from(commande)),
                 )?;
                 self.bar.w32(0x100, 0x04000002);
-                self.bar.w32(0x400, 0x400fa);
+                // Banc seulement. La porte TX reste fermée avant le premier TDT.
+                // Aucun descripteur ni bit DD n'est retouché par le superviseur.
+                let attente = crate::boot::scenario() == b"vtd-natif-multi-attente";
+                self.bar.w32(0x400, if attente { 0x400f8 } else { 0x400fa });
+                if attente {
+                    exige(self.bar.r32(0x400) & 2 == 0)?;
+                }
                 let _ = self.bar.r32(8);
             }
             barrier();
@@ -651,9 +661,38 @@ impl Port {
                     .is_none_or(|x| (0..x.n.div_ceil(64)).all(|i| x.pba.r64(i * 8) == 0))
                 && crate::arch::vecteur_vide()
                 && IRQ.sceller()
+                && {
+                    // Frontière logique, toujours sous les verrous du port et
+                    // du domaine. Les WAIT ont précédé le scellement. Le titre
+                    // reste réservé au titulaire jusqu'à sa sortie effective.
+                    AUTORISE.store(0, Ordering::Release);
+                    if crate::boot::scenario() == b"vtd-natif-multi-scelle" {
+                        super::banc_q35::etape_multi(13);
+                        signaler(true); // notification logicielle, sans MSI
+                        super::banc_q35::etape_multi(14);
+                    }
+                    // Contrôle additionnel, jamais un substitut à la purge
+                    // matérielle. Un incident observé interdit la restitution.
+                    !IRQ.incident()
+                }
         })?;
         self.etat = Etat::Retire;
-        AUTORISE.store(0, Ordering::Release);
+        if crate::boot::scenario() == b"vtd-natif-multi-neuf" {
+            // Le premier appel de fermeture est encore sur la pile du
+            // titulaire. Le refus doit précéder toute réservation de PID.
+            let mut appele = false;
+            let essai = super::banc_q35::admettre(|_| {
+                appele = true;
+                Err("installation inattendue")
+            });
+            exige(!appele && essai == Err("titulaire present")
+                && PROPRIETAIRE.load(Ordering::Acquire) == self.token.owner
+                && AUTORISE.load(Ordering::Acquire) == 0)?;
+            crate::hal::log(format_args!(
+                "BAIL6 vivant pid={} incarnation={} droit=0 admission=occupee installateur=0",
+                self.token.owner, self.token.incarnation
+            ));
+        }
         let (c, n, d, [iec, avant, apres]) = fin.mesures();
         crate::hal::log(format_args!(
             "VTDM QI terminal incarnation={} epoque={} sid={} did={} alias={} index={} vecteur={} destination={} WAIT={}/{}/{}",
@@ -803,7 +842,7 @@ pub(super) fn terminer() -> bool {
         return true;
     }
     let coupe = p.couper().is_ok();
-    if crate::boot::scenario() == b"vtd-natif-multi-piloteperdu" {
+    if matches!(crate::boot::scenario(), b"vtd-natif-multi-piloteperdu" | b"vtd-natif-multi-attente") {
         nova_vtd_coupure_observable();
     }
     IRQ.bloquer();

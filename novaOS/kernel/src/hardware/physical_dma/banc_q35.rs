@@ -140,6 +140,17 @@ fn collecte_interdite(t: super::Token) -> bool {
     natif::avec_buffers(t, false, |_, _| Ok(())) == Err(super::Error::Denied)
 }
 
+// Unique chemin de lancement du banc, sérialisé par join puis terminer.
+// Ce contrôle précoce ne constitue pas un allocateur concurrent de baux.
+pub(super) fn admettre(
+    installer: impl FnOnce(u64) -> core::result::Result<u64, &'static str>,
+) -> core::result::Result<u64, &'static str> {
+    if super::port_82574::titulaire_present() {
+        return Err("titulaire present");
+    }
+    crate::sched::process::executer_pilote_vtd(installer)
+}
+
 pub(super) fn multi() -> bool {
     boot::scenario().starts_with(b"vtd-natif-multi-")
         || boot::scenario().starts_with(b"vtd-natif-x2multi-")
@@ -375,6 +386,8 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
                 | b"vtd-natif-multi-msix"
                 | b"vtd-natif-multi-faute"
                 | b"vtd-natif-multi-piloteperdu"
+                | b"vtd-natif-multi-attente"
+                | b"vtd-natif-multi-scelle"
                 | b"vtd-natif-multi-contention"
                 | b"vtd-natif-x2multi-msi"
                 | b"vtd-natif-x2multi-msix"
@@ -622,14 +635,15 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
         None
     };
     let faute_voisin = cas == b"vtd-natif-multi-faute";
-    let pilote_perdu = cas == b"vtd-natif-multi-piloteperdu";
+    let pilote_perdu = matches!(cas, b"vtd-natif-multi-piloteperdu" | b"vtd-natif-multi-attente");
+    let scelle = cas == b"vtd-natif-multi-scelle";
     let mut ancien: Option<super::Token> = None;
-    for tour in 0..if multi() && !faute_voisin && !pilote_perdu {
+    for tour in 0..if multi() && !faute_voisin && !pilote_perdu && !scelle {
         2
     } else {
         1
     } {
-        let code = crate::sched::process::executer_pilote_vtd(|owner| {
+        let code = admettre(|owner| {
             // La plateforme Q35 fermée exclut les acteurs cachés, le hotplug,
             // le firmware concurrent et les alias. Un PC doit l'établir séparément.
             let budget = if cas == b"vtd-natif-initpartielle" {
@@ -853,13 +867,13 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
             r.r64(0x80),
             r.r32(0x34)
         ));
-        if faute_voisin || pilote_perdu {
+        if faute_voisin || pilote_perdu || scelle {
             let attendu = if faute_voisin {
                 "faute DMA confirmee"
             } else {
                 "faute Ring 3"
             };
-            if pilote_perdu {
+            if pilote_perdu || scelle {
                 let t = ancien.ok_or("titre perdu absent")?;
                 verifier(
                     perte && !retire
@@ -875,7 +889,7 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
             }
             let retenus = if faute_voisin { 6 } else { 8 };
             verifier(
-                code == Err(attendu)
+                code == (if scelle { Ok(crate::abi::REFUSED) } else { Err(attendu) })
                     && !retire
                     && memory::pinned_dma_frames() == avant + 15 + retenus,
                 "quarantaine individuelle",
