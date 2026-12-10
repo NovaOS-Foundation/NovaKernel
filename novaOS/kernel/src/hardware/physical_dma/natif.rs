@@ -337,6 +337,22 @@ fn epingler(largeur: u8) -> Result<Frame> {
     Ok(f)
 }
 
+// Observation du banc uniquement. Comparer les huit adresses avec le
+// parcours indépendant des tables effectué AVANT la coupure du contexte.
+#[cfg(feature = "vtd-natif-q35")]
+pub(super) fn retenus_q35(t: Token) -> Result<[u64; 8]> {
+    let mut slot = UNITES.lock();
+    let (u, k) = chercher(&mut slot, t.group)?;
+    let d = &u.domaines[k];
+    exige(d.token == Some(t) && d.quarantaine && d.irq.is_some() && d.route.is_none()
+        && d.arbre.len() == 4 && d.pages.len() == 4)?;
+    let mut cadres = [0; 8];
+    for (dst, f) in cadres.iter_mut().zip(d.arbre.iter().chain(&d.pages)) {
+        *dst = f.pa;
+    }
+    Ok(cadres)
+}
+
 fn liberer_pages(d: &mut Domaine) {
     rendre(&mut d.pages);
     rendre(&mut d.arbre);

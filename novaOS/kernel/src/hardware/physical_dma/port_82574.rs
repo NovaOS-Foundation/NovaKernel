@@ -174,6 +174,11 @@ fn lecture_mdic(r: Region, reg: u8) -> Result<u32> {
 fn phy(r: Region, reg: u8) -> Result<u16> {
     Ok(lecture_mdic(r, reg)? as u16)
 }
+pub(super) fn sans_droit(t: Token) -> bool {
+    PROPRIETAIRE.load(Ordering::Acquire) == t.owner
+        && AUTORISE.load(Ordering::Acquire) == 0
+}
+
 pub(super) fn titulaire_present() -> bool {
     PROPRIETAIRE.load(Ordering::Acquire) != 0
 }
@@ -626,7 +631,29 @@ impl Port {
     fn fermer(&mut self) -> Result<()> {
         exige(self.etat == Etat::Termine && crate::smp::index() == 0)?;
         self.etat = Etat::Incertain;
+        // Dès la fermeture, y compris si une borne échoue, aucun autre
+        // appel du pilote ne doit pouvoir consommer ses anciens droits.
+        AUTORISE.store(0, Ordering::Release);
         exige(IRQ.geler())?;
+        if crate::boot::scenario() == b"vtd-natif-multi-pendant-msix" {
+            // Les deux rappels EITR ordinaires ont déjà été comptés. Injecter
+            // une cause distincte DANS le contrôleur, vecteur 0 masqué.
+            let x = self.msix.ok_or(Error::Denied)?;
+            exige(self.bar.r32(0xd0) == 0 && x.pba.r64(0) == 0)?;
+            x.table.w32(12, 1);
+            exige(x.table.r32(12) & 1 == 1)?;
+            super::banc_q35::etape_multi(15);
+            self.bar.w32(0xd0, TXQ0);
+            self.bar.w32(0xc8, TXQ0);
+            let pendant = wait(|| x.pba.r64(0) & 1 != 0);
+            self.bar.w32(0xd8, TXQ0);
+            exige(self.bar.r32(0xd0) == 0)?;
+            pendant.map_err(|_| Error::Quarantined)?;
+            // Une attente observée interdit la restitution même si le PBA
+            // change ensuite pendant la coupure de la fonction.
+            IRQ.bloquer();
+            super::banc_q35::etape_multi(16);
+        }
         self.couper()?;
         self.verifier_rx_libre()?;
         exige(
@@ -638,7 +665,12 @@ impl Port {
         let _ = self.bar.r32(0xc0);
         if let Some(x) = self.msix {
             for i in 0..x.n.div_ceil(64) {
-                exige(x.pba.r64(i * 8) == 0)?;
+                let en_attente = x.pba.r64(i * 8);
+                if en_attente != 0 {
+                    crate::hal::log(format_args!("VTDM refus PBA mot={i} valeur={en_attente:x}"));
+                    super::banc_q35::etape_multi(17);
+                    return Err(Error::Denied);
+                }
             }
         }
         let irq = natif::retirer_route_ethernet(self.token)?;
@@ -665,7 +697,6 @@ impl Port {
                     // Frontière logique, toujours sous les verrous du port et
                     // du domaine. Les WAIT ont précédé le scellement. Le titre
                     // reste réservé au titulaire jusqu'à sa sortie effective.
-                    AUTORISE.store(0, Ordering::Release);
                     if crate::boot::scenario() == b"vtd-natif-multi-scelle" {
                         super::banc_q35::etape_multi(13);
                         signaler(true); // notification logicielle, sans MSI

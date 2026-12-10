@@ -388,6 +388,7 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
                 | b"vtd-natif-multi-piloteperdu"
                 | b"vtd-natif-multi-attente"
                 | b"vtd-natif-multi-scelle"
+                | b"vtd-natif-multi-pendant-msix"
                 | b"vtd-natif-multi-contention"
                 | b"vtd-natif-x2multi-msi"
                 | b"vtd-natif-x2multi-msix"
@@ -636,9 +637,9 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
     };
     let faute_voisin = cas == b"vtd-natif-multi-faute";
     let pilote_perdu = matches!(cas, b"vtd-natif-multi-piloteperdu" | b"vtd-natif-multi-attente");
-    let scelle = cas == b"vtd-natif-multi-scelle";
+    let refus_fermeture = matches!(cas, b"vtd-natif-multi-scelle" | b"vtd-natif-multi-pendant-msix");
     let mut ancien: Option<super::Token> = None;
-    for tour in 0..if multi() && !faute_voisin && !pilote_perdu && !scelle {
+    for tour in 0..if multi() && !faute_voisin && !pilote_perdu && !refus_fermeture {
         2
     } else {
         1
@@ -867,13 +868,17 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
             r.r64(0x80),
             r.r32(0x34)
         ));
-        if faute_voisin || pilote_perdu || scelle {
+        if faute_voisin || pilote_perdu || refus_fermeture {
             let attendu = if faute_voisin {
-                "faute DMA confirmee"
+                Err("faute DMA confirmee")
+            } else if pilote_perdu {
+                Err("faute Ring 3")
+            } else if cas == b"vtd-natif-multi-pendant-msix" {
+                Ok(crate::abi::DENIED)
             } else {
-                "faute Ring 3"
+                Ok(crate::abi::REFUSED)
             };
-            if pilote_perdu || scelle {
+            if pilote_perdu || refus_fermeture {
                 let t = ancien.ok_or("titre perdu absent")?;
                 verifier(
                     perte && !retire
@@ -882,6 +887,11 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
                         && collecte_interdite(t),
                     "droits ou restitution apres perte",
                 )?;
+                if refus_fermeture || cas == b"vtd-natif-multi-attente" {
+                    verifier(super::port_82574::sans_droit(t), "autorisation residuelle")?;
+                    let cadres = natif::retenus_q35(t).map_err(|_| "cadres non reserves")?;
+                    hal::log(format_args!("BAIL6 retenus={cadres:?} droit=0"));
+                }
                 hal::log(format_args!(
                     "BAIL5 quarantaine pid={} incarnation={} epoque={} admission=Quarantined retrait=Denied collecte=Denied",
                     t.owner, t.incarnation, t.epoch
@@ -889,7 +899,7 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
             }
             let retenus = if faute_voisin { 6 } else { 8 };
             verifier(
-                code == (if scelle { Ok(crate::abi::REFUSED) } else { Err(attendu) })
+                code == attendu
                     && !retire
                     && memory::pinned_dma_frames() == avant + 15 + retenus,
                 "quarantaine individuelle",
