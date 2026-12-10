@@ -1422,6 +1422,8 @@ pub(crate) mod ethernet {
         let mut ligne = alloc::string::String::with_capacity(2 * 1514);
         let avant = libres();
         #[cfg(feature = "ethernet-net4-ram")]
+        let (initial, pages, cout) = heap::bilan_bail::<Bail>();
+        #[cfg(feature = "ethernet-net4-ram")]
         let reserve = with(|s| {
             let d = &s.ipc;
             assert_eq!(admission(d, d.derniere_admission), Err(REFUSED));
@@ -1848,6 +1850,28 @@ pub(crate) mod ethernet {
                 if interruption(g) { "retenu" } else { "rendu" }
             ));
         });
+        #[cfg(feature = "ethernet-net4-ram")]
+        {
+            let (fin, reste, cout_fin) = heap::bilan_bail::<Bail>();
+            let gardes = usize::from(force);
+            hal::log(format_args!(
+                "NET4 tas g={g} pages={pages},{reste} blocs={},{} octets={},{} cout={cout} libres={},{}",
+                initial.blocks,
+                fin.blocks,
+                initial.occupied,
+                fin.occupied,
+                initial.free_pages,
+                fin.free_pages
+            ));
+            assert_eq!(initial.free_pages, avant);
+            assert_eq!(cout, cout_fin);
+            assert_eq!(fin.blocks, initial.blocks + 2 * gardes);
+            assert_eq!(fin.occupied, initial.occupied + cout * gardes);
+            assert_eq!(
+                avant + pages as u64,
+                fin.free_pages + reste as u64 + gardes as u64
+            );
+        }
         hal::log(format_args!(
             "NET2 fin g={g} libres_avant={avant} libres_charge={charge} libres_apres={}",
             libres()
