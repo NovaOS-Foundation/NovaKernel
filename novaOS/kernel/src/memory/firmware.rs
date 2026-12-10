@@ -191,7 +191,7 @@ pub(crate) mod mmio;
 // Registres VT-d du seul banc TCG, lus via une feuille UC temporaire.
 // Refuser un recouvrement RAM. Les adresses de registre sont constantes.
 #[cfg(all(target_arch = "x86_64", feature = "garde-efi-vtd"))]
-pub(crate) fn registres_garde() -> Option<(u64, [u64; 7])> {
+fn lire_unite<T>(lire: impl FnOnce(usize) -> T) -> Option<T> {
     const V: u64 = 0xfed90000;
     crate::heap::with_pages(|m| {
         for e in m.frames.regions() {
@@ -200,22 +200,35 @@ pub(crate) fn registres_garde() -> Option<(u64, [u64; 7])> {
                 return Err(Error::Reserved);
             }
         }
-        read_page(m, V, paging::device_cache()?, |va| {
-            let r = |n: usize| unsafe { ((va + n) as *const u64).read_volatile() };
-            let d = |n: usize| unsafe { ((va + n) as *const u32).read_volatile() } as u64;
-            (
-                r(8),
-                [
-                    d(0x1c) & 0x87800000,
-                    r(0x20),
-                    r(0x90),
-                    r(0xb8),
-                    r(0x80),
-                    r(0x88),
-                    d(0x34),
-                ],
-            )
-        })
+        read_page(m, V, paging::device_cache()?, lire)
+    }).ok()
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "voisin-pcie"))]
+pub(crate) fn origine_voisin() -> Option<(u32,u32,u64,u64,u64)> {
+    lire_unite(|va| {
+        let r = |n: usize| unsafe { ((va + n) as *const u64).read_volatile() };
+        let d = |n: usize| unsafe { ((va + n) as *const u32).read_volatile() };
+        (d(0),d(0x1c),r(0x20),r(0xb8),r(8))
     })
-    .ok()
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "garde-efi-vtd"))]
+pub(crate) fn registres_garde() -> Option<(u64, [u64; 7])> {
+    lire_unite(|va| {
+        let r = |n: usize| unsafe { ((va + n) as *const u64).read_volatile() };
+        let d = |n: usize| unsafe { ((va + n) as *const u32).read_volatile() } as u64;
+        (
+            r(8),
+            [
+                d(0x1c) & 0x87800000,
+                r(0x20),
+                r(0x90),
+                r(0xb8),
+                r(0x80),
+                r(0x88),
+                d(0x34),
+            ],
+        )
+    })
 }

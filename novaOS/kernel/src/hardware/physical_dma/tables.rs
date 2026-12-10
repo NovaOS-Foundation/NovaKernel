@@ -268,3 +268,162 @@ pub(crate) fn construire_traductions(
     }
     Ok(mots)
 }
+
+/// Route MSI remappée classique, destination physique xAPIC et SID complet.
+/// Le registre du courtier, indépendant des tables relues, fournit ces valeurs.
+#[derive(Clone, Copy)]
+pub(crate) struct RouteVoisine {
+    pub rid: u16,
+    pub index: u16,
+    pub vecteur: u8,
+    pub destination: u8,
+}
+
+/// Profil sans partage de vecteur, sans compatibilité, sans alias ni ATS.
+/// L'appelant prouve séparément la topologie, l'origine des copies, la stabilité
+/// de l'unité et les invalidations. Ce contrôle n'accorde aucun droit.
+pub(crate) fn verifier_voisins(
+    r: Registres,
+    tables: &[Table<'_>],
+    attendus: &[Contexte],
+    feuilles: &[Feuille],
+    irta: u64,
+    ir: &[u8],
+    routes: &[RouteVoisine],
+    interdits: &[u64],
+) -> Resultat<()> {
+    let base = irta & !4095;
+    let taille = 2usize << (irta & 15);
+    let octets = taille.checked_mul(16).ok_or(Erreur::Mode)?;
+    let fin = base
+        .checked_add(octets.max(4096) as u64)
+        .ok_or(Erreur::Mode)?;
+    if r.gsts & 0x03800000 != 0x03000000
+        || irta & 0xff0 != 0
+        || base == 0
+        || !(32..=52).contains(&r.bits_physiques)
+        || fin > 1u64 << r.bits_physiques.min((((r.cap >> 16) & 63) + 1) as u8)
+        || ir.len() != octets
+        || attendus.is_empty()
+        || routes.is_empty()
+        || interdits
+            .iter()
+            .any(|a| a & 4095 != 0 || (base..fin).contains(a))
+        || tables
+            .iter()
+            .any(|t| (base..fin).contains(&t.cadre) || interdits.contains(&t.cadre))
+        || feuilles
+            .iter()
+            .any(|f| (base..fin).contains(&f.cadre) || interdits.contains(&f.cadre))
+    {
+        return Err(Erreur::Permission);
+    }
+    verifier(r, tables, attendus, feuilles)?;
+    for (i, q) in routes.iter().enumerate() {
+        if q.index as usize >= taille
+            || !(32..=254).contains(&q.vecteur)
+            || q.destination == 255
+            || !attendus.iter().any(|c| c.rid == q.rid)
+            || routes[..i].iter().any(|p| {
+                p.index == q.index || (p.destination, p.vecteur) == (q.destination, q.vecteur)
+            })
+        {
+            return Err(Erreur::Permission);
+        }
+    }
+    for (i, entree) in ir.chunks_exact(16).enumerate() {
+        let attendu = routes
+            .iter()
+            .find(|q| q.index as usize == i)
+            .map_or(0u128, |q| {
+                1 | (u128::from(q.vecteur) << 16)
+                    | (u128::from(q.destination) << 40)
+                    | ((0x40000 | u128::from(q.rid)) << 64)
+            });
+        if entree != attendu.to_le_bytes() {
+            return Err(Erreur::Permission);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests_voisins {
+    use super::*;
+    #[test]
+    fn domaines_et_routes_fermes() {
+        let mut pages = [[0u8; 4096]; 5];
+        for (i, o, v) in [
+            (0, 0, 0x2001u64),
+            (1, 32, 0x3001),
+            (1, 40, 257),
+            (2, 0, 0x4003),
+            (3, 0, 0x5003),
+            (4, 8, 0x6001),
+        ] {
+            pages[i][o..o + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        let t: Vec<_> = pages
+            .iter()
+            .enumerate()
+            .map(|(i, copie)| Table {
+                cadre: (i as u64 + 1) * 4096,
+                copie,
+            })
+            .collect();
+        let c = [Contexte { rid: 2, did: 1 }];
+        let f = [Feuille {
+            did: 1,
+            iova: 4096,
+            cadre: 0x6000,
+            droits: 1,
+        }];
+        let q = RouteVoisine {
+            rid: 2,
+            index: 1,
+            vecteur: 61,
+            destination: 0,
+        };
+        let mut ir = [0u8; 32];
+        ir[16] = 1;
+        ir[18] = 61;
+        ir[24] = 2;
+        ir[26] = 4;
+        let check = |gsts, irta, ir: &[u8], routes: &[RouteVoisine], interdits: &[u64]| {
+            verifier_voisins(
+                Registres {
+                    version: 0x10,
+                    cap: 0x260200,
+                    gsts,
+                    racine: 4096,
+                    bits_physiques: 39,
+                },
+                &t,
+                &c,
+                &f,
+                irta,
+                ir,
+                routes,
+                interdits,
+            )
+            .is_ok()
+        };
+        let g = 0xc7000000;
+        assert!(check(g, 0x7000, &ir, &[q], &[0x8000]));
+        for a in [0x1000, 0x6000, 0x7000, 0x8001] {
+            assert!(!check(g, 0x7000, &ir, &[q], &[a]));
+        }
+        for a in [0, 0x1000, 0x6000, 0x7001, 0x7800, u64::MAX - 4095] {
+            assert!(!check(g, a, &ir, &[q], &[]));
+        }
+        for v in [g | 0x800000, g ^ 0x2000000, g ^ 0x1000000] {
+            assert!(!check(v, 0x7000, &ir, &[q], &[]));
+        }
+        assert!(!check(g, 0x7000, &ir, &[q, q], &[]));
+        for i in 0..32 {
+            let mut faux = ir;
+            faux[i] ^= 1;
+            assert!(!check(g, 0x7000, &faux, &[q], &[]));
+        }
+    }
+}

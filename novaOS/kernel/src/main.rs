@@ -559,6 +559,126 @@ mod retrait_efi {
             // du prêt et du voisin. Aucun droit de réemploi ne découle de ces contrôles.
             && matches!(r[28],2|3) && r[29..]==[1,15,1]
     }
+    #[cfg(all(feature="voisin-pcie",any(all(feature="voisin-nvme",feature="voisin-ahci"),not(any(feature="voisin-nvme",feature="voisin-ahci")))))]
+    compile_error!("Un seul profil de voisin doit être sélectionné");
+    // Le format de table est commun. Seul cet inventaire attendu dépend du banc.
+    // Les adresses viennent du profil compilé, jamais du producteur EFI.
+    #[cfg(feature = "voisin-pcie")]
+    fn stockage(pages: &[u8], attendu: &mut [u8]) -> bool {
+        use crate::hardware::physical_dma::tables::*;
+        use crate::memory::firmware::{copier_nvs_banc, origine_voisin};
+        const T: u64 = 0x6020000;
+        const S: u64 = T + 65536;
+        let Some((version, gsts, racine, irta, cap)) = origine_voisin() else {
+            return false;
+        };
+        let bits = core::arch::x86_64::__cpuid(0x80000008).eax as u8;
+        if racine != T || irta != T + 32775 || cap != 0x80d2008c222f0606 || gsts != 0xc7000000 {
+            return false;
+        }
+        let mut extra = alloc::vec![0u8;3*4096];
+        let mut secteur = [0u8; 512];
+        if !copier_nvs_banc(S, &mut extra)
+            || !copier_nvs_banc(S + 7 * 4096, &mut secteur)
+            || secteur
+                .iter()
+                .enumerate()
+                .any(|(i, b)| *b != (12 * 19 + i * 7) as u8)
+        {
+            return false;
+        }
+        let mut t = alloc::vec::Vec::new();
+        for i in [0usize, 1, 5, 6, 7] {
+            t.push(Table {
+                cadre: T + i as u64 * 4096,
+                copie: pages[i * 4096..][..4096].try_into().unwrap(),
+            });
+        }
+        for (i, p) in extra.chunks_exact(4096).enumerate() {
+            t.push(Table {
+                cadre: S + i as u64 * 4096,
+                copie: p.try_into().unwrap(),
+            });
+        }
+        let droits = if cfg!(feature = "voisin-nvme") {
+            [1, 2, 1, 2, 2]
+        } else {
+            [3, 2, 1, 0, 2]
+        };
+        let mut f = alloc::vec![Feuille {
+            did: 2,
+            iova: 4096,
+            cadre: BASE + 8192,
+            droits: 3
+        }];
+        for (i, d) in droits.into_iter().enumerate() {
+            if d != 0 {
+                f.push(Feuille {
+                    did: 3,
+                    iova: (i as u64 + 1) * 4096,
+                    cadre: S + (3 + i as u64) * 4096,
+                    droits: d,
+                })
+            }
+        }
+        let ctx = [Contexte { rid: 40, did: 2 }, Contexte { rid: 48, did: 3 }];
+        let routes = [
+            RouteVoisine {
+                rid: 40,
+                index: 2,
+                vecteur: 226,
+                destination: 0,
+            },
+            RouteVoisine {
+                rid: 48,
+                index: 3,
+                vecteur: 227,
+                destination: 0,
+            },
+        ];
+        let mut exclus = alloc::vec![
+            BASE,
+            BASE + 4096,
+            T + 8192,
+            T + 12288,
+            T + 16384,
+            T + 36864,
+            T + 40960
+        ];
+        if cfg!(feature = "voisin-ahci") {
+            exclus.push(S + 6 * 4096)
+        }
+        if verifier_voisins(
+            Registres {
+                version,
+                cap,
+                gsts,
+                racine,
+                bits_physiques: bits,
+            },
+            &t,
+            &ctx,
+            &f,
+            irta,
+            &pages[32768..36864],
+            &routes,
+            &exclus,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        for (o, x) in [
+            (4096 + 48 * 16, S + 1),
+            (4104 + 48 * 16, 769),
+            (32768 + 48, 0xe30001),
+            (32768 + 56, 0x40030),
+        ] {
+            attendu[o..o + 8].copy_from_slice(&x.to_le_bytes());
+        }
+        origine_voisin() == Some((version, gsts, racine, irta, cap))
+    }
+
     // Lecture indépendante du profil Q35 fermé. Aucune adresse de table,
     // de périphérique ou de registre n'est acceptée du producteur.
     #[cfg(feature = "garde-efi-vtd")]
@@ -612,6 +732,12 @@ mod retrait_efi {
             mot(s, id)
         }
         mot(10 * 4096 + 32, 1);
+        #[cfg(feature = "voisin-pcie")]
+        {
+            let bon = stockage(&pages, &mut attendu);
+            crate::hal::log(format_args!("VOISIN TABLES_SECTEUR {}", bon as u8));
+            if !bon { return false; }
+        }
         pages == attendu
     }
 
