@@ -197,13 +197,20 @@ const _: () = assert!(
             * 4096
             <= 512 * 1024
 );
+// Deux sorties incertaines par carte et une place réservée pour le bail
+// actif. Le témoin antérieur conserve ses deux emplacements historiques.
+#[cfg(feature = "ethernet-net3-ram")]
+const RESTES: usize = if cfg!(feature = "ethernet-net4-ram") { 5 } else { 2 };
+
 pub(crate) struct Domain {
     #[cfg(feature = "ethernet-bail-ram")]
     bail: Option<thread_probe::ethernet::Bail>,
     #[cfg(feature = "ethernet-bail-ram")]
     retenus: [Option<crate::memory::KernelFrame>; 7],
     #[cfg(feature = "ethernet-net3-ram")]
-    restes: [Option<alloc::boxed::Box<thread_probe::ethernet::Bail>>; 2],
+    restes: [Option<alloc::boxed::Box<thread_probe::ethernet::Bail>>; RESTES],
+    #[cfg(feature = "ethernet-net4-ram")]
+    derniere_admission: u64,
     ends: Endpoints,
     nodes: Nodes,
     locals: Locals,
@@ -228,7 +235,9 @@ impl Domain {
             #[cfg(feature = "ethernet-bail-ram")]
             retenus: [const { None }; 7],
             #[cfg(feature = "ethernet-net3-ram")]
-            restes: [const { None }; 2],
+            restes: [const { None }; RESTES],
+            #[cfg(feature = "ethernet-net4-ram")]
+            derniere_admission: 0,
             ends: Pool::new(),
             nodes: Pool::new(),
             locals: Pool::new(),
