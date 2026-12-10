@@ -170,7 +170,9 @@ pub(crate) mod relais {
             assert!(c >= 64 && c % 4 == 0 && vus & (1 << (c / 4)) == 0);
             vus |= 1 << (c / 4);
             let cap = pci(c);
-            if cap & 255 == if NV { 17 } else { 5 } { break; }
+            if cap & 255 == if NV { 17 } else { 5 } {
+                break;
+            }
             c = (cap >> 8 & 255) as usize;
         }
         if NV {
@@ -262,19 +264,21 @@ pub(crate) mod relais {
             }
             assert!(vide() && !ANOMALIE.load(SeqCst) && IRQ.load(SeqCst) == self.n);
             assert_eq!(pci(4) & 0xffff, 0x406);
-            assert!(!ARMEE.swap(true, SeqCst));
             fence(SeqCst);
             log(format_args!(
                 "SUITE EMET admin={} i={} lba={}",
                 admin as u8, i, lba
             ));
+            assert!(!ARMEE.swap(true, SeqCst));
             if NV {
                 set(0x1000 + 8 * q, suivant)
             } else {
                 set(0x138, 1)
             }
             let signale = attente(|| IRQ.load(SeqCst) != self.n);
-            if stop {
+            // Abandon injecté du service avant consommation. Aucun processus
+            // pilote distinct dans ce profil privilégié. Exiger la notification.
+            if stop && signale {
                 return Fin::Interrompu;
             }
             let etat = if NV { r(cq + 12) } else { get(0x110) };
@@ -290,6 +294,13 @@ pub(crate) mod relais {
                 IRQ.load(SeqCst)
             ));
             if !signale {
+                // Échantillons distincts, sans accepter le contenu ni toucher au
+                // solde. Une transaction peut encore progresser entre deux lectures.
+                let pending = if NV { get(28) } else { get(0x138) };
+                let debut = r(self.p + 16384 + 512 * (i + 1));
+                log(format_args!(
+                    "SUITE ECHEANCE registre={pending:x} debut={debut:x}"
+                ));
                 return if fini { Fin::IrqAbsente } else { Fin::Delai };
             }
             self.n += 1;
@@ -339,11 +350,17 @@ pub(crate) mod relais {
             // La pause EFI est obligatoire. Confirmer les dernières réponses et
             // l'arrêt des moteurs avant de reconstruire les files du même domaine.
             if NV {
+                for i in 0..2 {
+                    assert_eq!(r(self.p + 4096 + i * 16 + 8), 1 + i as u32);
+                    assert_eq!(r(self.p + 4096 + i * 16 + 12), 65537 + i as u32);
+                }
                 for i in 0..5 {
                     assert_eq!(r(self.p + 12288 + i * 16 + 8), 65537 + i as u32);
                     assert_eq!(r(self.p + 12288 + i * 16 + 12), 65537 + i as u32);
                 }
             } else {
+                assert_eq!(get(0x120) & 0x89, 0);
+                assert_eq!(get(0x130), 0);
                 assert_eq!(r(self.p + 4), 512);
                 assert_eq!(r(self.p + 4160) & 255, 0x34);
             }
@@ -470,5 +487,24 @@ pub(crate) mod relais {
             }
         ));
         assert_eq!(borne(b'M'), b'm');
+        // La pause QMP peut laisser progresser le backend. Vérifier de
+        // nouveau les barrières sans relancer, acquitter ou recycler la file.
+        assert!(super::voisin_parque() && verifier());
+        assert!(!ANOMALIE.load(SeqCst));
+        if fin == Fin::Lu {
+            assert!(vide() && !ARMEE.load(SeqCst) && IRQ.load(SeqCst) == b.n);
+        }
+        let status = if NV { get(28) } else { get(0x110) };
+        let queue = if NV {
+            r(b.p + 12288 + 16 + 12)
+        } else {
+            get(0x138)
+        };
+        log(format_args!(
+            "SUITE GEL pci={:x} etat={status:x} file={queue:x} debut={:x} irq={} libere=0",
+            pci(4) & 65535,
+            r(b.p + 16384 + 1024),
+            IRQ.load(SeqCst)
+        ));
     }
 }
