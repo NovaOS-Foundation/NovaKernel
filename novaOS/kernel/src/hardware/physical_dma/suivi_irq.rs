@@ -124,6 +124,17 @@ pub(crate) mod files {
         pub rx: Compte,
     }
 
+    // Seul le rapprochement du journal privilégié construit ce constat.
+    // Il ne dispense ni des relectures ni des barrières de retrait.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct Constat<K>(K, Bilan);
+
+    impl<K: Eq> Constat<K> {
+        pub(crate) fn pour(&self, k: &K) -> Option<Bilan> {
+            (&self.0 == k).then_some(self.1)
+        }
+    }
+
     pub(crate) struct Journal<K> {
         origine: K,
         courant: Bilan,
@@ -194,7 +205,10 @@ pub(crate) mod files {
 
         /// Le dernier RX offert sans réception peut rester dû au gestionnaire.
         /// Son retour exige encore la barrière DMA et le registre des prêts.
-        pub(crate) fn rapprocher(&self, k: &K, tx: u64, rx: u64, offres: u64) -> Option<Bilan> {
+        pub(crate) fn rapprocher(&self, k: &K, tx: u64, rx: u64, offres: u64) -> Option<Constat<K>>
+        where
+            K: Copy,
+        {
             let b = self.courant;
             (!self.perdu
                 && *k == self.origine
@@ -211,7 +225,7 @@ pub(crate) mod files {
                         soldes: rx,
                     }
                 && offres.checked_sub(rx)? <= 1)
-                .then_some(b)
+                .then_some(Constat(self.origine, b))
         }
     }
 
@@ -228,7 +242,9 @@ pub(crate) mod files {
             j.noter(&7, Tx, Completer, n, i).unwrap();
             j.noter(&7, Tx, Solder, n, i).unwrap();
         }
-        assert!(j.rapprocher(&7, 513, 0, 0).is_some());
+        let bilan = j.rapprocher(&7, 513, 0, 0).unwrap();
+        assert_eq!(bilan.pour(&7), Some(j.comptes()));
+        assert!(bilan.pour(&8).is_none());
         assert!(j.noter(&7, Tx, Completer, 257, 0).is_none());
         assert!(j.rapprocher(&7, 513, 0, 0).is_none());
         let mut j = Journal::neuf(8);

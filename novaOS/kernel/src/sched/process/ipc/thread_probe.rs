@@ -1110,13 +1110,24 @@ pub(crate) mod ethernet {
                 let (t, r, _, tx, rx) = self.compte();
                 let v = self.files.comptes();
                 assert_eq!((tx, rx), (incident, incident));
-                assert_eq!((v.tx.termines, v.tx.soldes, v.rx.termines, v.rx.soldes), (t,t,r,r));
-                assert_eq!((v.tx.depots, v.rx.depots),
-                    (t.checked_add(u64::from(tx)).unwrap(), r.checked_add(u64::from(rx)).unwrap()));
+                assert_eq!(
+                    (v.tx.termines, v.tx.soldes, v.rx.termines, v.rx.soldes),
+                    (t, t, r, r)
+                );
+                assert_eq!(
+                    (v.tx.depots, v.rx.depots),
+                    (
+                        t.checked_add(u64::from(tx)).unwrap(),
+                        r.checked_add(u64::from(rx)).unwrap()
+                    )
+                );
                 if incident {
                     assert!(self.files.rapprocher(&k, t, r, r).is_none());
                 } else {
-                    assert_eq!(self.files.rapprocher(&k, t, r, r), Some(v));
+                    assert_eq!(
+                        self.files.rapprocher(&k, t, r, r).and_then(|b| b.pour(&k)),
+                        Some(v)
+                    );
                 }
                 v
             }
@@ -1225,7 +1236,9 @@ pub(crate) mod ethernet {
                 // réponse existe. Aucun crédit sur une lecture fragmentaire.
                 let mut noter = |sens, action, n: u64| {
                     let i = (n.checked_sub(1).ok_or(REFUSED)? % 256) as u8;
-                    self.files.noter(&origine, sens, action, n, i).ok_or(REFUSED)
+                    self.files
+                        .noter(&origine, sens, action, n, i)
+                        .ok_or(REFUSED)
                 };
                 match (role, op, self.etat) {
                     (ST, 20, Libre) if n > 0 && self.lien && !self.tx && !self.pret => {
@@ -1258,7 +1271,7 @@ pub(crate) mod ethernet {
                         }
                         if complet {
                             noter(Tx, Deposer, self.serie)?;
-                        self.tx = true;
+                            self.tx = true;
                             self.etat = Emis
                         }
                     }
@@ -1285,7 +1298,9 @@ pub(crate) mod ethernet {
                     }
                     (PAIR, 26, Pret) if n == 0 && self.pret => self.etat = Rempli,
                     (PAIR, 27, Rempli) if n == self.rx_len && self.pret => {
-                        if complet { noter(Rx, Completer, self.rx.checked_add(1).ok_or(REFUSED)?)?; }
+                        if complet {
+                            noter(Rx, Completer, self.rx.checked_add(1).ok_or(REFUSED)?)?;
+                        }
                         page[2048 + i..2048 + fin].copy_from_slice(buf);
                         if complet {
                             self.etat = Livre
@@ -1320,9 +1335,11 @@ pub(crate) mod ethernet {
                         }
                     }
                     (PIL, 34, Libre) if n == 0 && !self.tx && !self.pret => {
-                        self.files.rapprocher(&origine, self.serie-1, self.rx, self.rx).ok_or(REFUSED)?;
+                        self.files
+                            .rapprocher(&origine, self.serie - 1, self.rx, self.rx)
+                            .ok_or(REFUSED)?;
                         self.etat = Clos
-                    },
+                    }
                     _ => return Err(REFUSED),
                 }
                 if op == 21 {
@@ -1567,7 +1584,10 @@ pub(crate) mod ethernet {
                             livres: 0,
                             prets: [None; 2],
                             commande_ram: 1 << 10,
-                            suivi: Some(commun::Suivi::neuf(roles, (g, roles[1].1, cadre.alias(), intel))),
+                            suivi: Some(commun::Suivi::neuf(
+                                roles,
+                                (g, roles[1].1, cadre.alias(), intel),
+                            )),
                             cadre,
                             phase: Phase::Libre,
                             mort: false,
@@ -1721,7 +1741,12 @@ pub(crate) mod ethernet {
                 let v = suivi.verifier_files(b, perdu);
                 hal::log(format_args!(
                     "FILES7 avant g={g} tx={},{},{} rx={},{},{}",
-                    v.tx.depots, v.tx.termines, v.tx.soldes, v.rx.depots, v.rx.termines, v.rx.soldes
+                    v.tx.depots,
+                    v.tx.termines,
+                    v.tx.soldes,
+                    v.rx.depots,
+                    v.rx.termines,
+                    v.rx.soldes
                 ));
                 let (tx, rx, h, t, r) = suivi.compte();
                 assert_eq!((tx, rx, h), (attendu[0], attendu[1], attendu[4]));
@@ -1855,11 +1880,21 @@ pub(crate) mod ethernet {
             for &(p, k, _) in &b.suivi.as_ref().unwrap().roles {
                 assert!(s.ipc.lookup(p, k, SEND).is_err())
             }
-            let v = b.suivi.as_ref().unwrap().verifier_files(&b, interruption(g));
+            let v = b
+                .suivi
+                .as_ref()
+                .unwrap()
+                .verifier_files(&b, interruption(g));
             hal::log(format_args!(
                 "FILES7 g={g} intel={} tx={},{},{} rx={},{},{} retenu={}",
-                b.intel as u8, v.tx.depots, v.tx.termines, v.tx.soldes,
-                v.rx.depots, v.rx.termines, v.rx.soldes, interruption(g) as u8
+                b.intel as u8,
+                v.tx.depots,
+                v.tx.termines,
+                v.tx.soldes,
+                v.rx.depots,
+                v.rx.termines,
+                v.rx.soldes,
+                interruption(g) as u8
             ));
             if interruption(g) {
                 verifier_retenu(&b);

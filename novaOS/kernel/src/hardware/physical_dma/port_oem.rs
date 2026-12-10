@@ -658,13 +658,13 @@ pub(crate) mod retrait {
         }
     }
 
-    use super::super::suivi_irq::files::Bilan;
+    use super::super::suivi_irq::files::Constat as ConstatFiles;
     pub(crate) trait Autorite<K> {
         // Réservé au retrait actif. Lecture privilégiée indépendante du
         // rapport pilote, sous la garde de la même cible et du même lot.
         // Après Rendre, ne consulter que les observations déjà épinglées
         // et les sources RAM fermées, jamais reprendre le PHY.
-        fn files(&self, _: &K, _: acquits::Cible) -> Option<Bilan> {
+        fn files(&self, _: &K, _: acquits::Cible) -> Option<ConstatFiles<acquits::Cible>> {
             None
         }
         // Absence bloquante pour tout cycle actif. Aucun changement de la
@@ -988,13 +988,13 @@ pub(crate) mod retrait {
         borne(p, r, cle, lot, cible)?;
         let avant = r.corroborer(cle)?;
         let files = if route_active.is_some() {
-            Some(r.files(cle, cible)?)
+            Some(r.files(cle, cible)?.pour(&cible)?)
         } else {
             None
         };
         let verifier_files = |r: &R| {
             if let Some(attendu) = files {
-                (r.files(cle, cible)? == attendu).then_some(())?;
+                (r.files(cle, cible)?.pour(&cible)? == attendu).then_some(())?;
             }
             Some(())
         };
