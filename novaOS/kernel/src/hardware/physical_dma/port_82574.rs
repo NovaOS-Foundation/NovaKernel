@@ -660,7 +660,7 @@ impl Port {
             c.incarnation, c.epoque, c.sid, c.did, n, c.index, c.vecteur, d, iec, avant, apres
         ));
         // Une pénurie du témoin CPU ne peut annuler le retrait matériel achevé.
-        if super::banc_q35::qualifier_reemploi() {
+        if super::banc_q35::qualifier_reemploi(self.token.incarnation) {
             Ok(())
         } else {
             Err(Error::Exhausted)

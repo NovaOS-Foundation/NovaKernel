@@ -36,12 +36,19 @@ pub extern "C" fn nova_vtd_reemploi_observable() {
     core::hint::black_box(0x5d03u64);
 }
 
-// Comparaison Q35 mono-émetteur. Retenir la première série CPU, déjà
-// rendue par le domaine, force des cadres disjoints sans changer l'allocateur.
+// Comparaison Q35 mono-émetteur. Garder la première série CPU déjà
+// rendue par le domaine, puis choisir le moment de sa libération.
+// Seule la marche des tables établit les cadres que l'allocateur fournit.
 // Ces huit cadres sont la géométrie du banc (quatre tables et quatre pages).
 type SerieCpu = [Option<memory::KernelFrame>; 8];
 static TEMOIN_CPU: crate::sched::sync::Mutex<Option<SerieCpu>> =
     crate::sched::sync::Mutex::new(None);
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub extern "C" fn nova_vtd_marques_observables() {
+    core::hint::black_box(0x5d07u64);
+}
 
 fn rendre_temoin() -> bool {
     let mut garde = TEMOIN_CPU.lock();
@@ -55,8 +62,10 @@ fn rendre_temoin() -> bool {
     }) {
         return false;
     }
+    nova_vtd_marques_observables();
     crate::heap::with_pages(|m| {
-        for cadre in garde.take().unwrap().into_iter().flatten() {
+        let Some(serie) = garde.take() else { return Ok(false) };
+        for cadre in serie.into_iter().flatten() {
             m.release_kernel_frame(cadre);
         }
         Ok(true)
@@ -66,8 +75,11 @@ fn rendre_temoin() -> bool {
 
 /// Huit allocations CPU ordinaires après le WAIT de retrait. Le témoin
 /// extérieur connaît les huit adresses par sa propre marche des tables.
-pub(super) fn qualifier_reemploi() -> bool {
-    let mut garde = (boot::scenario() == b"vtd-natif-multi-neuf").then(|| TEMOIN_CPU.lock());
+pub(super) fn qualifier_reemploi(incarnation: u64) -> bool {
+    let retenir = incarnation == 1 && matches!(
+        boot::scenario(), b"vtd-natif-multi-neuf" | b"vtd-natif-multi-reprise"
+    );
+    let mut garde = retenir.then(|| TEMOIN_CPU.lock());
     crate::heap::with_pages(|m| {
         let mut cadres = [const { None }; 8];
         let mut complet = true;
@@ -358,6 +370,7 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
                 | b"vtd-natif-initpartielle"
                 | b"vtd-natif-multi-msi"
                 | b"vtd-natif-multi-neuf"
+                | b"vtd-natif-multi-reprise"
                 | b"vtd-natif-multi-icmp"
                 | b"vtd-natif-multi-msix"
                 | b"vtd-natif-multi-faute"
@@ -789,6 +802,12 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
                 "VTDM admission incarnation={} epoque={}",
                 actif.incarnation, actif.epoch
             ));
+            if cas == b"vtd-natif-multi-reprise" && ancien.is_some() {
+                // Aucun droit DMA sur le témoin. Retour par la voie ordinaire,
+                // après le retrait complet précédent et avant la nouvelle file.
+                verifier(rendre_temoin(), "cadres CPU avant seconde installation")?;
+                hal::log(format_args!("BAIL5 temoin CPU avant installation marques=8 rendus=8"));
+            }
             let cle =
                 super::port_82574::installer(actif, bar, a.rid, aperture_msix).map_err(|e| {
                     natif::quarantaine(actif);
