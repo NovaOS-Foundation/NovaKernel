@@ -563,6 +563,10 @@ mod retrait_efi {
                 && [cpu.ebx, cpu.ecx, cpu.edx] == [0x54474354, 0x43544743, 0x47435447]
         );
         let (r, somme) = lire().expect("remise NVS ou sortie EFI absente");
+        // Rapprochement indépendant avec le journal EFI, y compris les refus.
+        for (i, groupe) in r.chunks_exact(4).enumerate() {
+            crate::hal::log(format_args!("RETRAIT LU {i} {groupe:?}"));
+        }
         let ok = somme && ferme(&r);
         crate::hal::log(format_args!(
             "RETRAIT NVS2 EBS1 INTACT SHA={} LOT={} FIN={} RETENU SANS_LIVE",
