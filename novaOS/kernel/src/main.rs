@@ -107,7 +107,7 @@ pub extern "C" fn nova_start() -> ! {
 
 fn main_thread() {
     #[cfg(all(target_arch = "x86_64", feature = "retrait-efi-ram"))]
-    if boot::scenario() == b"retrait-efi-ram" {
+    if cfg!(feature = "retrait-efi-ram") {
         assert!(boot::maintien_demande(), "réponse Keep IOMMU absente");
         retrait_efi::executer();
     }
@@ -518,8 +518,8 @@ mod retrait_efi {
     use sha2::{Digest, Sha256};
     const BASE: u64 = 0x0600_0000;
     const LOT: u64 = 17; // Unique bail de cette VM mono-CPU, jamais persistant.
-    fn lire() -> Option<([u64; 32], bool)> {
-        let mut h = [0u8; 304];
+    fn lire() -> Option<([u64; 32], bool, bool)> {
+        let mut h = [0u8; 312];
         let mut page = alloc::vec![0u8;4096];
         if !crate::memory::firmware::copier_nvs_banc(BASE, &mut h)
             || !crate::memory::firmware::copier_nvs_banc(BASE + 4096, &mut page)
@@ -532,10 +532,11 @@ mod retrait_efi {
             *x = u64::from_le_bytes(b.try_into().ok()?)
         }
         // Notification de sortie unique et témoin intact pendant son rappel.
-        if h[288..296] != 1u64.to_le_bytes() || h[296..] != LOT.to_le_bytes() {
+        if h[288..296] != 1u64.to_le_bytes() || h[296..304] != LOT.to_le_bytes() {
             return None;
         }
-        Some((r, Sha256::digest(&h[..256])[..] == h[256..288]))
+        // Le compteur tardif reste inscriptible par la garde après scellement.
+        Some((r, Sha256::digest(&h[..256])[..] == h[256..288], h[304..312] == [0;8]))
     }
     fn ferme(r: &[u64; 32]) -> bool {
         // Le premier binding est porté par l'image. Le second a son propre
@@ -545,7 +546,7 @@ mod retrait_efi {
             .iter()
             .enumerate()
             .all(|(i, x)| *x != 0 && !ids[..i].contains(x));
-        r[..3]==[0x32544552564f4e,1,LOT] && identites && r[5]==r[3] && r[9]==BASE+4096
+        r[..3]==[0x32544552564f4e,2,LOT] && identites && r[5]==r[3] && r[9]==BASE+4096
             // Stop enfant puis parent, succès, aucune ouverture résiduelle
             // de la cible, autre binding et Block I/O inchangés, aucune perte.
             && r[10..16]==[12,0,0,1,1,0]
@@ -554,7 +555,9 @@ mod retrait_efi {
             // Soldes, traduction et route du bail RAM retirées à sa génération.
             && r[18..24]==[0,0,0,0,LOT,LOT]
             && r[24]==4 && (1..=32).contains(&r[25]) && r[26]==1 && r[27]==LOT
-            && r[28..]==[0;4]
+            // Fiche CPU rendue pendant Stop enfant ou parent, quatre contrôles
+            // du prêt et du voisin. Aucun droit de réemploi ne découle de ces contrôles.
+            && matches!(r[28],2|3) && r[29..]==[1,15,1]
     }
     pub(super) fn executer() -> ! {
         let cpu = core::arch::x86_64::__cpuid(0x40000000);
@@ -562,15 +565,16 @@ mod retrait_efi {
             crate::boot::scenario() == b"retrait-efi-ram"
                 && [cpu.ebx, cpu.ecx, cpu.edx] == [0x54474354, 0x43544743, 0x47435447]
         );
-        let (r, somme) = lire().expect("remise NVS ou sortie EFI absente");
+        let (r, somme, stable) = lire().expect("remise NVS ou sortie EFI absente");
         // Rapprochement indépendant avec le journal EFI, y compris les refus.
         for (i, groupe) in r.chunks_exact(4).enumerate() {
             crate::hal::log(format_args!("RETRAIT LU {i} {groupe:?}"));
         }
-        let ok = somme && ferme(&r);
+        let ok = somme && stable && ferme(&r);
         crate::hal::log(format_args!(
-            "RETRAIT NVS2 EBS1 INTACT SHA={} LOT={} FIN={} RETENU SANS_LIVE",
+            "RETRAIT NVS2 EBS1 INTACT SHA={} STABLE={} LOT={} FIN={} RETENU SANS_LIVE",
             somme as u8,
+            stable as u8,
             r[2],
             if ok { "FERME_RAM" } else { "QUARANTAINE" }
         ));
