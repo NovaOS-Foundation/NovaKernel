@@ -335,6 +335,8 @@ pub(crate) mod ethernet {
     }
 
     pub(in crate::sched::process::ipc) struct Bail {
+        #[cfg(feature = "ethernet-net3-ram")]
+        suivi: Option<commun::Suivi>,
         titulaire: Pid,
         cle: u64,
         noeud: Reference,
@@ -360,6 +362,15 @@ pub(crate) mod ethernet {
 
     impl Bail {
         pub(in crate::sched::process::ipc) fn depart(&mut self, p: Pid) {
+            #[cfg(feature = "ethernet-net3-ram")]
+            if self
+                .suivi
+                .as_ref()
+                .is_some_and(|v| v.roles.iter().any(|r| r.0 == p))
+                && self.phase != Phase::Ferme
+            {
+                self.phase = Phase::Incertain;
+            }
             if p == self.titulaire {
                 self.mort = true;
                 if self.phase != Phase::Ferme {
@@ -701,6 +712,10 @@ pub(crate) mod ethernet {
         size: u64,
     ) -> Option<Res<u64>> {
         s.ipc.bail.as_ref()?;
+        #[cfg(feature = "ethernet-net3-ram")]
+        if s.ipc.bail.as_ref()?.suivi.is_some() {
+            return Some(commun::appel(s, p, key, addr, size));
+        }
         Some(appel(s, p, key, addr, size))
     }
 
@@ -831,6 +846,8 @@ pub(crate) mod ethernet {
                         .unwrap();
                         let noeud = s.ipc.lookup(p, cle, SEND).unwrap().id;
                         s.ipc.bail = Some(Bail {
+                            #[cfg(feature = "ethernet-net3-ram")]
+                            suivi: None,
                             titulaire: p,
                             cle,
                             noeud,
@@ -934,8 +951,355 @@ pub(crate) mod ethernet {
         for (intel, g) in [(true, 10), (false, 11)] {
             reseau(intel, g);
         }
+        #[cfg(feature = "ethernet-net3-ram")]
+        for (intel, g) in [(true, 12), (false, 13)] {
+            reseau(intel, g);
+        }
+        #[cfg(feature = "ethernet-net3-ram")]
+        with(|s| {
+            for (i, b) in s.ipc.restes.iter_mut().enumerate() {
+                let b = b.as_mut().unwrap();
+                assert!(b.mort && b.phase == Phase::Incertain && b.generation == 12 + i as u64);
+                assert!(b.suivi.as_ref().unwrap().fin(true));
+                verifier_retenu(b);
+            }
+            hal::log(format_args!("NET3 fin retenus=2 anciens=7"));
+            assert_eq!(s.ipc.retenus.iter().flatten().count(), 7);
+        });
     }
 
+    // Protocole privé du seul banc RAM. Les trois rôles passent par PORTAL.
+    // Les adresses de descripteurs sont des valeurs du modèle, jamais des pointeurs.
+    #[cfg(feature = "ethernet-net3-ram")]
+    mod commun {
+        use super::*;
+        #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+        enum Etape {
+            Libre,
+            Propose,
+            Emis,
+            Lu,
+            Consomme,
+            Retour,
+            Pret,
+            Rempli,
+            RetourRx,
+            Livre,
+            Clos,
+        }
+        use Etape::*;
+        const ST: usize = 0;
+        const PIL: usize = 1;
+        const PAIR: usize = 2;
+        pub(super) struct Suivi {
+            pub(super) roles: [(Pid, u64, Reference); 3],
+            etat: Etape,
+            serie: u64,
+            rx: u64,
+            tx_len: usize,
+            rx_len: usize,
+            fragment: Option<(u8, usize, usize)>,
+            lien: bool,
+            coupe: bool,
+            bloque: bool,
+            reprise: bool,
+            tx: bool,
+            pret: bool,
+            empreinte: u64,
+            refus: bool,
+            pub(super) copie: alloc::vec::Vec<u8>,
+        }
+        impl Suivi {
+            pub(super) fn neuf(roles: [(Pid, u64, Reference); 3]) -> Self {
+                Self {
+                    roles,
+                    etat: Libre,
+                    serie: 1,
+                    rx: 0,
+                    tx_len: 0,
+                    rx_len: 0,
+                    fragment: None,
+                    lien: true,
+                    coupe: false,
+                    bloque: false,
+                    reprise: false,
+                    tx: false,
+                    pret: false,
+                    empreinte: 0xcbf29ce484222325,
+                    refus: false,
+                    copie: alloc::vec::Vec::new(),
+                }
+            }
+            pub(super) fn compte(&self) -> (u64, u64, u64, bool, bool) {
+                (self.serie - 1, self.rx, self.empreinte, self.tx, self.pret)
+            }
+            pub(super) fn taille(&self) -> usize {
+                self.tx_len
+            }
+            pub(super) fn fin(&self, incident: bool) -> bool {
+                self.coupe
+                    && self.bloque
+                    && self.reprise
+                    && self.refus
+                    && self.fragment.is_none()
+                    && if incident {
+                        self.etat == Lu && self.tx && self.pret
+                    } else {
+                        self.etat == Clos && !self.tx && !self.pret
+                    }
+            }
+            fn noter(&mut self, sens: u8, octets: &[u8]) {
+                for x in [sens]
+                    .into_iter()
+                    .chain((octets.len() as u16).to_le_bytes())
+                    .chain(octets.iter().copied())
+                {
+                    self.empreinte = (self.empreinte ^ u64::from(x)).wrapping_mul(0x100000001b3);
+                }
+            }
+            fn descripteur(&self, intel: bool, op: u8, n: usize) -> [u8; 16] {
+                let mut d = [0; 16];
+                let i = (self.serie - 1) % 256;
+                let j = self.rx % 256;
+                match op {
+                    21 | 22 | 23 | 24 => {
+                        let a = (0x100000u64 + i * 2048).to_le_bytes();
+                        let len = (self.tx_len as u16).to_le_bytes();
+                        if intel {
+                            d[..8].copy_from_slice(&a);
+                            d[8..10].copy_from_slice(&len);
+                            d[11] = 11;
+                            d[12] = u8::from(op >= 23);
+                        } else if op >= 23 {
+                            d[0] = (i as u8).wrapping_add(1)
+                        } else {
+                            d[..2].copy_from_slice(&len);
+                            d[7] = 128;
+                            d[8..].copy_from_slice(&a)
+                        }
+                    }
+                    25 | 26 => d[..8].copy_from_slice(&(0x200000u64 + j * 2048).to_le_bytes()),
+                    27 | 28 => {
+                        if intel {
+                            d[8] = 3;
+                            d[12..14].copy_from_slice(&(n as u16).to_le_bytes())
+                        } else {
+                            d[2..4].copy_from_slice(&((j as u16) * 16 + 1).to_le_bytes());
+                            d[12..14].copy_from_slice(&(n as u16 + 4).to_le_bytes());
+                            d[15] = 128
+                        }
+                    }
+                    _ => {}
+                }
+                d
+            }
+            // Un seul échange en vol. Le pair seul livre les complétions.
+            // Le crédit TX et le prêt RX restent dus jusqu'à la confirmation
+            // du pilote après décodage. La station confirme ensuite les octets RX.
+            fn traiter(
+                &mut self,
+                intel: bool,
+                role: usize,
+                w: &mut [u8; 128],
+                page: &mut [u8; 4096],
+            ) -> Res<()> {
+                let op = w[0];
+                let n = u16::from_le_bytes([w[24], w[25]]) as usize;
+                let i = u16::from_le_bytes([w[26], w[27]]) as usize;
+                if w[1..8] != [0; 7]
+                    || w[16..24] != self.serie.to_le_bytes()
+                    || w[28..32] != [0; 4]
+                    || n > 1514
+                    || (n != 0 && n < 60)
+                    || i > n
+                    || (i == n && i != 0)
+                    || self.fragment.map_or(i != 0, |f| f != (op, n, i))
+                {
+                    return Err(REFUSED);
+                }
+                let lire = matches!(op, 22 | 24 | 26 | 28);
+                let donnees = matches!(op, 20 | 21 | 22 | 27 | 28 | 29);
+                let fin = if donnees { (i + 80).min(n) } else { i };
+                let taille = fin - i;
+                if (!donnees && i != 0)
+                    || w[48 + taille..].iter().any(|&v| v != 0)
+                    || (lire && w[32..].iter().any(|&v| v != 0))
+                {
+                    return Err(REFUSED);
+                }
+                let d = self.descripteur(intel, op, n);
+                if !lire && w[32..48] != d {
+                    return Err(REFUSED);
+                }
+                let complet = !donnees || fin == n;
+                let buf = &mut w[48..48 + taille];
+                match (role, op, self.etat) {
+                    (ST, 20, Libre) if n > 0 && self.lien && !self.tx && !self.pret => {
+                        page[i..fin].copy_from_slice(buf);
+                        if complet {
+                            self.tx_len = n;
+                            self.rx_len = 0;
+                            self.etat = Propose
+                        }
+                    }
+                    (PAIR, 30, Propose) if n == 0 && self.lien && !self.coupe => {
+                        self.lien = false;
+                        self.coupe = true;
+                    }
+                    (PAIR, 31, Propose) if n == 0 && !self.lien && self.bloque => {
+                        self.lien = true;
+                        self.reprise = true;
+                    }
+                    (PIL, 21, Propose) if n == self.tx_len && page[i..fin] == *buf => {
+                        if !self.lien {
+                            self.bloque = true;
+                            return Err(REFUSED);
+                        }
+                        if complet {
+                            self.tx = true;
+                            self.etat = Emis
+                        }
+                    }
+                    (PAIR, 22, Emis) if n == self.tx_len => {
+                        buf.copy_from_slice(&page[i..fin]);
+                        if complet {
+                            self.etat = Lu
+                        }
+                    }
+                    (PAIR, 23, Lu) if !self.pret => {
+                        self.rx_len = n;
+                        self.etat = Consomme
+                    }
+                    (PIL, 24, Consomme) if n == self.rx_len => self.etat = Retour,
+                    (PIL, 32, Retour) if n == 0 && self.tx => {
+                        self.tx = false;
+                        self.etat = if self.rx_len == 0 { Livre } else { Pret }
+                    }
+                    (PIL, 25, Pret | Lu) if n == 0 && !self.pret => {
+                        self.pret = true;
+                    }
+                    (PAIR, 26, Pret) if n == 0 && self.pret => self.etat = Rempli,
+                    (PAIR, 27, Rempli) if n == self.rx_len && self.pret => {
+                        page[2048 + i..2048 + fin].copy_from_slice(buf);
+                        if complet {
+                            self.etat = Livre
+                        }
+                    }
+                    (PIL, 28, Livre) if n == self.rx_len && self.pret => {
+                        buf.copy_from_slice(&page[2048 + i..2048 + fin]);
+                        if complet {
+                            self.etat = RetourRx
+                        }
+                    }
+                    (PIL, 33, RetourRx) if n == 0 && self.pret => {
+                        self.pret = false;
+                        self.etat = Livre
+                    }
+                    (ST, 29, Livre)
+                        if !self.tx
+                            && !self.pret
+                            && n == self.rx_len
+                            && page[2048 + i..2048 + fin] == *buf =>
+                    {
+                        if complet {
+                            self.noter(0, &page[..self.tx_len]);
+                            if n > 0 {
+                                self.noter(1, &page[2048..2048 + n]);
+                                self.rx = self.rx.checked_add(1).ok_or(REFUSED)?
+                            }
+                            self.serie = self.serie.checked_add(1).ok_or(REFUSED)?;
+                            page.fill(0);
+                            self.etat = Libre;
+                        }
+                    }
+                    (PIL, 34, Libre) if n == 0 && !self.tx && !self.pret => self.etat = Clos,
+                    _ => return Err(REFUSED),
+                }
+                if op == 21 {
+                    page[1600..1616].copy_from_slice(&d)
+                }
+                if op == 25 {
+                    page[1616..1632].copy_from_slice(&d)
+                }
+                if lire {
+                    w[32..48].copy_from_slice(&d)
+                }
+                self.fragment = if complet { None } else { Some((op, n, fin)) };
+                Ok(())
+            }
+        }
+        pub(super) fn appel(s: &mut Core, p: Pid, key: u64, addr: u64, size: u64) -> Res<u64> {
+            let b = s.ipc.bail.as_ref().ok_or(DENIED)?;
+            let suivi = b.suivi.as_ref().ok_or(DENIED)?;
+            let role = suivi
+                .roles
+                .iter()
+                .position(|&(id, k, _)| id == p && k == key)
+                .ok_or(DENIED)?;
+            if b.mort || matches!(b.phase, Phase::Ferme | Phase::Incertain) {
+                return Err(REVOKED);
+            }
+            let noeud = s.ipc.lookup(p, key, SEND)?;
+            if noeud.id != suivi.roles[role].2 || noeud.rights != SEND {
+                return Err(DENIED);
+            }
+            let e = s.processes.get(p).space.as_ref().ok_or(REVOKED)?;
+            let b = s.ipc.bail.as_mut().unwrap();
+            let mut w = [0; 128];
+            if size != 128 || addr % 8 != 0 {
+                return Err(BAD_ARGUMENT);
+            }
+            if !heap::with_pages(|m| {
+                Ok(e.writable(m, addr, 128) && e.copy_from_user(m, addr, &mut w))
+            })
+            .unwrap()
+            {
+                return Err(BAD_ADDRESS);
+            }
+            let g = b.generation;
+            if w[8..16] != g.to_le_bytes() {
+                if role == PIL && w[8..16] == (g - 1).to_le_bytes() {
+                    b.suivi.as_mut().unwrap().refus = true
+                }
+                return Err(REFUSED);
+            }
+            if b.commande_ram & (1 << 10) == 0 {
+                return Err(REFUSED);
+            }
+            if role == PIL && w[0] == 5 && b.etape == 1 {
+                b.preparer(&mut w)?;
+            } else {
+                if b.etape != 2 {
+                    return Err(REFUSED);
+                }
+                // Cadre entier privé et exclusif sous verrou du domaine, jamais projeté.
+                let page = unsafe { &mut *(b.cadre.alias() as *mut [u8; 4096]) };
+                let suivi = b.suivi.as_mut().unwrap();
+                suivi.traiter(b.intel, role, &mut w, page)?;
+                if suivi.tx {
+                    page[1632..1640].copy_from_slice(&g.to_le_bytes());
+                }
+                if suivi.etat == Clos {
+                    b.phase = Phase::Ferme
+                }
+            }
+            if !heap::with_pages(|m| Ok(e.copy_to_user(m, addr, &w))).unwrap() {
+                b.phase = Phase::Incertain;
+                return Err(BAD_ADDRESS);
+            }
+            Ok(128)
+        }
+    }
+
+    #[cfg(feature = "ethernet-net3-ram")]
+    fn verifier_retenu(b: &Bail) {
+        let n = b.suivi.as_ref().unwrap().taille();
+        let p = unsafe { &*(b.cadre.alias() as *const [u8; 4096]) };
+        assert_eq!(b.suivi.as_ref().unwrap().copie.as_slice(), &p[..]);
+        assert!(p[..n].ends_with(&[0x5a; 256]));
+        assert!(p[1600..1616] != [0; 16] && p[1616..1632] != [0; 16]);
+        assert_eq!(p[1632..1640], b.generation.to_le_bytes());
+    }
     // Trois espaces sans PORTAL matériel. L'image de test seule connaît
     // cette boîte de mesure dans chaque page de configuration privée.
     #[cfg(feature = "ethernet-net2-ram")]
@@ -964,6 +1328,12 @@ pub(crate) mod ethernet {
                 let (ba, ab_r) = canal(b, a);
                 let (bc, cb_r) = canal(b, c);
                 let (cb, bc_r) = canal(c, b);
+                #[cfg(feature = "ethernet-net3-ram")]
+                let roles = [a, b, c].map(|p| {
+                    let k = s.ipc.create(p).unwrap();
+                    reduire(&mut s.ipc, p, k, SEND);
+                    (p, k, s.ipc.lookup(p, k, SEND).unwrap().id)
+                });
                 let espaces = [a, b, c].map(|p| s.processes.get(p).space.as_ref().unwrap());
                 assert!(
                     espaces[0].id() != espaces[1].id()
@@ -971,17 +1341,59 @@ pub(crate) mod ethernet {
                         && espaces[0].id() != espaces[2].id()
                 );
                 heap::with_pages(|m| {
-                    for (e, config) in espaces.into_iter().zip([
-                        [31, intel as u64, g, ab, ab_r, 0, 0],
-                        [32, intel as u64, g, ba, ba_r, bc, bc_r],
-                        [33, intel as u64, g, cb, cb_r, 0, 0],
-                    ]) {
+                    #[cfg(feature = "ethernet-net3-ram")]
+                    let cadre = m.take_kernel_frame()?;
+                    for (_i, (e, config)) in espaces
+                        .into_iter()
+                        .zip([
+                            [31, intel as u64, g, ab, ab_r, 0, 0],
+                            [32, intel as u64, g, ba, ba_r, bc, bc_r],
+                            [33, intel as u64, g, cb, cb_r, 0, 0],
+                        ])
+                        .enumerate()
+                    {
+                        #[cfg(feature = "ethernet-net3-ram")]
+                        {
+                            assert!(e.sans_cadre(m, &cadre));
+                            for autre in s.ipc.restes.iter().flatten() {
+                                assert!(e.sans_cadre(m, &autre.cadre));
+                                verifier_retenu(autre)
+                            }
+                            e.write_data(m, 7, roles[_i].1);
+                            e.write_data(m, 8, u64::from(g >= 12));
+                            e.write_data(m, 9, b.number);
+                        }
                         for cadre in s.ipc.retenus.iter().flatten() {
                             assert!(e.sans_cadre(m, cadre));
                         }
                         for (i, v) in config.into_iter().enumerate() {
                             e.write_data(m, i, v);
                         }
+                    }
+                    #[cfg(feature = "ethernet-net3-ram")]
+                    {
+                        unsafe { (*(cadre.alias() as *mut [u8; 4096])).fill(0) }
+                        s.ipc.bail = Some(Bail {
+                            titulaire: b,
+                            cle: roles[1].1,
+                            noeud: roles[1].2,
+                            generation: g,
+                            intel,
+                            cas: 0,
+                            etape: 1,
+                            horloge: 0,
+                            en_vol: 0,
+                            offres: 0,
+                            livres: 0,
+                            prets: [None; 2],
+                            commande_ram: 1 << 10,
+                            cadre,
+                            phase: Phase::Libre,
+                            mort: false,
+                            tiers: false,
+                            rappel: false,
+                            suivi: Some(commun::Suivi::neuf(roles)),
+                        });
                     }
                     Ok(())
                 })
@@ -1063,15 +1475,71 @@ pub(crate) mod ethernet {
                 e.0.number, r[0], r[1], r[2], r[3], r[4]
             ));
         }
+        #[cfg(feature = "ethernet-net3-ram")]
+        {
+            let perdu = g >= 12;
+            assert_eq!(
+                tests,
+                [
+                    410,
+                    404,
+                    if perdu { 1 } else { 0 },
+                    u64::from(perdu),
+                    u64::from(perdu),
+                    if perdu { TIMED_OUT } else { 0 }
+                ]
+            );
+            with(|s| {
+                let b = s.ipc.bail.as_mut().unwrap();
+                if perdu {
+                    let page = unsafe { &*(b.cadre.alias() as *const [u8; 4096]) };
+                    b.suivi.as_mut().unwrap().copie.extend_from_slice(page);
+                }
+                let suivi = b.suivi.as_ref().unwrap();
+                assert!(!b.mort && b.commande_ram == 1 << 10 && suivi.fin(perdu));
+                let (tx, rx, h, t, r) = suivi.compte();
+                assert_eq!((tx, rx, h), (attendu[0], attendu[1], attendu[4]));
+                assert_eq!((t, r), (perdu, perdu));
+                if perdu {
+                    verifier_retenu(b)
+                }
+                hal::log(format_args!(
+                    "NET3 courtier g={g} tx={tx} rx={rx} empreinte={h:016x} ancienne=refusee lien=coupe_refus_reprise en_vol={},{}",
+                    t as u8, r as u8
+                ));
+            });
+        }
         let [station, pilote, pair] = enfants;
         word(pilote.0, 18, Some(0));
-        assert_eq!(pilote.join(), Outcome::Exit(TIMED_OUT));
+        assert_eq!(
+            pilote.join(),
+            Outcome::Exit(if cfg!(feature = "ethernet-net3-ram") && g < 12 {
+                0
+            } else {
+                TIMED_OUT
+            })
+        );
+        #[cfg(feature = "ethernet-net3-ram")]
+        with(|s| {
+            let b = s.ipc.bail.as_ref().unwrap();
+            assert!(b.mort && s.ipc.lookup(b.titulaire, b.cle, SEND).is_err());
+            assert_eq!(
+                b.phase,
+                if g >= 12 {
+                    Phase::Incertain
+                } else {
+                    Phase::Ferme
+                }
+            );
+        });
         for e in [station, pair] {
             word(e.0, 18, Some(0));
             while word(e.0, 18, None) != 2 {
                 assert!(ticks() < fin);
                 sleep(1);
             }
+            #[cfg(feature = "ethernet-net3-ram")]
+            assert_eq!(word(e.0, 31, None), REVOKED);
             let erreur = word(e.0, 30, None);
             assert_eq!(erreur, DENIED);
             hal::log(format_args!(
@@ -1081,6 +1549,30 @@ pub(crate) mod ethernet {
             word(e.0, 18, Some(0));
             assert_eq!(e.join(), Outcome::Exit(0));
         }
+        #[cfg(feature = "ethernet-net3-ram")]
+        with(|s| {
+            let b = s.ipc.bail.take().unwrap();
+            for &(p, k, _) in &b.suivi.as_ref().unwrap().roles {
+                assert!(s.ipc.lookup(p, k, SEND).is_err())
+            }
+            if g >= 12 {
+                verifier_retenu(&b);
+                let slot = &mut s.ipc.restes[(g - 12) as usize];
+                assert!(slot.is_none());
+                *slot = Some(alloc::boxed::Box::new(b));
+            } else {
+                unsafe { (*(b.cadre.alias() as *mut [u8; 4096])).fill(0) }
+                heap::with_pages(|m| {
+                    m.release_kernel_frame(b.cadre);
+                    Ok(())
+                })
+                .unwrap();
+            }
+            hal::log(format_args!(
+                "NET3 retrait g={g} portails=revoques cadre={}",
+                if g >= 12 { "retenu" } else { "rendu" }
+            ));
+        });
         hal::log(format_args!(
             "NET2 fin g={g} libres_avant={avant} libres_charge={charge} libres_apres={}",
             libres()

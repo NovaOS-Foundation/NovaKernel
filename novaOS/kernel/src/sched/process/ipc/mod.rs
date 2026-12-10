@@ -202,6 +202,8 @@ pub(crate) struct Domain {
     bail: Option<thread_probe::ethernet::Bail>,
     #[cfg(feature = "ethernet-bail-ram")]
     retenus: [Option<crate::memory::KernelFrame>; 7],
+    #[cfg(feature = "ethernet-net3-ram")]
+    restes: [Option<alloc::boxed::Box<thread_probe::ethernet::Bail>>; 2],
     ends: Endpoints,
     nodes: Nodes,
     locals: Locals,
@@ -225,6 +227,8 @@ impl Domain {
             bail: None,
             #[cfg(feature = "ethernet-bail-ram")]
             retenus: [const { None }; 7],
+            #[cfg(feature = "ethernet-net3-ram")]
+            restes: [const { None }; 2],
             ends: Pool::new(),
             nodes: Pool::new(),
             locals: Pool::new(),
