@@ -629,20 +629,20 @@ mod retrait_efi {
         #[cfg(feature="garde-efi-vtd")]
         let protection = {
             // Dernière observation QMP après les lectures propres du noyau.
-            // COM2 ne permet ni admission ni restitution.
+            // Le port privé Q35 ne permet ni admission ni restitution.
             let v = unite();
             unsafe {
                 use core::arch::asm;
-                asm!("out dx,al", in("dx") 0x2f8u16, in("al") b'J');
+                asm!("out dx,al", in("dx") 0x5e0u16, in("al") b'J');
                 let t = core::arch::x86_64::_rdtsc();
                 loop {
                     let s: u8;
-                    asm!("in al,dx", in("dx") 0x2fdu16, out("al") s);
+                    asm!("in al,dx", in("dx") 0x5e5u16, out("al") s);
                     if s & 1 != 0 { break }
                     assert!(core::arch::x86_64::_rdtsc().wrapping_sub(t) < 5_000_000_000);
                 }
                 let signal: u8;
-                asm!("in al,dx", in("dx") 0x2f8u16, out("al") signal);
+                asm!("in al,dx", in("dx") 0x5e0u16, out("al") signal);
                 assert_eq!(signal, b'j');
             }
             crate::hal::log(format_args!("GARDE TABLES_ET_ACQUITS {}", v as u8));
