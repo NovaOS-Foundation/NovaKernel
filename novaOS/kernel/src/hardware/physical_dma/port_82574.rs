@@ -764,6 +764,23 @@ pub(crate) fn commande(pid: u64, cle: u64, w: &mut [u8]) -> Result<()> {
     ));
     resultat
 }
+// Après la disparition effective du pilote du profil multi, le droit
+// logiciel a disparu même si les deux descripteurs sont encore engagés.
+// "offert" décrit le prêt du courtier, sans présumer l'état DD du moteur.
+pub(super) fn perte_confirmee(t: Token) -> bool {
+    let slot = PORT.lock();
+    slot.as_ref().is_some_and(|p| {
+        p.token == t
+            && p.etat == Etat::Actif
+            && p.offert
+            && p.taille_tx == 60
+            && p.prochain == 0
+            && p.rx == 0
+            && PROPRIETAIRE.load(Ordering::Acquire) == t.owner
+            && AUTORISE.load(Ordering::Acquire) == 0
+    })
+}
+
 pub(super) fn terminer() -> bool {
     let mut slot = PORT.lock();
     AUTORISE.store(0, Ordering::Release);

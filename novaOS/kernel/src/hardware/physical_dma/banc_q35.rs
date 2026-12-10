@@ -80,6 +80,19 @@ pub(super) fn etape_multi(n: u32) {
     }
 }
 
+// Le banc peut différer la réponse du pair jusqu'au retour du processus.
+// Ce point ne commande ni périphérique ni attente de réponse.
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub extern "C" fn nova_vtd_perte_observable() {
+    core::hint::black_box(0x5d05u64);
+}
+
+// Même porte que la collecte DD. Le titre refusé ne doit jamais obtenir les pages.
+fn collecte_interdite(t: super::Token) -> bool {
+    natif::avec_buffers(t, false, |_, _| Ok(())) == Err(super::Error::Denied)
+}
+
 pub(super) fn multi() -> bool {
     boot::scenario().starts_with(b"vtd-natif-multi-")
         || boot::scenario().starts_with(b"vtd-natif-x2multi-")
@@ -650,6 +663,12 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
                     && memory::pinned_dma_frames() == cadres_attendus,
                 "reserve depassee",
             )?;
+            if multi() {
+                hal::log(format_args!(
+                    "BAIL5 reserve pid={owner} demande=5 refus=Exhausted cadres={}",
+                    memory::pinned_dma_frames() - avant
+                ));
+            }
             natif::preparer(token, &[1, 2], 0x1000).map_err(|_| "preparation DMA")?;
             if cas == b"vtd-natif-dmafaute" || faute_voisin {
                 // Le générateur de faute de la fixture ne reçoit aucun argument
@@ -730,7 +749,6 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
                     "ancienne incarnation encore admise",
                 )?;
             }
-            ancien = Some(actif);
             hal::log(format_args!(
                 "VTDM admission incarnation={} epoque={}",
                 actif.incarnation, actif.epoch
@@ -741,6 +759,19 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
                     hal::log(format_args!("VTDM admission pilote refusee {e:?}"));
                     "route ou PHY du pilote"
                 })?;
+            // Le successeur a ses pages et sa route. Un refus ne peut donc
+            // plus être expliqué par la seule absence de file installée.
+            if let Some(precedent) = ancien {
+                if !collecte_interdite(precedent) {
+                    natif::quarantaine(actif);
+                    return Err("collecte ancienne admise");
+                }
+                hal::log(format_args!(
+                    "BAIL5 collecte refusee pid={} incarnation={} epoque={} successeur={owner}",
+                    precedent.owner, precedent.incarnation, precedent.epoch
+                ));
+            }
+            ancien = Some(actif);
             etape_multi(2);
             if cas == b"vtd-natif-icmp" || port_udp() || suite_ip() {
                 observer_registres(r, "propres")?;
@@ -752,6 +783,14 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
             }
             Ok(cle)
         });
+        // Observer AVANT terminer(), qui retire aussi l'autorisation.
+        // Même si le contrôle échoue, exécuter la coupure de sûreté.
+        let perte = !pilote_perdu || ancien.is_some_and(|t| {
+            code == Err("faute Ring 3") && super::port_82574::perte_confirmee(t)
+        });
+        if pilote_perdu && perte {
+            nova_vtd_perte_observable();
+        }
         let retire = super::port_82574::terminer();
         hal::log(format_args!(
             "VTDM pilote Ring3 resultat={code:?} retrait={retire} cadres={} IQH={} FSTS={:x}",
@@ -765,6 +804,20 @@ pub(crate) fn executer(dmar: Vec<u8>) -> Result<(), &'static str> {
             } else {
                 "faute Ring 3"
             };
+            if pilote_perdu {
+                let t = ancien.ok_or("titre perdu absent")?;
+                verifier(
+                    perte && !retire
+                        && physical_domain(t.group, t.owner) == Err(super::Error::Quarantined)
+                        && natif::retirer_ferme(t) == Err(super::Error::Denied)
+                        && collecte_interdite(t),
+                    "droits ou restitution apres perte",
+                )?;
+                hal::log(format_args!(
+                    "BAIL5 quarantaine pid={} incarnation={} epoque={} admission=Quarantined retrait=Denied collecte=Denied",
+                    t.owner, t.incarnation, t.epoch
+                ));
+            }
             let retenus = if faute_voisin { 6 } else { 8 };
             verifier(
                 code == Err(attendu)
