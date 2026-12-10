@@ -658,7 +658,15 @@ pub(crate) mod retrait {
         }
     }
 
+    use super::super::suivi_irq::files::Bilan;
     pub(crate) trait Autorite<K> {
+        // Réservé au retrait actif. Lecture privilégiée indépendante du
+        // rapport pilote, sous la garde de la même cible et du même lot.
+        // Après Rendre, ne consulter que les observations déjà épinglées
+        // et les sources RAM fermées, jamais reprendre le PHY.
+        fn files(&self, _: &K, _: acquits::Cible) -> Option<Bilan> {
+            None
+        }
         // Absence bloquante pour tout cycle actif. Aucun changement de la
         // voie historique fermée qui ne consulte pas ce constat.
         fn repos_actif(&self, _: &K) -> Option<ReposActif> {
@@ -979,6 +987,17 @@ pub(crate) mod retrait {
         let fin = acquits::retirer_dma(&mut r.unite(), cible, irq)?;
         borne(p, r, cle, lot, cible)?;
         let avant = r.corroborer(cle)?;
+        let files = if route_active.is_some() {
+            Some(r.files(cle, cible)?)
+        } else {
+            None
+        };
+        let verifier_files = |r: &R| {
+            if let Some(attendu) = files {
+                (r.files(cle, cible)? == attendu).then_some(())?;
+            }
+            Some(())
+        };
         borne(p, r, cle, lot, cible)?;
         r.fermer_sources(cle)?;
         borne(p, r, cle, lot, cible)?;
@@ -993,13 +1012,16 @@ pub(crate) mod retrait {
         (r.corroborer(cle)? == avant).then_some(())?;
         borne(p, r, cle, lot, cible)?;
         fin.verifier(&r.unite(), cible)?;
+        verifier_files(r)?;
         r.solder_prets(cle, &avant, &fin)?;
+        verifier_files(r)?;
         borne(p, r, cle, lot, cible)?;
         fin.verifier(&r.unite(), cible)?;
         p.appliquer(cle, Ordre::Rendre, Some([acquis, p.initial]))?;
         borne(p, r, cle, lot, cible)?;
         r.confirme_scellement(cle, &avant)?;
         fin.verifier(&r.unite(), cible)?;
+        verifier_files(r)?;
         borne(p, r, cle, lot, cible)
     }
 }

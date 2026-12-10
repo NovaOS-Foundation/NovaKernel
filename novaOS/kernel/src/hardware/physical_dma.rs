@@ -18,10 +18,12 @@ mod port_82574;
 #[allow(dead_code)]
 #[path="physical_dma/port_oem.rs"]
 mod port_oem;
-#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+#[cfg(any(all(target_os = "none", target_arch = "x86_64"), feature = "ethernet-net3-ram"))]
 #[allow(dead_code)]
 #[path = "physical_dma/suivi_irq.rs"]
 mod suivi_irq;
+#[cfg(feature = "ethernet-net3-ram")]
+pub(crate) use suivi_irq::files;
 #[path = "physical_dma/interruptions.rs"]
 pub(crate) mod interruptions;
 #[cfg(any(test, all(target_arch = "x86_64", feature = "live-admission-a8")))]

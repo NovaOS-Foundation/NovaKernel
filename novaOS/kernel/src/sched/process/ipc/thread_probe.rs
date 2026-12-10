@@ -986,6 +986,10 @@ pub(crate) mod ethernet {
     #[cfg(feature = "ethernet-net3-ram")]
     mod commun {
         use super::*;
+        use crate::hardware::physical_dma::files::{Action::*, Bilan, Journal, Sens::*};
+        // La capacité du titulaire est vérifiée avec son PID et le noeud
+        // avant chaque appel. L'alias désigne le cadre privé encore réservé.
+        type Origine = (u64, u64, usize, bool);
         #[derive(Copy, Clone, PartialEq, Eq, Debug)]
         pub(super) enum Etape {
             Libre,
@@ -1007,6 +1011,7 @@ pub(crate) mod ethernet {
         #[cfg(feature = "ethernet-net4-ram")]
         pub(super) type Point = (
             Etape,
+            Bilan,
             (u64, u64, u64, bool, bool),
             usize,
             usize,
@@ -1016,6 +1021,7 @@ pub(crate) mod ethernet {
         pub(super) struct Suivi {
             #[cfg(feature = "ethernet-net4-ram")]
             pub(super) attente: Option<Point>,
+            files: Journal<Origine>,
             pub(super) roles: [(Pid, u64, Reference); 3],
             etat: Etape,
             serie: u64,
@@ -1034,8 +1040,9 @@ pub(crate) mod ethernet {
             pub(super) copie: alloc::vec::Vec<u8>,
         }
         impl Suivi {
-            pub(super) fn neuf(roles: [(Pid, u64, Reference); 3]) -> Self {
+            pub(super) fn neuf(roles: [(Pid, u64, Reference); 3], origine: Origine) -> Self {
                 Self {
+                    files: Journal::neuf(origine),
                     roles,
                     #[cfg(feature = "ethernet-net4-ram")]
                     attente: None,
@@ -1063,6 +1070,7 @@ pub(crate) mod ethernet {
             fn point(&self) -> Point {
                 (
                     self.etat,
+                    self.files.comptes(),
                     self.compte(),
                     self.tx_len,
                     self.rx_len,
@@ -1096,6 +1104,21 @@ pub(crate) mod ethernet {
                         w[0], self.tx as u8, self.pret as u8
                     ));
                 }
+            }
+            pub(super) fn verifier_files(&self, b: &Bail, incident: bool) -> Bilan {
+                let k = (b.generation, b.cle, b.cadre.alias(), b.intel);
+                let (t, r, _, tx, rx) = self.compte();
+                let v = self.files.comptes();
+                assert_eq!((tx, rx), (incident, incident));
+                assert_eq!((v.tx.termines, v.tx.soldes, v.rx.termines, v.rx.soldes), (t,t,r,r));
+                assert_eq!((v.tx.depots, v.rx.depots),
+                    (t.checked_add(u64::from(tx)).unwrap(), r.checked_add(u64::from(rx)).unwrap()));
+                if incident {
+                    assert!(self.files.rapprocher(&k, t, r, r).is_none());
+                } else {
+                    assert_eq!(self.files.rapprocher(&k, t, r, r), Some(v));
+                }
+                v
             }
             pub(super) fn taille(&self) -> usize {
                 self.tx_len
@@ -1162,7 +1185,7 @@ pub(crate) mod ethernet {
             // du pilote après décodage. La station confirme ensuite les octets RX.
             fn traiter(
                 &mut self,
-                intel: bool,
+                origine: Origine,
                 role: usize,
                 w: &mut [u8; 128],
                 page: &mut [u8; 4096],
@@ -1191,12 +1214,19 @@ pub(crate) mod ethernet {
                 {
                     return Err(REFUSED);
                 }
-                let d = self.descripteur(intel, op, n);
+                let d = self.descripteur(origine.3, op, n);
                 if !lire && w[32..48] != d {
                     return Err(REFUSED);
                 }
                 let complet = !donnees || fin == n;
                 let buf = &mut w[48..48 + taille];
+                // Le pair présente les fins, puis le pilote confirme le décodage.
+                // La série IPC est le rang TX. RX ne progresse que si une
+                // réponse existe. Aucun crédit sur une lecture fragmentaire.
+                let mut noter = |sens, action, n: u64| {
+                    let i = (n.checked_sub(1).ok_or(REFUSED)? % 256) as u8;
+                    self.files.noter(&origine, sens, action, n, i).ok_or(REFUSED)
+                };
                 match (role, op, self.etat) {
                     (ST, 20, Libre) if n > 0 && self.lien && !self.tx && !self.pret => {
                         page[i..fin].copy_from_slice(buf);
@@ -1227,7 +1257,8 @@ pub(crate) mod ethernet {
                             return Err(REFUSED);
                         }
                         if complet {
-                            self.tx = true;
+                            noter(Tx, Deposer, self.serie)?;
+                        self.tx = true;
                             self.etat = Emis
                         }
                     }
@@ -1238,19 +1269,23 @@ pub(crate) mod ethernet {
                         }
                     }
                     (PAIR, 23, Lu) if !self.pret => {
+                        noter(Tx, Completer, self.serie)?;
                         self.rx_len = n;
                         self.etat = Consomme
                     }
                     (PIL, 24, Consomme) if n == self.rx_len => self.etat = Retour,
                     (PIL, 32, Retour) if n == 0 && self.tx => {
+                        noter(Tx, Solder, self.serie)?;
                         self.tx = false;
                         self.etat = if self.rx_len == 0 { Livre } else { Pret }
                     }
                     (PIL, 25, Pret | Lu) if n == 0 && !self.pret => {
+                        noter(Rx, Deposer, self.rx.checked_add(1).ok_or(REFUSED)?)?;
                         self.pret = true;
                     }
                     (PAIR, 26, Pret) if n == 0 && self.pret => self.etat = Rempli,
                     (PAIR, 27, Rempli) if n == self.rx_len && self.pret => {
+                        if complet { noter(Rx, Completer, self.rx.checked_add(1).ok_or(REFUSED)?)?; }
                         page[2048 + i..2048 + fin].copy_from_slice(buf);
                         if complet {
                             self.etat = Livre
@@ -1263,6 +1298,7 @@ pub(crate) mod ethernet {
                         }
                     }
                     (PIL, 33, RetourRx) if n == 0 && self.pret => {
+                        noter(Rx, Solder, self.rx.checked_add(1).ok_or(REFUSED)?)?;
                         self.pret = false;
                         self.etat = Livre
                     }
@@ -1283,7 +1319,10 @@ pub(crate) mod ethernet {
                             self.etat = Libre;
                         }
                     }
-                    (PIL, 34, Libre) if n == 0 && !self.tx && !self.pret => self.etat = Clos,
+                    (PIL, 34, Libre) if n == 0 && !self.tx && !self.pret => {
+                        self.files.rapprocher(&origine, self.serie-1, self.rx, self.rx).ok_or(REFUSED)?;
+                        self.etat = Clos
+                    },
                     _ => return Err(REFUSED),
                 }
                 if op == 21 {
@@ -1350,7 +1389,7 @@ pub(crate) mod ethernet {
                 // Cadre entier privé et exclusif sous verrou du domaine, jamais projeté.
                 let page = unsafe { &mut *(b.cadre.alias() as *mut [u8; 4096]) };
                 let suivi = b.suivi.as_mut().unwrap();
-                suivi.traiter(b.intel, role, &mut w, page)?;
+                suivi.traiter((g, b.cle, b.cadre.alias(), b.intel), role, &mut w, page)?;
                 if suivi.tx {
                     page[1632..1640].copy_from_slice(&g.to_le_bytes());
                 }
@@ -1528,12 +1567,12 @@ pub(crate) mod ethernet {
                             livres: 0,
                             prets: [None; 2],
                             commande_ram: 1 << 10,
+                            suivi: Some(commun::Suivi::neuf(roles, (g, roles[1].1, cadre.alias(), intel))),
                             cadre,
                             phase: Phase::Libre,
                             mort: false,
                             tiers: false,
                             rappel: false,
-                            suivi: Some(commun::Suivi::neuf(roles)),
                         });
                         #[cfg(feature = "ethernet-net4-ram")]
                         if reserve + 1 == RESTES {
@@ -1679,6 +1718,11 @@ pub(crate) mod ethernet {
                 #[cfg(feature = "ethernet-net4-ram")]
                 assert!(suivi.attente.is_none());
                 assert!(!b.mort && b.commande_ram == 1 << 10 && suivi.fin(perdu));
+                let v = suivi.verifier_files(b, perdu);
+                hal::log(format_args!(
+                    "FILES7 avant g={g} tx={},{},{} rx={},{},{}",
+                    v.tx.depots, v.tx.termines, v.tx.soldes, v.rx.depots, v.rx.termines, v.rx.soldes
+                ));
                 let (tx, rx, h, t, r) = suivi.compte();
                 assert_eq!((tx, rx, h), (attendu[0], attendu[1], attendu[4]));
                 assert_eq!((t, r), (perdu, perdu));
@@ -1811,6 +1855,12 @@ pub(crate) mod ethernet {
             for &(p, k, _) in &b.suivi.as_ref().unwrap().roles {
                 assert!(s.ipc.lookup(p, k, SEND).is_err())
             }
+            let v = b.suivi.as_ref().unwrap().verifier_files(&b, interruption(g));
+            hal::log(format_args!(
+                "FILES7 g={g} intel={} tx={},{},{} rx={},{},{} retenu={}",
+                b.intel as u8, v.tx.depots, v.tx.termines, v.tx.soldes,
+                v.rx.depots, v.rx.termines, v.rx.soldes, interruption(g) as u8
+            ));
             if interruption(g) {
                 verifier_retenu(&b);
                 #[cfg(not(feature = "ethernet-net4-ram"))]
