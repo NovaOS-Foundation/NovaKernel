@@ -12,6 +12,7 @@ bench = false
 
 [features]
 retrait-efi-ram = []
+garde-efi-vtd = ["retrait-efi-ram"]
 photo-decodeurs = ["novalogs-usb-natif"]
 novalogs-usb-natif = ["collecte-pci"]
 novalogs-diagnostic-q35 = ["collecte-pci", "live-logs-6c-qemu"]

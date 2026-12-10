@@ -559,10 +559,66 @@ mod retrait_efi {
             // du prêt et du voisin. Aucun droit de réemploi ne découle de ces contrôles.
             && matches!(r[28],2|3) && r[29..]==[1,15,1]
     }
+    // Lecture indépendante du profil Q35 fermé. Aucune adresse de table,
+    // de périphérique ou de registre n'est acceptée du producteur.
+    #[cfg(feature = "garde-efi-vtd")]
+    fn unite() -> bool {
+        use crate::memory::firmware::{copier_nvs_banc, registres_garde};
+        const T: u64 = 0x06020000;
+        let Some((cap, avant)) = registres_garde() else {
+            return false;
+        };
+        let mut pages = alloc::vec![0u8;11*4096];
+        let mut voisin = [0u8; 264];
+        if !copier_nvs_banc(T, &mut pages) || !copier_nvs_banc(BASE + 8192, &mut voisin) {
+            return false;
+        }
+        let Some((cap2, apres)) = registres_garde() else {
+            return false;
+        };
+        crate::hal::log(format_args!("GARDE REG {:?} {:?}", avant, apres));
+        let marque = 0x5041495200000004u64.to_le_bytes();
+        if cap != cap2
+            || avant != apres
+            || voisin[..8] != marque
+            || voisin[256..] != marque
+            || avant != [0x87000000, T, T + 9 * 4096, T + 8 * 4096 + 7, 192, 192, 0]
+        {
+            return false;
+        }
+        // Comparaison exhaustive, y compris les entrées absentes. Le DID 1
+        // et l'IRTE 1 ont disparu. Le voisin 00:05.0 garde son propre domaine.
+        let mut attendu = alloc::vec![0u8;11*4096];
+        let mut mot = |o: usize, x: u64| attendu[o..o + 8].copy_from_slice(&x.to_le_bytes());
+        mot(0, T + 4097);
+        mot(4096 + 40 * 16, T + 5 * 4096 + 1);
+        mot(4096 + 40 * 16 + 8, 513);
+        for p in [2, 3, 5, 6] {
+            mot(p * 4096, T + (p as u64 + 1) * 4096 + 3)
+        }
+        mot(7 * 4096 + 8, BASE + 8192 + 3);
+        mot(8 * 4096 + 32, 0xe20001);
+        mot(8 * 4096 + 40, 0x40028);
+        let drains = (((cap >> 54) & 1) << 6) | (((cap >> 55) & 1) << 7);
+        for i in 0..3 {
+            let o = 9 * 4096 + i * 64;
+            let s = 10 * 4096 + (i + 1) * 8;
+            let id = (LOT << 8) + i as u64 + 1;
+            mot(o, if i == 2 { 0x10021 } else { 0x11 });
+            mot(o + 16, drains | if i == 2 { 0x10022 } else { 0x12 });
+            mot(o + 32, if i == 2 { 0x100000014 } else { 4 });
+            mot(o + 48, (id << 32) | 0x65);
+            mot(o + 56, T + s as u64);
+            mot(s, id)
+        }
+        mot(10 * 4096 + 32, 1);
+        pages == attendu
+    }
+
     pub(super) fn executer() -> ! {
         let cpu = core::arch::x86_64::__cpuid(0x40000000);
         assert!(
-            crate::boot::scenario() == b"retrait-efi-ram"
+            crate::boot::scenario() == if cfg!(feature="garde-efi-vtd") { &b"garde-efi-vtd"[..] } else { &b"retrait-efi-ram"[..] }
                 && [cpu.ebx, cpu.ecx, cpu.edx] == [0x54474354, 0x43544743, 0x47435447]
         );
         let (r, somme, stable) = lire().expect("remise NVS ou sortie EFI absente");
@@ -570,7 +626,15 @@ mod retrait_efi {
         for (i, groupe) in r.chunks_exact(4).enumerate() {
             crate::hal::log(format_args!("RETRAIT LU {i} {groupe:?}"));
         }
-        let ok = somme && stable && ferme(&r);
+        #[cfg(feature="garde-efi-vtd")]
+        let protection = {
+            let v = unite();
+            crate::hal::log(format_args!("GARDE TABLES_ET_ACQUITS {}", v as u8));
+            v
+        };
+        #[cfg(not(feature="garde-efi-vtd"))]
+        let protection = true;
+        let ok = protection && somme && stable && ferme(&r);
         crate::hal::log(format_args!(
             "RETRAIT NVS2 EBS1 INTACT SHA={} STABLE={} LOT={} FIN={} RETENU SANS_LIVE",
             somme as u8,
