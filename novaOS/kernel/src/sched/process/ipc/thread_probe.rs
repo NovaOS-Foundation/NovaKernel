@@ -1692,6 +1692,7 @@ pub(crate) mod ethernet {
             });
         }
         let [station, pilote, pair] = enfants;
+        #[cfg(feature = "ethernet-net3-ram")]
         let pilote_id = pilote.0;
         #[cfg(feature = "ethernet-net4-ram")]
         let pair_id = pair.0;
@@ -1713,6 +1714,7 @@ pub(crate) mod ethernet {
                 ));
             }
         }
+        #[cfg(feature = "ethernet-net4-ram")]
         if force {
             let canal = word(pilote_id, 6, None);
             let attend = |s: &Core| {
@@ -1745,7 +1747,8 @@ pub(crate) mod ethernet {
                 verifier_retenu(b);
                 stop_process(s, pilote.0, Outcome::Exit(125), hal::timer::counter());
             });
-        } else {
+        }
+        if !force {
             word(pilote.0, 18, Some(0));
         }
         let code = if force {
@@ -1756,6 +1759,7 @@ pub(crate) mod ethernet {
             TIMED_OUT
         };
         assert_eq!(pilote.join(), Outcome::Exit(code));
+        #[cfg(feature = "ethernet-net4-ram")]
         if force {
             // Le témoin station continue alors que le pair est encore en attente.
             word(station.0, 12, Some(g));
