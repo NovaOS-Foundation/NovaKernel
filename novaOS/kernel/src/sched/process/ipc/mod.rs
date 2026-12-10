@@ -211,6 +211,10 @@ pub(crate) struct Domain {
     restes: [Option<alloc::boxed::Box<thread_probe::ethernet::Bail>>; RESTES],
     #[cfg(feature = "ethernet-net4-ram")]
     derniere_admission: u64,
+    // Après la séquence NET4 seulement. Une place terminale par injection
+    // (sept par famille et une charge ALX). Jamais prêtées au parcours normal.
+    #[cfg(feature = "ethernet-net4-ram")]
+    echecs: [Option<alloc::boxed::Box<thread_probe::ethernet::Bail>>; 15],
     ends: Endpoints,
     nodes: Nodes,
     locals: Locals,
@@ -238,6 +242,8 @@ impl Domain {
             restes: [const { None }; RESTES],
             #[cfg(feature = "ethernet-net4-ram")]
             derniere_admission: 0,
+            #[cfg(feature = "ethernet-net4-ram")]
+            echecs: [const { None }; 15],
             ends: Pool::new(),
             nodes: Pool::new(),
             locals: Pool::new(),

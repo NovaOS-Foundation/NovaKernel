@@ -101,6 +101,158 @@ mod tests {
 /// Seul le courtier construit K et valide la provenance avant chaque appel.
 /// Aucun descripteur matériel ne transporte ce K ou le numéro de tour.
 pub(crate) mod files {
+    // Aucun type PCI physique ni accès x86 dans ce contrôle commun.
+    pub(crate) mod anneaux {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub(crate) enum Mac {
+            Tgp,
+            Alx,
+        }
+        // Plan privé à une file par sens, 256 entrées et tampons de 2 Kio.
+        // Les IOVA proviennent des pages réservées et traduites de cette cible.
+        // Le canal privilégié conserve l'exclusion pendant toute la séquence.
+        // Aucun transport Live, ni adresse MMIO dérivée d'une proposition.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub(crate) struct Bases {
+            pub tx: u64,
+            pub rx: u64,
+            pub retour: Option<u64>,
+        }
+        pub(crate) type MotAnneau = (u16, u8, u32);
+        pub(crate) type PlanAnneaux = [MotAnneau; 10];
+
+        pub(crate) trait CanalAnneaux<C> {
+            fn bases(&self, cible: C) -> Option<Bases>;
+            fn deposer(&self, cible: C, mot: MotAnneau) -> Option<()>;
+            fn observer(&self, cible: C, offset: u16) -> Option<u32>;
+            // ALX charge les pointeurs par impulsion. Exiger l'image prise en
+            // compte, jamais l'écho de l'ordre. Seule la RAM la fournit ici.
+            fn charge_alx(&self, cible: C) -> Option<[u32; 9]>;
+        }
+
+        fn prescription(mac: Mac, b: Bases) -> Option<PlanAnneaux> {
+            let pages = [Some(b.tx), Some(b.rx), b.retour];
+            for (i, &a) in pages.iter().enumerate() {
+                if let Some(p) = a {
+                    if p == 0 || p % 4096 != 0 || pages[..i].contains(&a) {
+                        return None;
+                    }
+                    p.checked_add(4096)?;
+                }
+            }
+            let hi = |p: u64| (p >> 32) as u32;
+            let mots = match mac {
+                Mac::Tgp if b.retour.is_none() => [
+                    (0x3800, b.tx as u32),
+                    (0x3804, hi(b.tx)),
+                    (0x3808, 4096),
+                    (0x3810, 0),
+                    (0x3818, 0),
+                    (0x2800, b.rx as u32),
+                    (0x2804, hi(b.rx)),
+                    (0x2808, 4096),
+                    (0x2810, 0),
+                    (0x2818, 0),
+                ],
+                Mac::Alx => {
+                    let r = b.retour?;
+                    if hi(b.tx) != hi(b.rx) || hi(b.rx) != hi(r) {
+                        return None;
+                    }
+                    [
+                        (0x1544, hi(b.tx)),
+                        (0x1580, b.tx as u32),
+                        (0x1584, 256),
+                        (0x1540, hi(b.rx)),
+                        (0x1550, b.rx as u32),
+                        (0x1560, 256),
+                        (0x1564, 2048),
+                        (0x1568, r as u32),
+                        (0x1578, 256),
+                        (0x1534, 1),
+                    ]
+                }
+                _ => return None,
+            };
+            Some(mots.map(|(o, v)| (o, 32, v)))
+        }
+
+        #[test]
+        fn geometrie_du_lot() {
+            let tx = 0x1_0000_1000;
+            let rx = tx + 4096;
+            let t = Bases {
+                tx,
+                rx,
+                retour: None,
+            };
+            let a = Bases {
+                retour: Some(rx + 4096),
+                ..t
+            };
+            assert_eq!(prescription(Mac::Tgp, t).unwrap()[1], (0x3804, 32, 1));
+            assert_eq!(prescription(Mac::Alx, a).unwrap()[0], (0x1544, 32, 1));
+            assert!(prescription(Mac::Tgp, a).is_none());
+            assert!(prescription(Mac::Alx, t).is_none());
+            for v in [0, tx, rx, rx + 1, 0x1000, u64::MAX - 4095] {
+                assert!(
+                    prescription(
+                        Mac::Alx,
+                        Bases {
+                            retour: Some(v),
+                            ..a
+                        }
+                    )
+                    .is_none()
+                );
+            }
+            for v in [0, tx, rx + 1, u64::MAX - 4095] {
+                assert!(prescription(Mac::Tgp, Bases { rx: v, ..t }).is_none());
+            }
+        }
+
+        pub(crate) fn programmer<C: Copy>(
+            mac: Mac,
+            cible: C,
+            taille: usize,
+            canal: &dyn CanalAnneaux<C>,
+            proposition: PlanAnneaux,
+            mut garde: impl FnMut() -> Option<()>,
+        ) -> Option<()> {
+            garde()?;
+            let bases = canal.bases(cible)?;
+            let plan = prescription(mac, bases)?;
+            if plan != proposition || plan.iter().any(|&(o, _, _)| usize::from(o) + 4 > taille) {
+                return None;
+            }
+            let mut verifier = || {
+                garde()?;
+                (canal.bases(cible)? == bases).then_some(())
+            };
+            let n = if mac == Mac::Alx { 9 } else { 10 };
+            for &mot in &plan[..n] {
+                verifier()?;
+                canal.deposer(cible, mot)?;
+                verifier()?;
+                (canal.observer(cible, mot.0)? == mot.2).then_some(())?;
+            }
+            // Une écriture ultérieure peut avoir changé un mot déjà relu.
+            // Vérifier l'ensemble, notamment avant l'impulsion ALX.
+            for &(o, _, v) in &plan[..n] {
+                verifier()?;
+                (canal.observer(cible, o)? == v).then_some(())?;
+            }
+            if mac == Mac::Alx {
+                verifier()?;
+                canal.deposer(cible, plan[9])?;
+                verifier()?;
+                let charge = canal.charge_alx(cible)?;
+                (charge == core::array::from_fn(|i| plan[i].2)).then_some(())?;
+            }
+            verifier()
+        }
+    }
+
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub(crate) struct Compte {
         pub depots: u64,
