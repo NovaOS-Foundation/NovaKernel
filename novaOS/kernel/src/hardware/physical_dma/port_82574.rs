@@ -781,6 +781,12 @@ pub(super) fn perte_confirmee(t: Token) -> bool {
     })
 }
 
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub extern "C" fn nova_vtd_coupure_observable() {
+    core::hint::black_box(0x5d06u64);
+}
+
 pub(super) fn terminer() -> bool {
     let mut slot = PORT.lock();
     AUTORISE.store(0, Ordering::Release);
@@ -797,6 +803,9 @@ pub(super) fn terminer() -> bool {
         return true;
     }
     let coupe = p.couper().is_ok();
+    if crate::boot::scenario() == b"vtd-natif-multi-piloteperdu" {
+        nova_vtd_coupure_observable();
+    }
     IRQ.bloquer();
     natif::quarantaine(p.token);
     let purge = coupe
