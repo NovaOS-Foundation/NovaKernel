@@ -232,3 +232,34 @@ pub(crate) fn registres_garde() -> Option<(u64, [u64; 7])> {
         )
     })
 }
+
+// Seules les pages de files déjà réservées au voisin du Q35 fermé sont
+// inscriptibles. Aucune table de traduction ne passe dans cette fenêtre.
+// Le domaine conserve ses pages jusqu'à la destruction de cette VM.
+#[cfg(all(target_arch = "x86_64", feature = "suite-pcie"))]
+pub(crate) fn files_voisin() -> Result<usize> {
+    let debut = IO_BASE + 0x00910000;
+    crate::heap::with_pages(|m| {
+        if crate::smp::ONLINE.load(core::sync::atomic::Ordering::Acquire) != 1 {
+            return Err(Error::Geometry);
+        }
+        for i in [3u64, 4, 5, 6, 7] {
+            if i == 6 && cfg!(feature = "voisin-ahci") {
+                continue;
+            }
+            let pa = 0x06030000 + i * PAGE;
+            let va = debut + (i - 3) * PAGE;
+            if !page_authorized(m, pa, |k| k == EntryType::ACPI_NVS) {
+                return Err(Error::Reserved);
+            }
+            m.space.insert(
+                &mut m.frames,
+                va,
+                paging::leaf(pa, Access::ReadWrite, m.cache),
+            )?;
+            paging::publish();
+            paging::invalidate(va);
+        }
+        Ok(debut as usize)
+    })
+}

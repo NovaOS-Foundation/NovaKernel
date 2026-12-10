@@ -191,6 +191,8 @@ pub(super) fn install() {
     {table.0[crate::hardware::block::shared::HID_VECTOR as usize]=Gate::new(shared_hid_entry as *const () as usize, cs);}
     #[cfg(feature="vtd-natif-q35")]
     { table.0[crate::hardware::physical_dma::VECTEUR_ETHERNET as usize]=Gate::new(ethernet_native_entry as *const () as usize,cs); }
+    #[cfg(feature = "suite-pcie")]
+    { table.0[227] = Gate::new(relais_entry as *const () as usize, cs); }
     table.0[0x51] = Gate::new(disk_entry as *const () as usize, cs);
     table.0[0xff] = Gate::new(spurious_master as *const () as usize, cs);
     table.0[0x27] = Gate::new(spurious_master as *const () as usize, cs);
@@ -317,6 +319,8 @@ extern "C" fn orphan_irq() {
 }
 irq_entry!(orphan_entry, orphan_irq);
 irq_entry!(disk_entry, disk_irq);
+#[cfg(feature = "suite-pcie")]
+irq_entry!(relais_entry, crate::hardware::relais::interruption);
 #[cfg(feature = "nsh-novafs-6f1")]
 irq_entry!(shared_hid_entry, crate::hardware::block::shared::hid_interrupt);
 #[cfg(feature = "vtd-lab")]

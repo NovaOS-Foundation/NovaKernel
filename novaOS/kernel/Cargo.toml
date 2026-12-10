@@ -13,6 +13,7 @@ bench = false
 [features]
 retrait-efi-ram = []
 garde-efi-vtd = ["retrait-efi-ram"]
+suite-pcie = ["voisin-pcie"]
 voisin-pcie = ["garde-efi-vtd"]
 voisin-nvme = ["voisin-pcie"]
 voisin-ahci = ["voisin-pcie"]

@@ -790,6 +790,10 @@ mod retrait_efi {
             r[2],
             if ok { "FERME_RAM" } else { "QUARANTAINE" }
         ));
+        #[cfg(feature = "suite-pcie")]
+        if ok {
+            crate::hardware::relais::executer(unite);
+        }
         // Sûreté : sortie isa-debug-exit du banc uniquement. Même le chemin
         // fermé garde les deux pages. Aucun appel de service UEFI après relais.
         unsafe { core::arch::asm!("out dx,eax",in("dx")0xf4u16,in("eax")16u32) }
