@@ -106,6 +106,11 @@ pub extern "C" fn nova_start() -> ! {
 }
 
 fn main_thread() {
+    #[cfg(all(target_arch = "x86_64", feature = "retrait-efi-ram"))]
+    if boot::scenario() == b"retrait-efi-ram" {
+        assert!(boot::maintien_demande(), "réponse Keep IOMMU absente");
+        retrait_efi::executer();
+    }
     #[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
     live_video::jalon(live_video::ORDONNANCEUR);
     smp_stage!(Bsp);
@@ -504,4 +509,70 @@ fn panic(info: &PanicInfo<'_>) -> ! {
     #[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
     live_video::panique();
     smp::shutdown("panique", format_args!("Panique du noyau : {info}"))
+}
+
+// Profil de laboratoire autonome. Deux pages NVS réservées par le producteur
+// Q35 avant Stop. Aucun retour à l'allocateur ni création de droit matériel.
+#[cfg(all(target_arch = "x86_64", feature = "retrait-efi-ram"))]
+mod retrait_efi {
+    use sha2::{Digest, Sha256};
+    const BASE: u64 = 0x0600_0000;
+    const LOT: u64 = 17; // Unique bail de cette VM mono-CPU, jamais persistant.
+    fn lire() -> Option<([u64; 32], bool)> {
+        let mut h = [0u8; 304];
+        let mut page = alloc::vec![0u8;4096];
+        if !crate::memory::firmware::copier_nvs_banc(BASE, &mut h)
+            || !crate::memory::firmware::copier_nvs_banc(BASE + 4096, &mut page)
+            || !page.iter().enumerate().all(|(i, x)| *x == (i as u8 ^ 0xa5))
+        {
+            return None;
+        }
+        let mut r = [0u64; 32];
+        for (x, b) in r.iter_mut().zip(h.chunks_exact(8)) {
+            *x = u64::from_le_bytes(b.try_into().ok()?)
+        }
+        // Notification de sortie unique et témoin intact pendant son rappel.
+        if h[288..296] != 1u64.to_le_bytes() || h[296..] != LOT.to_le_bytes() {
+            return None;
+        }
+        Some((r, Sha256::digest(&h[..256])[..] == h[256..288]))
+    }
+    fn ferme(r: &[u64; 32]) -> bool {
+        // Le premier binding est porté par l'image. Le second a son propre
+        // handle. Les deux parents et l'enfant partagé sont tous distincts.
+        let ids = [r[3], r[4], r[6], r[7], r[8]];
+        let identites = ids
+            .iter()
+            .enumerate()
+            .all(|(i, x)| *x != 0 && !ids[..i].contains(x));
+        r[..3]==[0x32544552564f4e,1,LOT] && identites && r[5]==r[3] && r[9]==BASE+4096
+            // Stop enfant puis parent, succès, aucune ouverture résiduelle
+            // de la cible, autre binding et Block I/O inchangés, aucune perte.
+            && r[10..16]==[12,0,0,1,1,0]
+            // Une demande de libération exactement, mise en attente.
+            && r[16..18]==[1,1]
+            // Soldes, traduction et route du bail RAM retirées à sa génération.
+            && r[18..24]==[0,0,0,0,LOT,LOT]
+            && r[24]==4 && (1..=32).contains(&r[25]) && r[26]==1 && r[27]==LOT
+            && r[28..]==[0;4]
+    }
+    pub(super) fn executer() -> ! {
+        let cpu = core::arch::x86_64::__cpuid(0x40000000);
+        assert!(
+            crate::boot::scenario() == b"retrait-efi-ram"
+                && [cpu.ebx, cpu.ecx, cpu.edx] == [0x54474354, 0x43544743, 0x47435447]
+        );
+        let (r, somme) = lire().expect("remise NVS ou sortie EFI absente");
+        let ok = somme && ferme(&r);
+        crate::hal::log(format_args!(
+            "RETRAIT NVS2 EBS1 INTACT SHA={} LOT={} FIN={} RETENU SANS_LIVE",
+            somme as u8,
+            r[2],
+            if ok { "FERME_RAM" } else { "QUARANTAINE" }
+        ));
+        // Sûreté : sortie isa-debug-exit du banc uniquement. Même le chemin
+        // fermé garde les deux pages. Aucun appel de service UEFI après relais.
+        unsafe { core::arch::asm!("out dx,eax",in("dx")0xf4u16,in("eax")16u32) }
+        crate::hal::cpu::halt()
+    }
 }

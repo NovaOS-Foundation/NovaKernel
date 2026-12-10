@@ -52,7 +52,7 @@ macro_rules! request {
 // Limine 10.8.5 désactive les remappeurs x86 avant le saut si cette requête
 // manque. La crate 0.5 ne déclare pas encore ce type. Le dernier mot est la
 // réponse écrite par le chargeur. Son acquittement ne prouve pas l'isolation.
-#[cfg(all(target_arch = "x86_64", any(feature = "live-logs-6c", feature = "input-6d-xhci", feature = "live-admission-a8")))]
+#[cfg(all(target_arch = "x86_64", any(feature = "live-logs-6c", feature = "input-6d-xhci", feature = "live-admission-a8", feature = "retrait-efi-ram")))]
 #[used]
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".limine_requests")]
@@ -319,4 +319,10 @@ pub(crate) fn origine_usb() -> Result<crate::admission_a8::usb::Origine, &'stati
         return Err("remise USB instable ou inaccessible");
     }
     Origine::lire(&copie)
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "retrait-efi-ram"))]
+pub(crate) fn maintien_demande() -> bool {
+    // Réponse Limine lue par le BSP avant restitution des pages du chargeur.
+    unsafe { core::ptr::read_volatile(&raw const NOVA6C_KEEP_IOMMU[5]) != 0 }
 }

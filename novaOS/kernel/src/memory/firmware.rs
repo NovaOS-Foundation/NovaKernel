@@ -71,6 +71,11 @@ fn copy_firmware(
     true
 }
 
+#[cfg(all(target_arch = "x86_64", feature = "retrait-efi-ram"))]
+pub(crate) fn copier_nvs_banc(address: u64, out: &mut [u8]) -> bool {
+    copy_firmware(address, out, |kind| kind == EntryType::ACPI_NVS)
+}
+
 pub(crate) fn copy_acpi(address: u64, out: &mut [u8]) -> bool {
     copy_firmware(address, out, |kind| {
         matches!(kind, EntryType::ACPI_RECLAIMABLE | EntryType::ACPI_NVS)
