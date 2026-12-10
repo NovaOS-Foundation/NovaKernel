@@ -118,6 +118,13 @@ impl crate::Inventaire<'_> {
     /// Comparaison exhaustive avec les affectations résolues localement.
     /// Aucun ensemble vide fourni par le cédant ne peut masquer un voisin.
     pub fn remettre_ferme(&self, p: &mut impl Plateforme, v: Vue<'_>) -> Issue {
+        if !self.inventaire_concorde(v) {
+            return Issue::Refus;
+        }
+        remettre(p, v)
+    }
+
+    fn inventaire_concorde(&self, v: Vue<'_>) -> bool {
         let l = v.lien;
         if self.valider_titulaires().is_err()
             || !self
@@ -127,7 +134,7 @@ impl crate::Inventaire<'_> {
                 .eq(v.irq.iter())
             || self.fonctions.len() != self.affectation.len()
         {
-            return Issue::Refus;
+            return false;
         }
         let mut n = 0;
         let mut reservations = v.reservations.iter();
@@ -138,7 +145,7 @@ impl crate::Inventaire<'_> {
             n += 1;
             let sid = f.adresse.rid;
             let Some(c) = v.consommateurs.iter().find(|c| c.sid == sid) else {
-                return Issue::Refus;
+                return false;
             };
             if f.adresse.segment != l.segment
                 || f.titulaire
@@ -153,18 +160,18 @@ impl crate::Inventaire<'_> {
                 || (sid == l.cible && (f.classe >> 8 != 0x0200 || c.alias != sid))
                 || (sid != l.cible && c.alias == l.cible)
             {
-                return Issue::Refus;
+                return false;
             }
             for (ensemble, plage) in &self.reservations {
                 if ensemble.contient(i) && reservations.next() != Some(&(sid, *plage)) {
-                    return Issue::Refus;
+                    return false;
                 }
             }
         }
         if n != v.consommateurs.len() || reservations.next().is_some() {
-            return Issue::Refus;
+            return false;
         }
-        remettre(p, v)
+        true
     }
 }
 fn remettre(p: &mut impl Plateforme, v: Vue<'_>) -> Issue {
@@ -1382,6 +1389,401 @@ pub mod partage {
             match self.remettre_ferme(&mut Controle(&mut g), attendu.vue) {
                 Issue::GardeFermee => Ok(g),
                 e => Err(e),
+            }
+        }
+    }
+
+    /// Remise coopérative strictement RAM. Aucun pointeur EFI, aucun appel Live.
+    /// Les identifiants sont locaux à un démarrage. Le profil accepte un seul
+    /// enfant terminal, aucun autre consommateur de la cible. Une énumération
+    /// incomplète doit échouer avant sa réduction à cette forme.
+    pub mod cooperation {
+        use super::*;
+        type Empreinte = [u8; 32];
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub struct Agent {
+            pub binding: u64,
+            pub image: u64,
+            pub mesure: Empreinte,
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub struct Cible {
+            pub racine: u64,
+            pub nic: u64,
+            pub enfant: u64,
+            pub bus: Agent,
+            pub pilote: Agent,
+        }
+        impl Cible {
+            fn valide(self) -> bool {
+                let h = [
+                    self.racine,
+                    self.nic,
+                    self.enfant,
+                    self.bus.binding,
+                    self.pilote.binding,
+                ];
+                h.iter()
+                    .enumerate()
+                    .all(|(i, x)| *x != 0 && !h[..i].contains(x))
+                    && self.bus.image != self.pilote.image
+                    && [self.bus, self.pilote].iter().all(|a| {
+                        a.image != 0
+                            && a.mesure != [0; 32]
+                            && (a.image == a.binding || !h.contains(&a.image))
+                    })
+            }
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub struct Portee {
+            pub origine: Liaison, // carte finale encore inconnue
+            pub garde: Empreinte,
+            pub stockage: Empreinte,
+            pub bail: Bail,
+            pub cible: Cible,
+        }
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub enum Operation {
+            Inventaire,
+            Detacher { nic: u64, binding: u64, enfant: u64 },
+            Carte,
+            Sortir { cle: u64 },
+            Relais,
+            Controle,
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub enum Ouverture {
+            Gestion {
+                controleur: u64,
+                agent: u64,
+            },
+            Enfant {
+                controleur: u64,
+                agent: u64,
+                enfant: u64,
+            },
+        }
+        /// Projection exhaustive des relations affectées. Les mesures d'image
+        /// viennent du vérificateur de provenance indépendant des noms déclarés.
+        /// Les handles sans rapport restent dans le périmètre surveillé des voisins.
+        #[derive(Clone, Copy)]
+        pub struct Graphe<'a> {
+            pub lignes: &'a [(Ouverture, u32)],
+            /// Déclarations Driver Binding. Mesures des images obtenues à part.
+            pub liaisons: &'a [(u64, u64)],
+            pub images: &'a [Agent],
+            pub complet: bool,
+            pub enfant_present: bool,
+            pub dependance_demarrage: bool,
+        }
+        impl Graphe<'_> {
+            fn exact(&self, c: Cible, avant: bool) -> bool {
+                use Ouverture::*;
+                let attendu = [
+                    (
+                        Enfant {
+                            controleur: c.racine,
+                            agent: c.bus.binding,
+                            enfant: c.nic,
+                        },
+                        1,
+                    ),
+                    (
+                        Gestion {
+                            controleur: c.nic,
+                            agent: c.pilote.binding,
+                        },
+                        1,
+                    ),
+                    (
+                        Enfant {
+                            controleur: c.nic,
+                            agent: c.pilote.binding,
+                            enfant: c.enfant,
+                        },
+                        1,
+                    ),
+                ];
+                let lignes = &attendu[..if avant { 3 } else { 1 }];
+                self.complet
+                    && !self.dependance_demarrage
+                    && self.enfant_present == avant
+                    && self.liaisons.len() == 2
+                    && self.liaisons.contains(&(c.bus.binding, c.bus.image))
+                    && self.liaisons.contains(&(c.pilote.binding, c.pilote.image))
+                    && self.images.len() == 2
+                    && self.images.contains(&c.bus)
+                    && self.images.contains(&c.pilote)
+                    && self.lignes.len() == lignes.len()
+                    && lignes.iter().all(|x| self.lignes.contains(x))
+            }
+        }
+        /// Témoin privilégié indépendant du retour EFI. None signifie inconnu.
+        /// Les cinq soldes portent respectivement sur prêts, DMA, écritures
+        /// postées, IRQ et callbacks. Le producteur exige en plus les achèvements
+        /// des invalidations et le retrait effectif des droits du gestionnaire.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub struct Solde {
+            pub restes: [u64; 5],
+            pub repos: bool,
+            pub dma_invalide: bool,
+            pub irq_invalidee: bool,
+            pub droits_retires: bool,
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub struct Point {
+            pub portee: Portee,
+            pub rang: u64,
+            pub tentative: u64,
+            pub operation: Operation,
+        }
+        pub struct Constat {
+            pub point: Point,
+            pub gel_exclusif: bool,
+            pub fermeture_autorisee: bool,
+            pub agents_bornes: bool,
+            pub pertes: u64,
+            pub solde: Option<Solde>,
+        }
+        impl Constat {
+            fn verifier(self, p: Point) -> Option<()> {
+                (self.point == p
+                    && self.gel_exclusif
+                    && self.fermeture_autorisee
+                    && self.agents_bornes
+                    && self.pertes == 0
+                    && (p.operation == Operation::Inventaire
+                        || self.solde
+                            == Some(Solde {
+                                restes: [0; 5],
+                                repos: true,
+                                dma_invalide: true,
+                                irq_invalidee: true,
+                                droits_retires: true,
+                            })))
+                .then_some(())
+            }
+        }
+        pub enum Reponse {
+            Carte { cle: u64, empreinte: Empreinte },
+            CleRefusee,
+            Sortie,
+            Relais,
+            Controle,
+        }
+        /// Contrat du producteur privilégié du banc. Geler réserve une génération
+        /// unique, en rétention durable même sur abandon. Avant le premier effet,
+        /// garantir la garde depuis la première page et interdire toute reconnexion.
+        /// Chaque constat couvre sans trou le préfixe depuis le gel (pertes latentes).
+        /// Après la première tentative de sortie, seules carte et sortie restent
+        /// des appels EFI. Aucun accès aux protocoles pour obtenir les soldes.
+        pub trait Producteur {
+            fn geler(&mut self, portee: Portee, avant: Patrimoine<'_>, lot: &[Mapping]) -> bool;
+            fn inventaire(&mut self, p: Point) -> Option<(Constat, Graphe<'_>)>;
+            /// Une seule demande explicite. Retour absent sur tout statut
+            /// autre que succès. Relire le graphe même en cas de succès.
+            fn detacher(&mut self, p: Point) -> Option<(Constat, Graphe<'_>)>;
+            fn avancer(&mut self, p: Point) -> Option<(Constat, Reponse)>;
+            /// Mesures des quatre sources communes à la surveillance noyau.
+            /// La première tranche inclut inventaire, arrêt et première carte.
+            /// Après un rejet la tranche suivante inclut rejet et nouvelle carte.
+            fn sceller(&mut self, e: Evenement, carte: Empreinte) -> Option<[Mesure; 4]>;
+        }
+        #[must_use]
+        pub struct Remise<'a> {
+            portee: Portee,
+            journal: Chronique,
+            avant: Patrimoine<'a>,
+            lot: &'a [Mapping],
+            ponts: &'a [PontIsole],
+            x2: bool,
+        }
+        pub fn produire<'a>(
+            inv: &Inventaire<'_>,
+            p: &mut impl Producteur,
+            cible: Cible,
+            avant: Patrimoine<'a>,
+            bail: Bail,
+            lot: &'a [Mapping],
+            ponts: &'a [PontIsole],
+            x2: bool,
+        ) -> Option<Remise<'a>> {
+            if avant.commutation_ram.is_some() {
+                return None;
+            }
+            if !inv.inventaire_concorde(avant.vue)
+                || avant.vue.consommateurs.iter().any(|c| c.contrat == [0; 32])
+                || avant.vue.consommateurs.windows(2).any(|w| w[0].sid >= w[1].sid)
+            {
+                return None;
+            }
+            inv.partage(avant, bail, ponts, x2, lot).ok()?;
+            let t = Portee {
+                origine: avant.vue.lien,
+                garde: avant.garde,
+                stockage: avant.stockage,
+                bail,
+                cible,
+            };
+            let l = t.origine;
+            let c = t.cible;
+            if !c.valide()
+                || l.carte_finale != [0; 32]
+                || l.generation == 0
+                || l.generation != t.bail.epoque
+                || l.cible != t.bail.source.rid
+                || l.segment != t.bail.source.segment
+                || [l.boot, l.titulaire, l.perimetre, t.garde, t.stockage].contains(&[0; 32])
+                || !p.geler(t, avant, lot)
+            {
+                return None;
+            }
+            let mut rang = 0u64;
+            let mut point = |operation, tentative| {
+                rang = rang.checked_add(1)?;
+                Some(Point {
+                    portee: t,
+                    rang,
+                    tentative,
+                    operation,
+                })
+            };
+            let q = point(Operation::Inventaire, 0)?;
+            let (a, g) = p.inventaire(q)?;
+            a.verifier(q)?;
+            g.exact(c, true).then_some(())?;
+            // UEFI 2.11 DisconnectController : le dernier enfant entraîne également
+            // l'arrêt de la gestion. Aucun second appel global de rattrapage.
+            let q = point(
+                Operation::Detacher {
+                    nic: c.nic,
+                    binding: c.pilote.binding,
+                    enfant: c.enfant,
+                },
+                0,
+            )?;
+            let (a, g) = p.detacher(q)?;
+            a.verifier(q)?;
+            g.exact(c, false).then_some(())?;
+            let mut j = Chronique::nouvelle(l, t.garde);
+            let mut tentative = 1u64;
+            let mut precedente = None;
+            let carte = loop {
+                let q = point(Operation::Carte, tentative)?;
+                let (a, r) = p.avancer(q)?;
+                a.verifier(q)?;
+                let Reponse::Carte { cle, empreinte } = r else {
+                    return None;
+                };
+                let e = match precedente {
+                    None => Evenement::Initial { cle },
+                    Some(ancienne) => Evenement::CleRefusee {
+                        ancienne,
+                        nouvelle: cle,
+                    },
+                };
+                j.ajouter(e, empreinte, p.sceller(e, empreinte)?)?;
+                let q = point(Operation::Sortir { cle }, tentative)?;
+                let (a, r) = p.avancer(q)?;
+                a.verifier(q)?;
+                match r {
+                    Reponse::CleRefusee => {
+                        precedente = Some(cle);
+                        tentative = tentative.checked_add(1)?;
+                    }
+                    Reponse::Sortie => {
+                        let e = Evenement::Sortie { cle };
+                        j.ajouter(e, empreinte, p.sceller(e, empreinte)?)?;
+                        break empreinte;
+                    }
+                    _ => return None,
+                }
+            };
+            for (op, e) in [
+                (Operation::Relais, Evenement::Relais),
+                (Operation::Controle, Evenement::Controle),
+            ] {
+                let q = point(op, tentative)?;
+                let (a, r) = p.avancer(q)?;
+                a.verifier(q)?;
+                matches!(
+                    (op, r),
+                    (Operation::Relais, Reponse::Relais) | (Operation::Controle, Reponse::Controle)
+                )
+                .then_some(())?;
+                j.ajouter(e, carte, p.sceller(e, carte)?)?;
+            }
+            Some(Remise {
+                portee: t,
+                journal: j,
+                avant,
+                lot,
+                ponts,
+                x2,
+            })
+        }
+        /// Comparer sous exclusion au registre privilégié du gel et consommer
+        /// le droit de relève une seule fois. La rétention des ressources
+        /// reste acquise sur échec, y compris après cette consommation.
+        pub trait Destinataire: Surveillance {
+            fn consommer_gel(&mut self, portee: Portee) -> bool;
+        }
+        impl Inventaire<'_> {
+            /// Consommation unique. Relire le préfixe entier sur le moniteur
+            /// local avant toute cession. Les contrôles historiques restent actifs
+            /// à chaque borne suivante. Aucun titre matériel ne sort de ce chemin.
+            pub fn reprendre_cooperative_ram<'a, P: Destinataire>(
+                &self,
+                preuve: Remise<'_>,
+                cible: Cible,
+                source: &'a mut P,
+                attendu: Patrimoine<'a>,
+                bail: Bail,
+                lot: &'a [Mapping],
+                ponts: &[PontIsole],
+                x2: bool,
+            ) -> core::result::Result<GardeRam<'a, P>, Issue> {
+                let l = attendu.vue.lien;
+                let t = Portee {
+                    origine: Liaison {
+                        carte_finale: [0; 32],
+                        ..l
+                    },
+                    garde: attendu.garde,
+                    stockage: attendu.stockage,
+                    bail,
+                    cible,
+                };
+                let mut initial = attendu;
+                initial.vue.lien = t.origine;
+                if preuve.avant != initial
+                    || preuve.lot != lot
+                    || preuve.ponts != ponts
+                    || preuve.x2 != x2
+                    || preuve.portee != t
+                    || preuve.journal.lien != l
+                    || attendu.commutation_ram.is_some()
+                    || self.partage(attendu, bail, ponts, x2, lot).is_err()
+                    || !source.consommer_gel(t)
+                {
+                    return Err(Issue::Quarantaine);
+                }
+                let mut g = Protegee {
+                    source,
+                    attendu,
+                    bail,
+                    lot,
+                    journal: Default::default(),
+                    perdue: core::cell::Cell::new(false),
+                    reserve: false,
+                };
+                if g.continuite().is_none() || !g.journal.borrow().starts_with(&preuve.journal.lignes) {
+                    return Err(Issue::Quarantaine);
+                }
+                if self.remettre_ferme(&mut Controle(&mut g), attendu.vue) != Issue::GardeFermee {
+                    return Err(Issue::Quarantaine);
+                }
+                Ok(GardeRam(g))
             }
         }
     }
