@@ -401,6 +401,51 @@ impl<B: Backend, const N: usize> Broker<B, N> {
     }
 }
 
+/// Série synchrone dans un domaine déjà admis, sous la responsabilité
+/// exclusive du courtier. Une seule opération à la fois. Ne confère aucun
+/// droit, ne recycle rien et ne remplace ni les invalidations ni le drainage.
+/// Le compteur mesure les tentatives du service, pas les transactions DMA.
+#[cfg(any(test, feature = "suite-pcie"))]
+#[derive(Default)]
+pub(crate) struct SerieRetenue {
+    tentatives: u64,
+    validees: u64,
+    bloquee: bool,
+}
+
+#[cfg(any(test, feature = "suite-pcie"))]
+impl SerieRetenue {
+    /// None interdit même l'appel du transport. Seul le transport connaît
+    /// les conditions de succès (statut, attribution, IRQ et données).
+    pub(crate) fn tenter<E>(
+        &mut self,
+        operation: impl FnOnce() -> core::result::Result<(), E>,
+    ) -> Option<core::result::Result<(), E>> {
+        if self.bloquee {
+            return None;
+        }
+        // Fermeture pessimiste, y compris si le compteur est épuisé.
+        self.bloquee = true;
+        self.tentatives = self.tentatives.checked_add(1)?;
+        let resultat = operation();
+        if resultat.is_ok() {
+            self.validees = self.tentatives;
+            self.bloquee = false;
+        }
+        Some(resultat)
+    }
+
+    /// Consomme la série. Un constat tardif de repos ne solde jamais
+    /// rétroactivement une opération incertaine. Aucun jeton de libération.
+    pub(crate) fn terminer(self, repos: bool) -> (u64, u64, bool) {
+        (
+            self.tentatives,
+            self.validees,
+            repos && !self.bloquee && self.validees != 0 && self.validees == self.tentatives,
+        )
+    }
+}
+
 #[cfg(test)]
 #[path = "driver_resources/tests.rs"]
 mod tests;

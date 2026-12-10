@@ -378,3 +378,35 @@ fn attribut_mmio_adapte_au_processeur() {
     assert_eq!(broker.grant(0, PID, Rights::READ), Err(Error::Denied));
     assert!(broker.backend.devices.is_empty());
 }
+
+#[test]
+fn serie_incertaine_interdit_meme_un_transport_devenu_pret() {
+    let mut s = SerieRetenue::default();
+    assert_eq!(s.tenter(|| Ok::<_, u8>(())), Some(Ok(())));
+    assert_eq!(s.tenter(|| Err(7u8)), Some(Err(7)));
+    assert_eq!(s.tenter::<u8>(|| panic!("nouvelle soumission")), None);
+    assert_eq!(s.terminer(true), (2, 1, false));
+}
+
+#[test]
+fn serie_retenue_exige_operation_et_repos() {
+    assert_eq!(SerieRetenue::default().terminer(true), (0, 0, false));
+    for repos in [false, true] {
+        let mut s = SerieRetenue::default();
+        for _ in 0..2 {
+            assert_eq!(s.tenter(|| Ok::<_, ()>(())), Some(Ok(())));
+        }
+        assert_eq!(s.terminer(repos), (2, 2, repos));
+    }
+}
+
+#[test]
+fn serie_retenue_refuse_le_debordement_avant_transport() {
+    let mut s = SerieRetenue {
+        tentatives: u64::MAX,
+        validees: u64::MAX,
+        bloquee: false,
+    };
+    assert_eq!(s.tenter::<()>(|| panic!("retour à zéro")), None);
+    assert_eq!(s.terminer(true), (u64::MAX, u64::MAX, false));
+}

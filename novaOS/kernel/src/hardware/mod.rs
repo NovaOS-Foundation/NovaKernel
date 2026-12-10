@@ -220,6 +220,23 @@ pub(crate) mod relais {
         n: u32,
     }
     impl Bail {
+        fn essayer(
+            &mut self,
+            serie: &mut super::driver_resources::SerieRetenue,
+            admin: bool,
+            i: usize,
+            lba: u32,
+            stop: bool,
+        ) -> Fin {
+            match serie.tenter(|| match self.lancer(admin, i, lba, stop) {
+                Fin::Lu => Ok(()),
+                autre => Err(autre),
+            }) {
+                Some(Ok(())) => Fin::Lu,
+                Some(Err(f)) => f,
+                None => Fin::Incertain,
+            }
+        }
         fn masque(&self) {
             if NV {
                 mot(self.c + 2, pci(self.c) >> 16 | 0x4000)
@@ -346,7 +363,7 @@ pub(crate) mod relais {
             Fin::Lu
         }
 
-        fn ouvrir(&mut self) -> Fin {
+        fn ouvrir(&mut self, serie: &mut super::driver_resources::SerieRetenue) -> Fin {
             // La pause EFI est obligatoire. Confirmer les dernières réponses et
             // l'arrêt des moteurs avant de reconstruire les files du même domaine.
             if NV {
@@ -385,7 +402,7 @@ pub(crate) mod relais {
                     return Fin::Incertain;
                 }
                 for i in 0..2 {
-                    let f = self.lancer(true, i, 0, false);
+                    let f = self.essayer(serie, true, i, 0, false);
                     if f != Fin::Lu {
                         return f;
                     }
@@ -441,9 +458,10 @@ pub(crate) mod relais {
         // Profil terminal mono-BSP, porte IDT 227 dédiée. Ne jamais rendre
         // les pages, même après un second arrêt confirmé des moteurs.
         unsafe { core::arch::asm!("sti") }
-        let mut fin = b.ouvrir();
+        let mut serie = super::driver_resources::SerieRetenue::default();
+        let mut fin = b.ouvrir(&mut serie);
         if fin == Fin::Lu {
-            fin = b.lancer(false, 0, 13, false)
+            fin = b.essayer(&mut serie, false, 0, 13, false)
         }
         log(format_args!(
             "SUITE PREMIERE {:?} IRQ {}",
@@ -458,7 +476,13 @@ pub(crate) mod relais {
                 if cas == b'm' {
                     b.masque()
                 }
-                fin = b.lancer(false, 1, if cas == b'e' { 16384 } else { 14 }, cas == b's');
+                fin = b.essayer(
+                    &mut serie,
+                    false,
+                    1,
+                    if cas == b'e' { 16384 } else { 14 },
+                    cas == b's',
+                );
             }
         }
         b.masque();
@@ -476,6 +500,16 @@ pub(crate) mod relais {
         {
             fin = Fin::Incertain
         }
+        // Consommer la série interdit tout rappel du transport. Une perte de garde externe à la commande est terminale
+        // elle aussi, même si toutes les réponses étaient déjà acquises.
+        let (essais, valides, parque) = serie.terminer(fin == Fin::Lu);
+        if fin == Fin::Lu && !parque {
+            fin = Fin::Incertain
+        }
+        log(format_args!(
+            "SUITE SERIE tentatives={essais} validees={valides} parque={}",
+            parque as u8
+        ));
         log(format_args!(
             "SUITE FIN {:?} IRQ {} {} DID3 RETENU LIBERE=0",
             fin,
