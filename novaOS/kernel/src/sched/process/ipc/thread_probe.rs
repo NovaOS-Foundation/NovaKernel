@@ -930,5 +930,146 @@ pub(crate) mod ethernet {
         hal::log(format_args!(
             "BAIL termine cycles={generation} retenus={retenus}"
         ));
+        #[cfg(feature = "ethernet-net2-ram")]
+        for (intel, g) in [(true, 10), (false, 11)] {
+            reseau(intel, g);
+        }
+    }
+
+    // Trois espaces sans PORTAL matériel. L'image de test seule connaît
+    // cette boîte de mesure dans chaque page de configuration privée.
+    #[cfg(feature = "ethernet-net2-ram")]
+    fn reseau(intel: bool, g: u64) {
+        let libres = || heap::with_pages(|m| Ok(m.free_pages())).unwrap();
+        let avant = libres();
+        let enfants = {
+            let _g = Guard::new();
+            let image = spawn::thread_witness();
+            let enfants =
+                core::array::from_fn::<_, 3, _>(|_| create_image(image, &[], None, None).unwrap());
+            let [a, b, c] = enfants.each_ref().map(|e| e.0);
+            with(|s| {
+                assert!(s.ipc.bail.is_none());
+                let mut canal = |source, dest| {
+                    let k = s.ipc.create(source).unwrap();
+                    let r = s.ipc.derive(source, k, dest, u64::from(RECEIVE)).unwrap();
+                    reduire(&mut s.ipc, source, k, SEND);
+                    assert!(s.ipc.lookup(source, k, RECEIVE).is_err());
+                    assert!(s.ipc.lookup(dest, r, SEND).is_err());
+                    (k, r)
+                };
+                let (ab, ba_r) = canal(a, b);
+                let (ba, ab_r) = canal(b, a);
+                let (bc, cb_r) = canal(b, c);
+                let (cb, bc_r) = canal(c, b);
+                let espaces = [a, b, c].map(|p| s.processes.get(p).space.as_ref().unwrap());
+                assert!(
+                    espaces[0].id() != espaces[1].id()
+                        && espaces[1].id() != espaces[2].id()
+                        && espaces[0].id() != espaces[2].id()
+                );
+                heap::with_pages(|m| {
+                    for (e, config) in espaces.into_iter().zip([
+                        [31, intel as u64, g, ab, ab_r, 0, 0],
+                        [32, intel as u64, g, ba, ba_r, bc, bc_r],
+                        [33, intel as u64, g, cb, cb_r, 0, 0],
+                    ]) {
+                        for cadre in s.ipc.retenus.iter().flatten() {
+                            assert!(e.sans_cadre(m, cadre));
+                        }
+                        for (i, v) in config.into_iter().enumerate() {
+                            e.write_data(m, i, v);
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                hal::log(format_args!(
+                    "NET2 debut g={g} intel={} pid={},{},{} racines=3",
+                    intel as u8, a.number, b.number, c.number
+                ));
+            });
+            enfants
+        };
+        let [station, pilote, _] = enfants.each_ref().map(|e| e.0);
+        let charge = libres();
+        let mut debut = None;
+        let mut tours = 0;
+        let fin = ticks() + u64::from(HZ) * 90;
+        loop {
+            assert!(ticks() < fin, "délai réseau");
+            for pair in enfants.each_ref().map(|e| e.0) {
+                let n = word(pair, 16, None);
+                if (1..=1514).contains(&n) {
+                    let mut ligne = alloc::string::String::new();
+                    use core::fmt::Write;
+                    for j in 0..n.div_ceil(8) as usize {
+                        for x in word(pair, 32 + j, None)
+                            .to_le_bytes()
+                            .iter()
+                            .take((n as usize - 8 * j).min(8))
+                        {
+                            write!(ligne, "{x:02x}").unwrap();
+                        }
+                    }
+                    hal::log(format_args!(
+                        "NET2 trame g={g} pid={} sens={} {ligne}",
+                        pair.number,
+                        word(pair, 17, None)
+                    ));
+                    word(pair, 16, Some(0));
+                } else {
+                    assert_eq!(n, 0);
+                }
+            }
+            match word(station, 15, None) {
+                0 => {}
+                1 => {
+                    assert!(debut.is_none());
+                    debut = Some(ticks());
+                    word(station, 15, Some(0));
+                }
+                2 => {
+                    let duree = ticks() - debut.take().unwrap();
+                    tours += 1;
+                    hal::log(format_args!(
+                        "NET2 mesure g={g} tour={tours} ticks={duree} hz={HZ} libres={}",
+                        libres()
+                    ));
+                    word(station, 15, Some(0));
+                }
+                _ => panic!("mesure"),
+            }
+            if enfants.iter().all(|e| word(e.0, 18, None) == 1) {
+                break;
+            }
+            sleep(1);
+        }
+        assert!(debut.is_none() && tours == 6);
+        let bilan = |p| [19, 20, 21, 22, 23].map(|i| word(p, i, None));
+        let tests = [24, 25, 26, 27, 28, 29].map(|i| word(pilote, i, None));
+        hal::log(format_args!(
+            "NET2 pilote g={g} credits={} rendus_rx={} plein={} retenus_tx={} retenus_rx={} delai={}",
+            tests[0], tests[1], tests[2], tests[3], tests[4], tests[5]
+        ));
+        let attendu = bilan(station);
+        for e in &enfants {
+            let r = bilan(e.0);
+            assert_eq!(r, attendu);
+            hal::log(format_args!(
+                "NET2 bilan g={g} pid={} tx={} rx={} octets_tx={} octets_rx={} empreinte={:016x}",
+                e.0.number, r[0], r[1], r[2], r[3], r[4]
+            ));
+        }
+        for e in &enfants {
+            word(e.0, 18, Some(0));
+        }
+        for e in enfants {
+            assert_eq!(e.join(), Outcome::Exit(0));
+        }
+        hal::log(format_args!(
+            "NET2 fin g={g} libres_avant={avant} libres_charge={charge} libres_apres={}",
+            libres()
+        ));
     }
 }
