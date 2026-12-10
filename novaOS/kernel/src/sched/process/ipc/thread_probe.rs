@@ -941,6 +941,8 @@ pub(crate) mod ethernet {
     #[cfg(feature = "ethernet-net2-ram")]
     fn reseau(intel: bool, g: u64) {
         let libres = || heap::with_pages(|m| Ok(m.free_pages())).unwrap();
+        // Réserver le journal de mesure avant de compter les cadres des acteurs.
+        let mut ligne = alloc::string::String::with_capacity(2 * 1514);
         let avant = libres();
         let enfants = {
             let _g = Guard::new();
@@ -1001,7 +1003,7 @@ pub(crate) mod ethernet {
             for pair in enfants.each_ref().map(|e| e.0) {
                 let n = word(pair, 16, None);
                 if (1..=1514).contains(&n) {
-                    let mut ligne = alloc::string::String::new();
+                    ligne.clear();
                     use core::fmt::Write;
                     for j in 0..n.div_ceil(8) as usize {
                         for x in word(pair, 32 + j, None)
@@ -1061,10 +1063,22 @@ pub(crate) mod ethernet {
                 e.0.number, r[0], r[1], r[2], r[3], r[4]
             ));
         }
-        for e in &enfants {
+        let [station, pilote, pair] = enfants;
+        word(pilote.0, 18, Some(0));
+        assert_eq!(pilote.join(), Outcome::Exit(TIMED_OUT));
+        for e in [station, pair] {
             word(e.0, 18, Some(0));
-        }
-        for e in enfants {
+            while word(e.0, 18, None) != 2 {
+                assert!(ticks() < fin);
+                sleep(1);
+            }
+            let erreur = word(e.0, 30, None);
+            assert_eq!(erreur, DENIED);
+            hal::log(format_args!(
+                "NET2 apres_sortie g={g} pid={} reception={erreur}",
+                e.0.number
+            ));
+            word(e.0, 18, Some(0));
             assert_eq!(e.join(), Outcome::Exit(0));
         }
         hal::log(format_args!(
