@@ -756,7 +756,13 @@ mod retrait_efi {
         let protection = {
             // Dernière observation QMP après les lectures propres du noyau.
             // Le port privé Q35 ne permet ni admission ni restitution.
+            #[cfg(feature = "voisin-pcie")]
+            let parque = crate::hardware::voisin_parque();
+            #[cfg(feature = "voisin-pcie")]
+            crate::hal::log(format_args!("VOISIN PCI_PARQUE {}", parque as u8));
             let v = unite();
+            #[cfg(feature = "voisin-pcie")]
+            let v = v && parque;
             unsafe {
                 use core::arch::asm;
                 asm!("out dx,al", in("dx") 0x5e0u16, in("al") b'J');
