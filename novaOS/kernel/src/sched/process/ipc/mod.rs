@@ -337,6 +337,8 @@ pub(super) mod depot_prive {
         }
 
         pub(super) fn clore_prive(&mut self, signal: SignalPrive) {
+            #[cfg(feature = "ethernet-oem-ram")]
+            thread_probe::ethernet::fermer_livraison(self, signal);
             #[cfg(all(target_os = "none", target_arch = "x86_64"))]
             if let Some(d) = &mut self.oem {
                 d.signal(signal);
@@ -378,7 +380,12 @@ pub(super) mod depot_prive {
             match (plan, geste) {
                 (Some(m), None) => r.programmer_detention(canal, r.plan_ram(m), borne),
                 (None, Some(g)) => {
-                    let issue = r.activite_detention(canal, r.geste_ram(g, rx), borne);
+                    let (rang, index) = if matches!(g, ActionRam::Armer | ActionRam::Fermer) {
+                        (0, 0)
+                    } else {
+                        (u64::from_le_bytes(w[24..32].try_into().unwrap()), w[2])
+                    };
+                    let issue = r.activite_detention(canal, r.geste_ram(g, rx, rang, index), borne);
                     if matches!(g, ActionRam::Observer)
                         && issue == Issue::Maintenu
                         && (!borne(Phase::Reprise) || r.lire_ram(rx, w).is_none())
@@ -693,6 +700,8 @@ pub(crate) struct Domain {
     oem: Option<Depot<RecuPrive>>,
     #[cfg(feature = "ethernet-oem-ram")]
     epingle_oem: Option<alloc::sync::Arc<thread_probe::ethernet::Epingle>>,
+    #[cfg(feature = "ethernet-oem-ram")]
+    livraison_oem: Option<thread_probe::ethernet::LivraisonOem>,
     #[cfg(all(target_arch = "x86_64", feature = "vtd-natif-q35"))]
     avis: Option<liaison_ethernet::avis::Avis>,
     #[cfg(all(target_arch = "x86_64", feature = "vtd-natif-q35"))]
@@ -734,6 +743,8 @@ impl Domain {
             oem: None,
             #[cfg(feature = "ethernet-oem-ram")]
             epingle_oem: None,
+            #[cfg(feature = "ethernet-oem-ram")]
+            livraison_oem: None,
             #[cfg(all(target_arch = "x86_64", feature = "vtd-natif-q35"))]
             ancien_82574: None,
             #[cfg(feature = "ethernet-bail-ram")]
