@@ -1640,7 +1640,7 @@ pub(in crate::hardware) mod reservation {
         use BorneRetrait::*;
         use acquits::File;
         let c = vue.cible;
-        let avis = activite.as_ref().map_or(0, |a| a.flux.avis());
+        let avis = activite.as_ref().map_or(Some(0), |a| a.flux.avis())?;
         let resultat = (|| {
             let file = FileRetrait {
                 u,
@@ -1711,7 +1711,7 @@ pub(in crate::hardware) mod reservation {
         verifier_pages(file.u.base, d, recu).ok()?;
         file.u.verifier().ok()?;
         if let Some(a) = activite {
-            vierges(d, a.alx, false)?;
+            verifier_cases(d, a.alx, Some(a.flux))?;
             a.flux.observer(d, a.alx, false)?;
             a.flux.observer(d, a.alx, true)?;
         }
@@ -1980,138 +1980,230 @@ pub(in crate::hardware) mod reservation {
         fn ranger_actif(&mut self, port: Port<'p, K>) -> Option<()>;
     }
 
+    // Un seul encours par sens. Les rangs sont absolus dans le journal et
+    // dans l'oracle RAM. Aucun bit du descripteur n'encode un tour.
     struct Flux {
         journal: Journal<acquits::Cible>,
-        annonces: [bool; 2],
-        depots: [[u8; 16]; 2],
+        annonces: [u64; 2],
+        vues: [u64; 2],
         tx: [u8; 64],
         rx: Option<[u8; 64]>,
     }
-    fn lire<const N: usize>(p: Region) -> [u8; N] {
-        core::array::from_fn(|i| p.r8(i))
+    fn lire<const N: usize>(p: Region, off: usize) -> Option<[u8; N]> {
+        (off.checked_add(N)? <= PAGE).then_some(())?;
+        Some(core::array::from_fn(|i| p.r8(off + i)))
     }
-    fn inscrire(p: Region, v: &[u8]) -> Option<()> {
-        (!v.is_empty() && v.len() <= PAGE && v.len() % 8 == 0).then_some(())?;
+    fn inscrire(p: Region, off: usize, v: &[u8]) -> Option<()> {
+        (!v.is_empty() && off % 8 == 0 && v.len() % 8 == 0 && off.checked_add(v.len())? <= PAGE)
+            .then_some(())?;
         for (i, mot) in v.chunks_exact(8).enumerate() {
-            p.w64(i * 8, u64::from_le_bytes(mot.try_into().ok()?));
+            p.w64(off + i * 8, u64::from_le_bytes(mot.try_into().ok()?));
         }
         Some(())
     }
-
-    // Les 256 cases existent. Le profil n'offre que la première. Vérifier
-    // les cases non offertes et la moitié inutilisée de la page RFD ALX.
-    fn vierges(d: &Domaine, alx: bool, initial: bool) -> Option<()> {
-        for i in 0..if alx { 3 } else { 2 } {
-            let debut = if initial {
-                0
-            } else if alx && i == 1 {
-                8
-            } else {
-                16
-            };
-            let page = d.pages.get(i)?.mem;
-            (debut..PAGE)
-                .step_by(8)
-                .all(|o| page.r64(o) == 0)
-                .then_some(())?;
+    fn indice(rang: u64) -> Option<u8> {
+        u8::try_from(rang.checked_sub(1)? % 256).ok()
+    }
+    // Profil du lot validé par le registre : deux tampons de 2048 par page.
+    fn tampon(d: &Domaine, alx: bool, rx: bool, index: u8) -> Option<(Region, usize, u64)> {
+        let j = usize::from(index);
+        let anneaux = if alx { 3 } else { 2 };
+        let page = anneaux + usize::from(rx) * 128 + j / 2;
+        let off = j % 2 * 2048;
+        let base = d
+            .feuilles
+            .get(page)?
+            .iova
+            .checked_add(u64::try_from(off).ok()?)?;
+        base.checked_add(2047)?;
+        Some((d.pages.get(page)?.mem, off, base))
+    }
+    fn description(alx: bool, rx: bool, adresse: u64) -> [u8; 16] {
+        let mut mot = [0; 16];
+        if alx && !rx {
+            mot[0] = 64;
+            mot[7] = 128;
+            mot[8..].copy_from_slice(&adresse.to_le_bytes());
+        } else {
+            mot[..8].copy_from_slice(&adresse.to_le_bytes());
+            if !rx {
+                mot[8] = 64;
+                mot[11] = 11;
+            }
+        }
+        mot
+    }
+    fn retour_rx(alx: bool, index: u8) -> [u8; 16] {
+        let mut mot = [0; 16];
+        if alx {
+            mot[2..4].copy_from_slice(&(1 + 16 * u16::from(index)).to_le_bytes());
+            mot[12..].copy_from_slice(&0x80000044u32.to_le_bytes());
+        } else {
+            mot[8] = 3;
+            mot[12] = 64;
+        }
+        mot
+    }
+    // Sans trou ni parallélisme, les indices < soldes ont tous été
+    // soldés au moins une fois. Le seul encours possible reste contrôlé
+    // à la récolte. Ne jamais écraser une case inattendue au retour.
+    fn verifier_cases(d: &Domaine, alx: bool, flux: Option<&Flux>) -> Option<()> {
+        let b = flux.map(|f| f.journal.comptes());
+        for rx in [false, true] {
+            let compte = b.map(|x| if rx { x.rx } else { x.tx }).unwrap_or_default();
+            let page = d.pages.get(usize::from(rx))?.mem;
+            let pas = if alx && rx { 8 } else { 16 };
+            for j in 0..=u8::MAX {
+                if compte.depots != compte.soldes && indice(compte.depots)? == j {
+                    continue;
+                }
+                let off = usize::from(j) * pas;
+                let (bas, haut) = if u64::from(j) >= compte.soldes {
+                    (0, 0)
+                } else if rx && !alx {
+                    (0, 3 | (64u64 << 32))
+                } else {
+                    let adresse = tampon(d, alx, rx, j)?.2;
+                    match (alx, rx) {
+                        (true, true) => (adresse, 0),
+                        (true, false) => (64 | (1u64 << 63), adresse),
+                        _ => (adresse, 64 | (11 << 24) | (1u64 << 32)),
+                    }
+                };
+                (page.r64(off) == bas && (pas == 8 || page.r64(off + 8) == haut)).then_some(())?;
+                if alx && rx {
+                    let rrd = d.pages.get(2)?.mem;
+                    let p = usize::from(j) * 16;
+                    (rrd.r64(p) == 0 && rrd.r64(p + 8) == 0).then_some(())?;
+                }
+            }
+            if pas == 8 {
+                (2048..PAGE)
+                    .step_by(8)
+                    .all(|o| page.r64(o) == 0)
+                    .then_some(())?;
+            }
         }
         Some(())
     }
 
     impl Flux {
-        fn avis(&self) -> u64 {
-            self.annonces.iter().filter(|&&b| b).count() as u64
+        fn avis(&self) -> Option<u64> {
+            self.annonces[0].checked_add(self.annonces[1])
         }
-        fn carte(&self, c: acquits::Cible, etat: EtatCarte) -> Option<EtatCarte> {
+        fn carte(&mut self, c: acquits::Cible, etat: EtatCarte) -> Option<EtatCarte> {
             let b = self.journal.comptes();
             (etat.cible == c).then_some(())?;
             for (i, compte) in [b.tx, b.rx].iter().enumerate() {
                 let fin = etat.fins[i];
                 (fin >= compte.termines
+                    && fin >= self.vues[i]
+                    && fin >= self.annonces[i]
                     && fin <= compte.depots
-                    && u64::from(etat.indices[i]) == fin
-                    && (!self.annonces[i] || fin == 1))
+                    && u64::from(etat.indices[i]) == fin % 256)
                     .then_some(())?;
             }
+            self.vues = etat.fins;
             Some(etat)
         }
-        fn observer(&mut self, d: &Domaine, alx: bool, rx: bool) -> Option<()> {
-            let i = usize::from(rx);
-            let donnees = if alx { 3 } else { 2 };
-            let mut attendu = self.depots[i];
-            if rx {
-                attendu = [0; 16];
-                if alx {
-                    (lire::<8>(d.pages.get(1)?.mem) == self.depots[1][..8]).then_some(())?;
-                    attendu[2] = 1;
-                    attendu[12..].copy_from_slice(&0x80000044u32.to_le_bytes());
-                } else {
-                    attendu[8] = 3;
-                    attendu[12] = 64;
+        // Avant progression, une fin visible au même index est ambiguë.
+        // Après progression, la case et les octets sont contrôlés même
+        // lorsqu'une opération de l'autre sens a déclenché la lecture.
+        fn encours(&mut self, d: &Domaine, alx: bool) -> Option<()> {
+            let b = self.journal.comptes();
+            for (i, compte) in [b.tx, b.rx].iter().enumerate() {
+                if compte.depots == compte.soldes {
+                    continue;
                 }
-                let trame = lire::<64>(d.pages.get(donnees + 128)?.mem);
+                let rx = i == 1;
+                if self.vues[i] == compte.depots {
+                    self.observer(d, alx, rx)?;
+                    continue;
+                }
+                let index = indice(compte.depots)?;
+                let (p, off, adresse) = tampon(d, alx, rx, index)?;
+                let j = usize::from(index);
+                let anneau = d.pages.get(i)?.mem;
+                if alx && rx {
+                    (anneau.r64(j * 8) == adresse
+                        && lire::<16>(d.pages.get(2)?.mem, j * 16)? == [0; 16])
+                        .then_some(())?;
+                } else {
+                    (lire::<16>(anneau, j * 16)? == description(alx, rx, adresse)).then_some(())?;
+                }
+                if !rx {
+                    (lire::<64>(p, off)? == self.tx).then_some(())?;
+                }
+            }
+            Some(())
+        }
+        fn observer(&mut self, d: &Domaine, alx: bool, rx: bool) -> Option<()> {
+            let b = self.journal.comptes();
+            let compte = if rx { b.rx } else { b.tx };
+            let index = indice(compte.depots)?;
+            let off = usize::from(index) * 16;
+            let (page, position, adresse) = tampon(d, alx, rx, index)?;
+            let trame = lire::<64>(page, position)?;
+            if rx {
+                let attendu = if alx && compte.depots == compte.soldes {
+                    [0; 16]
+                } else {
+                    retour_rx(alx, index)
+                };
+                if alx {
+                    (d.pages.get(1)?.mem.r64(usize::from(index) * 8) == adresse).then_some(())?;
+                }
+                (lire::<16>(d.pages.get(if alx { 2 } else { 1 })?.mem, off)? == attendu)
+                    .then_some(())?;
                 if let Some(ancienne) = self.rx {
                     (ancienne == trame).then_some(())?;
                 }
                 self.rx = Some(trame);
             } else {
+                let mut attendu = description(alx, false, adresse);
                 if !alx {
                     attendu[12] = 1;
                 }
-                (lire::<64>(d.pages.get(donnees)?.mem) == self.tx).then_some(())?;
-            }
-            let index = if alx && rx { 2 } else { i };
-            (lire::<16>(d.pages.get(index)?.mem) == attendu).then_some(())
-        }
-        fn deposer(
-            &mut self,
-            c: acquits::Cible,
-            d: &Domaine,
-            v: &VuePubliee<'_>,
-            alx: bool,
-            rx: bool,
-            desc: [u8; 16],
-            largeur: u8,
-            charge: [u8; 64],
-        ) -> Option<()> {
-            let i = usize::from(rx);
-            let base = if alx { 3 } else { 2 };
-            let donnees = base + if rx { 128 } else { 0 };
-            let adresse = v.cartes.get(donnees)?.traduction.iova;
-            adresse.checked_add(63)?;
-            let mut attendu = [0; 16];
-            if rx {
-                attendu[..8].copy_from_slice(&adresse.to_le_bytes());
-                (charge == [0; 64] && (!alx || lire::<16>(d.pages.get(2)?.mem) == [0; 16]))
+                (lire::<16>(d.pages.first()?.mem, off)? == attendu && trame == self.tx)
                     .then_some(())?;
-            } else if alx {
-                attendu[0] = 64;
-                attendu[7] = 128;
-                attendu[8..].copy_from_slice(&adresse.to_le_bytes());
-            } else {
-                attendu[..8].copy_from_slice(&adresse.to_le_bytes());
-                attendu[8] = 64;
-                attendu[11] = 11;
             }
-            let taille = if alx && rx { 8 } else { 16 };
-            let page = d.pages.get(i)?.mem;
-            (desc == attendu && usize::from(largeur) == taille && lire::<16>(page) == [0; 16])
+            Some(())
+        }
+        fn deposer(&mut self, d: &Domaine, alx: bool, q: DemandeActive) -> Option<()> {
+            let Geste::Deposer {
+                descripteur: desc,
+                largeur,
+                charge,
+            } = q.geste
+            else {
+                return None;
+            };
+            let (page, position, adresse) = tampon(d, alx, q.rx, q.index)?;
+            let taille = if alx && q.rx { 8 } else { 16 };
+            let off = usize::from(q.index) * taille;
+            let anneau = d.pages.get(usize::from(q.rx))?.mem;
+            (desc == description(alx, q.rx, adresse)
+                && usize::from(largeur) == taille
+                && (!q.rx || charge == [0; 64]))
                 .then_some(())?;
-            let tampon = d.pages.get(donnees)?.mem;
             self.journal.noter(
-                &c,
-                if rx { Sens::Rx } else { Sens::Tx },
+                &q.cible,
+                if q.rx { Sens::Rx } else { Sens::Tx },
                 Action::Deposer,
-                1,
-                0,
+                q.rang,
+                q.index,
             )?;
-            self.depots[i] = desc;
-            if !rx {
+            if q.rx {
+                self.rx = None;
+            } else {
                 self.tx = charge;
-                inscrire(tampon, &charge)?;
+                inscrire(page, position, &charge)?;
+                (lire::<64>(page, position)? == charge).then_some(())?;
             }
-            inscrire(page, &desc[..taille])?;
-            (lire::<16>(page) == desc && (rx || lire::<64>(tampon) == charge)).then_some(())
+            inscrire(anneau, off, &desc[..taille])?;
+            (lire::<8>(anneau, off)? == desc[..8]
+                && (taille == 8 || lire::<8>(anneau, off + 8)? == desc[8..]))
+                .then_some(())
         }
     }
 
@@ -2411,11 +2503,10 @@ pub(in crate::hardware) mod reservation {
             };
             let c = recu.cible;
             if q.cible != c
-                || q.index != 0
                 || (if matches!(q.geste, Armer | Fermer) {
-                    q.rang != 0 || q.rx
+                    q.rang != 0 || q.rx || q.index != 0
                 } else {
-                    q.rang != 1
+                    indice(q.rang) != Some(q.index)
                 })
             {
                 return refus;
@@ -2429,7 +2520,7 @@ pub(in crate::hardware) mod reservation {
                 cartes: &recu.lot,
             };
             let alx = profil(c.pci.0, c.pci.1)? == Mac::Alx;
-            let avis = self.flux.as_ref().map_or(0, Flux::avis);
+            let avis = self.flux.as_ref().map_or(Some(0), Flux::avis)?;
             self.constater_avec_avis(&vue, plan, avis)?;
             let Self {
                 cle,
@@ -2448,15 +2539,15 @@ pub(in crate::hardware) mod reservation {
                 r.verifier_activite(cle, lot, temoin, &vue, &plan.1, etape, b)
             };
             let d = &u.domaines[k];
-            vierges(d, alx, flux.is_none())?;
+            verifier_cases(d, alx, flux.as_ref())?;
             if matches!(q.geste, Armer) {
                 if flux.is_some() {
                     return refus;
                 }
-                let f = Flux {
+                let mut f = Flux {
                     journal: Journal::neuf(c),
-                    annonces: [false; 2],
-                    depots: [[0; 16]; 2],
+                    annonces: [0; 2],
+                    vues: [0; 2],
                     tx: [0; 64],
                     rx: None,
                 };
@@ -2473,6 +2564,7 @@ pub(in crate::hardware) mod reservation {
                 let b = f.journal.comptes();
                 valider(r, BorneActive::Suivi, b)?;
                 let e = f.carte(c, r.carte()?)?;
+                f.encours(d, alx)?;
                 let i = usize::from(q.rx);
                 let sens = if q.rx { Sens::Rx } else { Sens::Tx };
                 let compte = if q.rx { b.rx } else { b.tx };
@@ -2485,38 +2577,51 @@ pub(in crate::hardware) mod reservation {
                 borne(Phase::Reprise).then_some(())?;
                 match q.geste {
                     Armer => return None,
-                    Deposer {
-                        descripteur,
-                        largeur,
-                        charge,
-                    } => {
-                        if f.journal.place(&c, sens) != Some(1) {
+                    Deposer { .. } => {
+                        if f.journal.place(&c, sens) != Some(q.rang) {
                             return refus;
                         }
-                        f.deposer(c, d, &vue, alx, q.rx, descripteur, largeur, charge)?;
+                        // La case du tour précédent est soldée, relue et
+                        // disponible. Aucun avis résiduel pour ce sens.
+                        (e.fins[i] == compte.soldes
+                            && f.annonces[i] == compte.soldes
+                            && e.causes & cause == 0)
+                            .then_some(())?;
+                        f.deposer(d, alx, q)?;
                         borne(Phase::Reprise).then_some(())?;
                         r.exposer_case(c, q.rx)?;
                     }
                     Avis => {
-                        if f.annonces[i] || compte.depots != 1 {
+                        if compte.depots != q.rang || f.annonces[i].checked_add(1) != Some(q.rang) {
                             return refus;
                         }
-                        (e.causes == cause && e.fins[i] == 1).then_some(())?;
+                        (e.causes == cause && e.fins[i] == q.rang).then_some(())?;
                         r.acquitter_avis(c, cause)?;
                         (f.carte(c, r.carte()?)?.causes == 0).then_some(())?;
-                        r.irq().signaler(e.causes == cause && e.fins[i] == 1);
-                        f.annonces[i] = true;
+                        f.encours(d, alx)?;
+                        r.irq().signaler(e.causes == cause && e.fins[i] == q.rang);
+                        f.annonces[i] = q.rang;
                     }
                     Observer | Solder => {
                         let observer = matches!(q.geste, Observer);
-                        if !f.annonces[i]
-                            || (observer && compte.termines != 0)
-                            || (!observer && (compte.termines != 1 || compte.soldes != 0))
+                        if compte.depots != q.rang
+                            || f.annonces[i] != q.rang
+                            || compte.soldes.checked_add(1) != Some(q.rang)
+                            || (observer && compte.termines != compte.soldes)
+                            || (!observer && compte.termines != q.rang)
                         {
                             return refus;
                         }
-                        (e.fins[i] == 1 && e.causes & cause == 0).then_some(())?;
-                        f.observer(d, alx, q.rx)?;
+                        (e.fins[i] == q.rang && e.causes & cause == 0).then_some(())?;
+                        // encours a relu la case et le tampon pour ce rang.
+                        if !observer && alx && q.rx {
+                            // Le pilote a récolté le RRD. Le relire avant
+                            // consommation et vérifier son retour à zéro.
+                            let rrd = d.pages.get(2)?.mem;
+                            let off = usize::from(q.index) * 16;
+                            inscrire(rrd, off, &[0; 16])?;
+                            (lire::<16>(rrd, off)? == [0; 16]).then_some(())?;
+                        }
                         f.journal.noter(
                             &c,
                             sens,
@@ -2530,18 +2635,20 @@ pub(in crate::hardware) mod reservation {
                         )?;
                     }
                     Fermer => {
-                        (b.tx.soldes == 1
-                            && b.rx.soldes == 1
+                        (b.tx.soldes > 0
+                            && b.rx.soldes > 0
+                            && b.tx.depots == b.tx.soldes
+                            && b.rx.depots == b.rx.soldes
                             && e.causes == 0
-                            && e.fins == [1, 1]
-                            && f.annonces == [true, true])
-                        .then_some(())?;
+                            && e.fins == [b.tx.soldes, b.rx.soldes]
+                            && f.annonces == e.fins)
+                            .then_some(())?;
                         f.observer(d, alx, false)?;
                         f.observer(d, alx, true)?;
                         let fin = f
                             .journal
                             .rapprocher(&c, e.fins[0], e.fins[1], b.rx.depots)?;
-                        let n = f.avis();
+                        let n = f.avis()?;
                         let verifier = |a: &A, etape| {
                             valider(a, BorneActive::Fin(etape), b)?;
                             // Avant le retour du Port, le constat de la régie doit
@@ -2585,7 +2692,7 @@ pub(in crate::hardware) mod reservation {
             }
             let f = flux.as_ref()?;
             valider(r, BorneActive::Suivi, f.journal.comptes())?;
-            (r.irq().ouvert() && r.irq().nombre() == f.avis()).then_some(Issue::Maintenu)
+            (r.irq().ouvert() && r.irq().nombre() == f.avis()?).then_some(Issue::Maintenu)
         }
     }
 
