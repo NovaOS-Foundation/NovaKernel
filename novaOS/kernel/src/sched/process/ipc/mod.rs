@@ -350,7 +350,8 @@ pub(super) mod depot_prive {
 
     #[cfg(all(target_os = "none", target_arch = "x86_64"))]
     pub(super) use crate::hardware::physical_dma::natif::{
-        BorneRetrait, Cycle, Detention, Issue, Persistance, Phase, Publication, RecuPrive,
+        BorneRetrait, Cycle, Detention, Issue, Persistance, Phase, Proposition, Publication,
+        RecuPrive,
     };
 
     // Seul le superviseur noyau qui détient l'enfant et le reçu non clonable
@@ -437,6 +438,17 @@ pub(super) mod depot_prive {
     pub(in crate::sched::process) fn reprendre_oem(enfant: &Child, canal: u64) -> Issue {
         conduire_oem(enfant, canal, Mode::Reprise, |r, borne| {
             r.reprendre_detention(canal, borne)
+        })
+    }
+
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    pub(in crate::sched::process) fn programmer_oem(
+        enfant: &Child,
+        canal: u64,
+        plan: Proposition,
+    ) -> Issue {
+        conduire_oem(enfant, canal, Mode::Reprise, |r, borne| {
+            r.continuer(canal, Some(plan), borne)
         })
     }
 
@@ -537,8 +549,18 @@ pub(super) mod depot_prive {
         // Le superviseur peut avoir déjà tenté le solde pendant l'emprunt.
         // Reprendre alors son travail uniquement si aucune exposition n'a eu lieu.
         let (issue, terminer) = with(|s| {
+            let valide = mode == Mode::Historique
+                || (s.ipc.titre_prive(pid, canal) == Some(t)
+                    && s.processes
+                        .slots
+                        .get(pid.slot)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|p| p.pid == pid && p.outcome.is_none() && p.space.is_some()));
             let d = s.ipc.oem.as_mut().expect("dépôt épinglé");
             assert!(d.titre == t && d.recu.is_none());
+            if !valide {
+                d.fermer(FinPrivee::Revocation);
+            }
             if issue == Issue::Rendu {
                 assert!(d.etat == Controle);
                 s.ipc.oem = None;
@@ -548,6 +570,10 @@ pub(super) mod depot_prive {
             match (issue, d.etat) {
                 (Issue::Prive, Verification) => d.etat = Ouvert,
                 (Issue::Prive, Attente(_)) => return (issue, true),
+                (Issue::Programme | Issue::Refus, Exposition) if mode == Mode::Reprise => {
+                    d.etat = Detenu
+                }
+                (Issue::Refus, Conserve) => return (Issue::Conserve(Phase::Reprise), false),
                 (Issue::Programme, Exposition) => d.etat = Publie,
                 (Issue::Programme, Conserve) => return (Issue::Conserve(Phase::Route), false),
                 (Issue::Publie, Exposition) if mode == Mode::Debut => d.etat = Detenu,

@@ -274,8 +274,14 @@ impl<'a, K: Eq> Port<'a, K> {
     }
 
     #[allow(dead_code)]
+    pub(super) fn prise_initiale(&self) -> Option<()> {
+        // État logiciel uniquement. Aucune lecture de configuration ou de MAC.
+        (self.etat == Etat::Pris(0)).then_some(())
+    }
+
+    #[allow(dead_code)]
     pub(super) fn detenu_au_repos(&self) -> Option<()> {
-        (self.etat == Etat::Pris(0)).then_some(())?;
+        self.prise_initiale()?;
         self.detention()?;
         self.repos()
     }

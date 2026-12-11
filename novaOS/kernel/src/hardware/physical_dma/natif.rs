@@ -1141,7 +1141,8 @@ fn construire_prive(
 }
 
 pub(crate) use reservation::{
-    BorneRetrait, Cycle, Detention, Issue, Persistance, Phase, Publication, Recu as RecuPrive,
+    BorneRetrait, Cycle, Detention, Issue, Persistance, Phase, Proposition, Publication,
+    Recu as RecuPrive,
 };
 
 // La réservation seule ne confère aucun droit de publication.
@@ -1527,6 +1528,20 @@ pub(in crate::hardware) mod reservation {
         demande: &Programme<K, A>,
         borne: &mut dyn FnMut(Phase) -> bool,
     ) -> Option<Issue> {
+        programmer_controle(recu, u, k, cle, r, lot, vue, demande, borne)
+    }
+
+    fn programmer_controle<K: Eq, A: ProgrammationAnneaux<K>>(
+        recu: &Recu,
+        u: &mut Unite,
+        k: usize,
+        cle: &K,
+        r: &A,
+        lot: &A::Lot,
+        vue: &VuePubliee<'_>,
+        demande: &Programme<K, A>,
+        borne: &mut dyn FnMut(Phase) -> bool,
+    ) -> Option<Issue> {
         valider_plan(recu, u, k, cle, r, lot, vue, demande, borne)?;
         let mut termine = false;
         r.avec_port(|port| {
@@ -1748,6 +1763,8 @@ pub(in crate::hardware) mod reservation {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum BorneDetention {
         Publication(Phase),
+        Programmation(BorneProgrammation),
+        PortPris,
         Reprise,
         Annulation,
     }
@@ -1773,6 +1790,23 @@ pub(in crate::hardware) mod reservation {
         ) -> Option<()>;
     }
 
+    /// La régie détient depuis avec_port le même port et ses dépendances.
+    /// Toute substitution, perte de SWFLAG, modification d'INTx ou rupture
+    /// de l'image chargée doit invalider le témoin, même après rétablissement.
+    /// Consultation bornée, sans mutation du port, I/O, allocation, verrou,
+    /// réentrée ni IPC. Ni une adresse ni un état courant ne prouvent la durée.
+    /// Les consultations de pages et d'intervalle utilisent des observations
+    /// épinglées. L'isolation sur refus reste logicielle, hors UNITES.
+    pub(crate) trait ProgrammationPersistante<K>:
+        Persistance<K> + ProgrammationAnneaux<K>
+    {
+        fn consulter_port(&self, action: impl FnOnce(&Port<'_, K>) -> Option<()>) -> Option<()>;
+    }
+
+    // Données du plan uniquement. L'origine attendue vient toujours du registre.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Proposition(pub acquits::Cible, pub PlanAnneaux);
+
     // Le type concret est effacé seulement après le choix du parcours.
     // Le dépôt possède l'allocation entière, sans pointeur vers lui-même.
     pub(crate) struct Detention<K, A: Persistance<K>> {
@@ -1783,6 +1817,17 @@ pub(in crate::hardware) mod reservation {
         // Seule suite permise par la transition initiale. Un chemin
         // exposé ne retrouve jamais le droit d'annulation privée.
         origine: Option<(u64, (u64, usize), BorneDetention)>,
+        suite: Option<
+            fn(
+                &mut Self,
+                &Recu,
+                &mut Unite,
+                usize,
+                Option<Proposition>,
+                &mut dyn FnMut(Phase) -> bool,
+            ) -> Option<Issue>,
+        >,
+        programme: Option<Proposition>,
     }
 
     impl<K, A: Persistance<K>> Detention<K, A> {
@@ -1793,11 +1838,149 @@ pub(in crate::hardware) mod reservation {
                 lot,
                 temoin,
                 origine: None,
+                suite: None,
+                programme: None,
             }
         }
     }
 
+    impl<K: Eq, A: ProgrammationPersistante<K>> Detention<K, A> {
+        pub(crate) fn avec_anneaux(cle: K, autorite: A, lot: A::Lot, temoin: A::Temoin) -> Self {
+            Self {
+                suite: Some(Self::anneaux),
+                ..Self::nouvelle(cle, autorite, lot, temoin)
+            }
+        }
+
+        // Ni extraction ni reconstruction du port. L'emprunt partagé ne
+        // consulte que l'état logiciel, les titres et les observations épinglées.
+        fn constater(&self, vue: &VuePubliee<'_>, plan: Proposition) -> Option<()> {
+            let a = &self.autorite;
+            let c = vue.cible;
+            let mac = profil(c.pci.0, c.pci.1)?;
+            let bases = bases_publiees(mac, vue.cartes)?;
+            let famille = match mac {
+                Mac::Tgp => anneaux::Mac::Tgp,
+                Mac::Alx => anneaux::Mac::Alx,
+            };
+            (plan.0 == c
+                && anneaux::prescription(famille, bases)? == plan.1
+                && a.bases(c)? == bases
+                && a.irq().ouvert()
+                && a.irq().nombre() == 0)
+                .then_some(())?;
+            a.verifier_prise(&self.cle, &self.lot, vue)?;
+            a.verifier_intervalle(
+                &self.cle,
+                &self.lot,
+                &self.temoin,
+                vue,
+                BorneDetention::PortPris,
+            )?;
+            // Le profil TGP couvre deux pages MAC et ALX une seule.
+            // Ne pas rappeler le fournisseur pendant son prêt partagé.
+            let mut pages = [None; 2];
+            let mut cible = pages.iter_mut();
+            let mut constate = false;
+            a.consulter_port(|port| {
+                port.prise_initiale()?;
+                port.pages_anneaux(&self.cle, c.pci, vue.bar, |bus, va| {
+                    *cible.next()? = Some((bus, va));
+                    Some(())
+                })?;
+                constate = true;
+                Some(())
+            })?;
+            (constate && pages[0].is_some() && pages[1].is_some() == (mac == Mac::Tgp))
+                .then_some(())?;
+            for (bus, va) in pages.into_iter().flatten() {
+                a.page_active(bus, va)?;
+            }
+            (a.irq().ouvert() && a.irq().nombre() == 0).then_some(())?;
+            a.verifier_intervalle(
+                &self.cle,
+                &self.lot,
+                &self.temoin,
+                vue,
+                BorneDetention::PortPris,
+            )
+        }
+
+        fn anneaux(
+            &mut self,
+            recu: &Recu,
+            u: &mut Unite,
+            k: usize,
+            demande: Option<Proposition>,
+            borne: &mut dyn FnMut(Phase) -> bool,
+        ) -> Option<Issue> {
+            let (canal, bar, _) = self.origine?;
+            let vue = VuePubliee {
+                canal,
+                bar,
+                cible: recu.cible,
+                destination: recu.destination,
+                cartes: &recu.lot,
+            };
+            if let Some(plan) = self.programme {
+                self.constater(&vue, plan)?;
+                return Some(if demande.is_some() {
+                    Issue::Refus
+                } else {
+                    Issue::Maintenu
+                });
+            }
+            let Some(plan) = demande else {
+                return Some(Issue::Maintenu);
+            };
+            let Cycle::Anneaux(p) = Cycle::<K, A>::anneaux(plan.0, plan.1) else {
+                return None;
+            };
+            let a = &self.autorite;
+            // Même exclusion transitoire que la publication sous UNITES.
+            // Seule la fin vérifiée de cette opération permet de la lever.
+            u.domaines[k].quarantaine = true;
+            programmer_controle(
+                recu,
+                u,
+                k,
+                &self.cle,
+                a,
+                &self.lot,
+                &vue,
+                &p,
+                &mut |phase| {
+                    let Phase::Programmation(b) = phase else {
+                        return false;
+                    };
+                    borne(phase)
+                        && a.verifier_intervalle(
+                            &self.cle,
+                            &self.lot,
+                            &self.temoin,
+                            &vue,
+                            BorneDetention::Programmation(b),
+                        )
+                        .is_some()
+                        && borne(phase)
+                },
+            )?;
+            self.constater(&vue, plan)?;
+            self.programme = Some(plan);
+            Some(Issue::Programme)
+        }
+    }
+
     trait Continue: Send {
+        fn agir(
+            &mut self,
+            recu: &Recu,
+            u: &mut Unite,
+            k: usize,
+            demande: Option<Proposition>,
+            borne: &mut dyn FnMut(Phase) -> bool,
+        ) -> Option<Issue>;
+        fn bloquer(&mut self);
         fn alias_unique(&self, sid: u16) -> bool;
         fn verifier(&self, recu: &Recu, canal: Option<u64>, borne: BorneDetention) -> Option<()>;
     }
@@ -1807,6 +1990,27 @@ pub(in crate::hardware) mod reservation {
         A::Lot: Send,
         A::Temoin: Send,
     {
+        fn agir(
+            &mut self,
+            recu: &Recu,
+            u: &mut Unite,
+            k: usize,
+            demande: Option<Proposition>,
+            borne: &mut dyn FnMut(Phase) -> bool,
+        ) -> Option<Issue> {
+            match self.suite {
+                Some(f) => f(self, recu, u, k, demande, borne),
+                None => Some(if demande.is_some() {
+                    Issue::Refus
+                } else {
+                    Issue::Maintenu
+                }),
+            }
+        }
+        fn bloquer(&mut self) {
+            self.autorite.irq().bloquer();
+            self.autorite.isoler(&self.cle);
+        }
         fn alias_unique(&self, sid: u16) -> bool {
             self.autorite
                 .alias(&self.cle, &self.lot)
@@ -1821,7 +2025,7 @@ pub(in crate::hardware) mod reservation {
             let c = recu.cible;
             if canal.is_some_and(|v| v != initial)
                 || a.cible(&self.cle, &self.lot)? != c
-                || !a.irq().disponible_pour_prise()
+                || (self.programme.is_none() && !a.irq().disponible_pour_prise())
             {
                 return None;
             }
@@ -1859,6 +2063,7 @@ pub(in crate::hardware) mod reservation {
                 lot,
                 temoin,
                 origine,
+                ..
             } = &mut *objet;
             let mut initial = None;
             let issue = self.publier_controle(
@@ -1892,18 +2097,44 @@ pub(in crate::hardware) mod reservation {
             }
         }
 
-        // Consultation seule du lot publié. Ne pas ouvrir chercher(), qui
+        // Reprise sans commande. Ne pas ouvrir chercher(), qui
         // refuse ce domaine à tous les consommateurs historiques. Le dépôt
-        // sélectionne cette entrée seulement depuis l'état Detenu.
+        // sélectionne les deux opérations seulement depuis l'état Detenu.
         pub(crate) fn reprendre_detention(
             &mut self,
             canal: u64,
             mut borne: impl FnMut(Phase) -> bool,
         ) -> Issue {
-            let echec = Issue::Conserve(Phase::Reprise);
-            let Some(garde) = self.detention.as_ref() else {
-                return echec;
+            self.continuer(canal, None, &mut borne)
+        }
+
+        pub(crate) fn continuer(
+            &mut self,
+            canal: u64,
+            demande: Option<Proposition>,
+            borne: &mut dyn FnMut(Phase) -> bool,
+        ) -> Issue {
+            let Some(mut garde) = self.detention.take() else {
+                return Issue::Conserve(Phase::Reprise);
             };
+            let issue = self.sous_garde(&mut *garde, canal, demande, borne);
+            if matches!(issue, Issue::Conserve(_)) {
+                // Sans le verrou d'unité, le dépôt reste en cours d'opération.
+                // Blocage logiciel uniquement, jamais de restitution ici.
+                garde.bloquer();
+            }
+            self.detention = Some(garde);
+            issue
+        }
+
+        fn sous_garde(
+            &self,
+            garde: &mut dyn Continue,
+            canal: u64,
+            demande: Option<Proposition>,
+            borne: &mut dyn FnMut(Phase) -> bool,
+        ) -> Issue {
+            let echec = Issue::Conserve(Phase::Reprise);
             // alias() peut allouer. L'autorité couvre aussi cette fenêtre.
             if !garde.alias_unique(self.cible.sid) {
                 return echec;
@@ -1947,7 +2178,23 @@ pub(in crate::hardware) mod reservation {
                 }
                 return echec;
             }
-            Issue::Maintenu
+            let mut etape = Phase::Reprise;
+            let issue = garde.agir(self, u, k, demande, &mut |phase| {
+                etape = phase;
+                borne(phase)
+            });
+            if let Some(resultat) = issue
+                && verifier_pages(u.base, &u.domaines[k], self).is_ok()
+                && u.verifier().is_ok()
+                && (demande.is_none() || borne(Phase::Reprise))
+            {
+                if resultat == Issue::Programme {
+                    u.domaines[k].quarantaine = false;
+                }
+                return resultat;
+            }
+            u.domaines[k].quarantaine = true;
+            Issue::Conserve(etape)
         }
     }
 
