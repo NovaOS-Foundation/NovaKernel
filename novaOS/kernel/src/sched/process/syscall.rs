@@ -582,7 +582,10 @@ fn console_io(port: u64, address: u64, len: u64) -> Result<u64, u64> {
 #[cfg(not(feature = "ethernet-bail-ram"))]
 use self::device as portail;
 
-#[cfg(feature = "ethernet-bail-ram")]
+#[cfg(feature = "ethernet-oem-ram")]
+use ipc::thread_probe::ethernet::portail_oem as portail;
+
+#[cfg(all(feature = "ethernet-bail-ram", not(feature = "ethernet-oem-ram")))]
 fn portail(key: u64, addr: u64, size: u64) -> Result<u64, u64> {
     {
         // La ligne Limine est déjà retirée lors des appels utilisateur.

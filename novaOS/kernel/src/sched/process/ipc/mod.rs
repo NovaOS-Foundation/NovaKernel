@@ -353,6 +353,44 @@ pub(super) mod depot_prive {
         BorneRetrait, Cycle, DemandeActive, Detention, Issue, Persistance, Phase, Proposition,
         Publication, RecuPrive,
     };
+    #[cfg(feature = "ethernet-oem-ram")]
+    pub(super) fn detenu_ram(s: &Core, t: Titulaire) -> bool {
+        s.ipc
+            .oem
+            .as_ref()
+            .is_some_and(|d| d.titre == t && d.etat == EtatPrive::Detenu && d.recu.is_some())
+            && s.processes.get(t.pid).outcome.is_none()
+            && s.processes.get(t.pid).space.is_some()
+    }
+    #[cfg(feature = "ethernet-oem-ram")]
+    pub(super) fn appliquer_ram(
+        enfant: &Child,
+        canal: u64,
+        plan: Option<[(u16, u8, u32); 10]>,
+        geste: Option<crate::hardware::physical_dma::natif::invite::ActionRam>,
+        rx: bool,
+        w: &mut [u8; 128],
+    ) -> Issue {
+        use crate::hardware::physical_dma::natif::invite::ActionRam;
+        // Le reçu est extrait du dépôt existant après revalidation du titre.
+        // La cible de la requête est toujours celle de ce reçu.
+        conduire_oem(enfant, canal, Mode::Reprise, |r, borne| {
+            match (plan, geste) {
+                (Some(m), None) => r.programmer_detention(canal, r.plan_ram(m), borne),
+                (None, Some(g)) => {
+                    let issue = r.activite_detention(canal, r.geste_ram(g, rx), borne);
+                    if matches!(g, ActionRam::Observer)
+                        && issue == Issue::Maintenu
+                        && (!borne(Phase::Reprise) || r.lire_ram(rx, w).is_none())
+                    {
+                        return Issue::Conserve(Phase::Reprise);
+                    }
+                    issue
+                }
+                _ => Issue::Refus,
+            }
+        })
+    }
 
     // Seul le superviseur noyau qui détient l'enfant et le reçu non clonable
     // peut les associer. En cas de refus, la responsabilité lui reste entière.
@@ -653,6 +691,8 @@ pub(crate) struct Domain {
     #[cfg(all(target_os = "none", target_arch = "x86_64"))]
     // Le vecteur Ethernet exclusif ne permet qu'un reçu OEM simultané.
     oem: Option<Depot<RecuPrive>>,
+    #[cfg(feature = "ethernet-oem-ram")]
+    epingle_oem: Option<alloc::sync::Arc<thread_probe::ethernet::Epingle>>,
     #[cfg(all(target_arch = "x86_64", feature = "vtd-natif-q35"))]
     avis: Option<liaison_ethernet::avis::Avis>,
     #[cfg(all(target_arch = "x86_64", feature = "vtd-natif-q35"))]
@@ -692,6 +732,8 @@ impl Domain {
             avis: None,
             #[cfg(all(target_os = "none", target_arch = "x86_64"))]
             oem: None,
+            #[cfg(feature = "ethernet-oem-ram")]
+            epingle_oem: None,
             #[cfg(all(target_arch = "x86_64", feature = "vtd-natif-q35"))]
             ancien_82574: None,
             #[cfg(feature = "ethernet-bail-ram")]

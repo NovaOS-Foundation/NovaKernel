@@ -11,6 +11,17 @@ use std::{
 };
 
 fn main() {
+    if env::var_os("CARGO_FEATURE_ETHERNET_OEM_RAM").is_some() {
+        // Profil autonome mono-BSP, séparé de toute entrée Live, VT-d ou diagnostic.
+        assert_eq!(env::var("TARGET").unwrap(), "x86_64-unknown-none", "OEM RAM réservé à Q35");
+        for (nom, _) in env::vars_os() {
+            if let Some(f) = nom.to_str().and_then(|n| n.strip_prefix("CARGO_FEATURE_")) {
+                assert!(matches!(f, "ETHERNET_OEM_RAM" | "ETHERNET_BAIL_RAM" | "THREAD_PROBE" | "USER_FPU"),
+                        "OEM RAM incompatible avec {}", f);
+            }
+        }
+        println!("cargo::rerun-if-changed=../tests/vtd_natif/invite_oem.rs");
+    }
     if env::var_os("CARGO_FEATURE_VTD_NATIF_Q35").is_some() && env::var("TARGET").unwrap()=="x86_64-unknown-none" {
         for chemin in ["../tests/vtd_natif/pilote.py","../user/ethernet-pci","../user/ethernet","../user/storage/runtime.rs",
                        "../user/gate.rs","../abi","../tests/ethernet_v1","../user/gestionnaire-4d/acteur.ld",

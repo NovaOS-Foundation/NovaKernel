@@ -786,6 +786,300 @@ pub(crate) mod ethernet {
         d.nodes.get_mut(n.id.slot()).rights = r;
         assert!(d.lookup(p, k, GRANT).is_err() && d.lookup(p, k, MANAGE).is_err());
     }
+    #[cfg(feature = "ethernet-oem-ram")]
+    mod oem {
+        use super::*;
+        // SPDX-License-Identifier: MIT
+        // Profil à un BSP. L'enfant conserve sa référence forte jusqu'à join.
+        // L'épingle n'est ni un reçu de domaine ni une seconde table de droits.
+        use crate::hardware::physical_dma::natif::{Issue as Verdict, invite as ram};
+        use alloc::sync::Arc;
+        pub(crate) struct Lancement(Pid, u64, bool, bool);
+        impl Lancement {
+            pub(crate) fn donnees(&self) -> (u64, u64, bool, bool) {
+                (self.0.number, self.1, self.2, self.3)
+            }
+        }
+        pub(in crate::sched::process::ipc) struct Epingle {
+            enfant: Arc<Child>,
+            trace: Arc<ram::Trace>,
+            identite: [u64; 4],
+            avant_armement: bool,
+        }
+
+        pub(crate) fn campagne_oem(cas: &[u8]) {
+            let (alx, mode) = match cas {
+                b"tgp" => (false, 0),
+                b"alx" => (true, 0),
+                b"perte-tgp" => (false, 1),
+                b"perte-alx" => (true, 1),
+                b"wait" => (false, 2),
+                b"revocation" => (true, 3),
+                _ => panic!("scénario OEM RAM non admis"),
+            };
+            assert_eq!(crate::smp::count(), 1);
+            let (enfant, cle) = {
+                let _g = Guard::new();
+                let enfant = Arc::new(create_image(spawn::thread_witness(), &[], None, None).unwrap());
+                let cle = with(|s| {
+                    assert!(s.ipc.oem.is_none() && s.ipc.epingle_oem.is_none());
+                    let cle = s.ipc.create(enfant.0).unwrap();
+                    reduire(&mut s.ipc, enfant.0, cle, SEND);
+                    assert!(s.ipc.titre_prive(enfant.0, cle).is_some());
+                    cle
+                });
+                (enfant, cle)
+            };
+            let pid = enfant.0;
+            let lancement = Lancement(pid, cle, alx, mode == 2);
+            hal::log(format_args!(
+                "OEM debut famille={} cas={mode} pid={} canal={cle} droits=SEND",
+                if alx { "ALX" } else { "TGP" },
+                pid.number
+            ));
+            let preparation = ram::preparer(&lancement).expect("origine RAM Q35");
+            let trace = preparation.trace;
+            let id = preparation.identite;
+            if let Err(mut recu) = confier_oem(&enfant, cle, preparation.recu) {
+                // Aucune publication. Un échec du contrôle d'annulation reste fatal
+                // au banc et n'autorise jamais la poursuite avec un autre propriétaire.
+                assert!(recu.annuler_pour(pid.number));
+                panic!("titre refusé");
+            }
+            let publication = installer_oem(&enfant, cle, preparation.objet);
+            hal::log(format_args!(
+                "OEM publication pid={} issue={publication:?}",
+                pid.number
+            ));
+            assert_eq!(publication, Verdict::Publie);
+            let epingle = Arc::new(Epingle {
+                enfant: enfant.clone(),
+                trace: trace.clone(),
+                identite: id,
+                avant_armement: mode == 3,
+            });
+            with(|s| {
+                assert!(s.ipc.epingle_oem.is_none());
+                s.ipc.epingle_oem = Some(epingle);
+            });
+            // Le tiers connaît le numéro de canal mais n'a ni la racine SEND ni
+            // le PID du titulaire. Son ELF exécute vraiment PORTAL en Ring 3.
+            let tiers = launch(99, cle);
+            let tiers_pid = tiers.0.number;
+            assert_eq!(tiers.join(), Outcome::Exit(0));
+            assert_eq!(trace.prises(), 0);
+            hal::log(format_args!(
+                "OEM tiers pid={tiers_pid} titulaire={} sans_effet=1",
+                pid.number
+            ));
+            for (i, x) in [
+                cle,
+                pid.number,
+                id[0],
+                id[1],
+                id[2],
+                id[3],
+                u64::from(alx),
+                mode,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                word(pid, i + 1, Some(x));
+            }
+            word(pid, 0, Some(91));
+            if mode == 1 {
+                until(|| word(pid, 19, None) == 1);
+                assert_eq!(trace.comptes(), [1, 1, 1, 1, 0, 0]);
+                with(|s| {
+                    assert!(s.ipc.titre_prive(pid, cle).is_some());
+                    stop_process(s, pid, Outcome::Exit(125), hal::timer::counter());
+                    assert!(s.ipc.titre_prive(pid, cle).is_none());
+                });
+                hal::log(format_args!("OEM mort imposee pid={} code=125", pid.number));
+            }
+            until(|| enfant.try_result().is_some());
+            let epingle = with(|s| s.ipc.epingle_oem.take()).unwrap();
+            drop(epingle);
+            let issue = Arc::try_unwrap(enfant)
+                .ok()
+                .expect("appel encore épinglé")
+                .join();
+            hal::log(format_args!(
+                "OEM collecte pid={} resultat={issue:?} comptes={:?} prises={}",
+                pid.number,
+                trace.comptes(),
+                trace.prises()
+            ));
+            assert_eq!(issue, Outcome::Exit(if mode == 1 { 125 } else { 0 }));
+            assert_eq!(trace.prises(), u64::from(mode != 3));
+            assert_eq!(
+                trace.comptes(),
+                match mode {
+                    1 => [1, 1, 1, 1, 0, 0],
+                    3 => [0; 6],
+                    _ => [1; 6],
+                }
+            );
+            if mode == 0 {
+                assert!(with(|s| s.ipc.oem.is_none()));
+            } else {
+                assert_eq!(retenu_oem(), Some((pid, 258 + usize::from(alx))));
+            }
+            ram::bilan(&lancement, mode == 0).expect("solde du registre OEM");
+            hal::log(format_args!("OEM fin cas={mode}"));
+        }
+
+        pub(in crate::sched::process) fn portail_oem(cle: u64, adresse: u64, taille: u64) -> Res<u64> {
+            use ram::ActionRam::*;
+            if taille != 128 || adresse % 8 != 0 {
+                return Err(BAD_ARGUMENT);
+            }
+            // Le canal n'est jamais conservé par référence. Seuls le Child épinglé,
+            // les générations et les octets déjà copiés franchissent cette borne.
+            let (ep, titre, mut w) = with(|s| -> Res<_> {
+                let p = s.thread(s.current()).owner.ok_or(DENIED)?;
+                let ep = s.ipc.epingle_oem.as_ref().ok_or(DENIED)?;
+                if p != ep.enfant.0 {
+                    return Err(DENIED);
+                }
+                let titre = s.ipc.titre_prive(p, cle).ok_or(DENIED)?;
+                if !detenu_ram(s, titre) {
+                    return Err(REVOKED);
+                }
+                let e = s.processes.get(p).space.as_ref().ok_or(REVOKED)?;
+                let mut w = [0; 128];
+                if !heap::with_pages(|m| {
+                    Ok(e.writable(m, adresse, 128) && e.copy_from_user(m, adresse, &mut w))
+                })
+                .unwrap_or(false)
+                {
+                    return Err(BAD_ADDRESS);
+                }
+                Ok((ep.clone(), titre, w))
+            })?;
+            let mot = |i: usize| u64::from_le_bytes(w[i..i + 8].try_into().unwrap());
+            let op = w[0];
+            let rx = w[1] == 1;
+            let p = ep.enfant.0;
+            if mot(8) != ep.identite[0] || mot(16) != ep.identite[1] {
+                hal::log(format_args!("OEM perime pid={} avant_effet=1", p.number));
+                return Err(REVOKED);
+            }
+            if w[1] > 1 || w[2] != 0 || w[4..8] != [0; 4] || w[112..] != [0; 16] {
+                return Err(BAD_ARGUMENT);
+            }
+            let recu = match op {
+                5 if !rx && w[3] == 0 && mot(24) == 0 => {
+                    if w[102..112] != [0; 10] {
+                        return Err(BAD_ARGUMENT);
+                    }
+                    let m = core::array::from_fn(|i| {
+                        let a = 32 + 7 * i;
+                        (
+                            u16::from_le_bytes([w[a], w[a + 1]]),
+                            w[a + 2],
+                            u32::from_le_bytes(w[a + 3..a + 7].try_into().unwrap()),
+                        )
+                    });
+                    appliquer_ram(&ep.enfant, cle, Some(m), None, false, &mut w)
+                }
+                1 | 2 | 3 | 4 | 8 => {
+                    if mot(24) != u64::from(op != 8)
+                        || (op == 8 && rx)
+                        || (op != 1 && (w[3] != 0 || w[32..112] != [0; 80]))
+                    {
+                        return Err(BAD_ARGUMENT);
+                    }
+                    let g = match op {
+                        1 => Deposer {
+                            descripteur: w[32..48].try_into().unwrap(),
+                            largeur: w[3],
+                            charge: w[48..112].try_into().unwrap(),
+                        },
+                        2 => Avis,
+                        3 => Observer,
+                        4 => Solder,
+                        _ => Fermer,
+                    };
+                    appliquer_ram(&ep.enfant, cle, None, Some(g), rx, &mut w)
+                }
+                _ => return Err(BAD_ARGUMENT),
+            };
+            let comptes = ep.trace.comptes();
+            hal::log(format_args!(
+                "OEM portal pid={} op={op} rx={rx} issue={recu:?} comptes={comptes:?}",
+                p.number
+            ));
+            if !matches!(
+                (op, recu),
+                (5, Verdict::Programme) | (1..=4, Verdict::Maintenu) | (8, Verdict::Rendu)
+            ) {
+                return Err(REFUSED);
+            }
+            if op == 2 {
+                w[32..40].copy_from_slice(&ep.trace.cause().to_le_bytes());
+            }
+            if op == 3 {
+                w[112..120].copy_from_slice(&ep.trace.consommateur().to_le_bytes());
+            }
+            w[127] = 0xa5;
+            let copie = with(|s| {
+                if s.thread(s.current()).owner != Some(p)
+                    || s.ipc.titre_prive(p, cle) != Some(titre)
+                    || !s
+                        .ipc
+                        .epingle_oem
+                        .as_ref()
+                        .is_some_and(|x| Arc::ptr_eq(x, &ep))
+                    || (if op == 8 {
+                        s.ipc.oem.is_some()
+                    } else {
+                        !detenu_ram(s, titre)
+                    })
+                {
+                    return false;
+                }
+                let Some(e) = s.processes.get(p).space.as_ref() else {
+                    return false;
+                };
+                heap::with_pages(|m| Ok(e.writable(m, adresse, 128) && e.copy_to_user(m, adresse, &w)))
+                    .unwrap_or(false)
+            });
+            if !copie {
+                with(|s| s.ipc.clore_prive(SignalPrive::Fermeture(titre)));
+                return Err(BAD_ADDRESS);
+            }
+            if op == 5 {
+                hal::log(format_args!("OEM copie pid={} programmation=128", p.number));
+                if ep.avant_armement {
+                    with(|s| {
+                        if let Ok(n) = s.ipc.lookup(p, cle, SEND) {
+                            s.ipc.close(n)
+                        }
+                    });
+                }
+                let issue = appliquer_ram(&ep.enfant, cle, None, Some(Armer), false, &mut w);
+                hal::log(format_args!(
+                    "OEM armement pid={} issue={issue:?} prises={}",
+                    p.number,
+                    ep.trace.prises()
+                ));
+                if issue != Verdict::Maintenu {
+                    return Err(REVOKED);
+                }
+            }
+            Ok(128)
+        }
+
+    }
+    #[cfg(feature = "ethernet-oem-ram")]
+    pub(crate) use oem::{Lancement, campagne_oem};
+    #[cfg(feature = "ethernet-oem-ram")]
+    pub(in crate::sched::process) use oem::portail_oem;
+    #[cfg(feature = "ethernet-oem-ram")]
+    pub(in crate::sched::process::ipc) use oem::Epingle;
+
     pub(crate) fn campagne() {
         // Les sept cas négatifs du plan gardent chacun leur cadre jusqu'à
         // l'arrêt de cette VM. Aucune réutilisation ni limite de production.

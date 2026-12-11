@@ -288,6 +288,8 @@ impl Domaine {
 }
 
 struct Unite {
+    #[cfg(feature = "ethernet-oem-ram")]
+    laboratoire: Option<reservation::invite::FileRam>,
     segment: u16,
     base: u64,
     registres: Region,
@@ -646,6 +648,8 @@ pub(in crate::hardware) unsafe fn installer(
     let bus = (source.rid >> 8) as u8;
     contextes.push((bus, service[1]));
     slot.push(Unite {
+        #[cfg(feature = "ethernet-oem-ram")]
+        laboratoire: None,
         base: unit,
         segment: source.segment,
         registres,
@@ -945,6 +949,10 @@ impl Unite {
         }
         publier(q, self.ligne);
         r.w64(0x88, self.queue as u64);
+        #[cfg(feature = "ethernet-oem-ram")]
+        if let Some(file) = &self.laboratoire {
+            file.consommer(self)?;
+        }
         acquits::achever(
             (self.base, self.service_qi()),
             descripteurs,
@@ -1140,6 +1148,9 @@ fn construire_prive(
     Ok(())
 }
 
+#[cfg(feature = "ethernet-oem-ram")]
+pub(crate) use reservation::invite;
+
 pub(crate) use reservation::{
     BorneRetrait, Cycle, DemandeActive, Detention, Issue, Persistance, Phase, Proposition,
     Publication, Recu as RecuPrive,
@@ -1157,6 +1168,10 @@ pub(in crate::hardware) mod reservation {
 
     mod sceau {
         pub trait Exclusif {}
+    }
+    #[cfg(feature = "ethernet-oem-ram")]
+    pub(crate) mod invite {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/vtd_natif/invite_oem.rs"));
     }
     #[cfg(test)]
     pub(super) use sceau::Exclusif;
