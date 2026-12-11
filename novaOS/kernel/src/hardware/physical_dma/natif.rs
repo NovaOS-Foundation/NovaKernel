@@ -1140,7 +1140,9 @@ fn construire_prive(
     Ok(())
 }
 
-pub(crate) use reservation::{BorneRetrait, Cycle, Issue, Phase, Publication, Recu as RecuPrive};
+pub(crate) use reservation::{
+    BorneRetrait, Cycle, Detention, Issue, Persistance, Phase, Publication, Recu as RecuPrive,
+};
 
 // La réservation seule ne confère aucun droit de publication.
 #[allow(dead_code)]
@@ -1163,6 +1165,7 @@ pub(in crate::hardware) mod reservation {
         Avant,
         Contextes,
         Route,
+        Reprise,
         Retrait(BorneRetrait),
         Programmation(BorneProgrammation),
     }
@@ -1693,6 +1696,7 @@ pub(in crate::hardware) mod reservation {
         SoldeConcurrent,
         Conserve(Phase),
         Publie,
+        Maintenu,
         Programme,
         Rendu,
     }
@@ -1737,6 +1741,216 @@ pub(in crate::hardware) mod reservation {
         ) -> Option<()>;
     }
 
+    // Le superviseur fournit une allocation déjà possédée, hors des deux
+    // verrous. Le noyau ne fabrique ni l'autorité ni son témoin d'intervalle.
+    use alloc::boxed::Box;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum BorneDetention {
+        Publication(Phase),
+        Reprise,
+        Annulation,
+    }
+
+    /// Contrat scellé par Publication. Seul le laboratoire l'implémente.
+    /// Le fournisseur maintient sans interruption, y compris hors UNITES,
+    /// l'origine authentifiée (liaison des identités de 16 et 32 octets),
+    /// la garde initiale, les titres et l'exclusion des agents, du trafic,
+    /// de BME et des moteurs. Il atteste depuis l'origine du témoin jusqu'à
+    /// cette borne, pour le lot exact. Une perte même réparée est terminale.
+    /// Ni un échantillon courant ni le verrou ne couvrent cet intervalle.
+    /// Consultation bornée, sans IPC, allocation, verrou ou réentrée. Aucun
+    /// destructeur ne peut retirer une protection ou rendre une ressource.
+    pub(crate) trait Persistance<K>: Publication<K> {
+        type Temoin;
+        fn verifier_intervalle(
+            &self,
+            cle: &K,
+            lot: &Self::Lot,
+            temoin: &Self::Temoin,
+            vue: &VuePubliee<'_>,
+            borne: BorneDetention,
+        ) -> Option<()>;
+    }
+
+    // Le type concret est effacé seulement après le choix du parcours.
+    // Le dépôt possède l'allocation entière, sans pointeur vers lui-même.
+    pub(crate) struct Detention<K, A: Persistance<K>> {
+        cle: K,
+        autorite: A,
+        lot: A::Lot,
+        temoin: A::Temoin,
+        // Seule suite permise par la transition initiale. Un chemin
+        // exposé ne retrouve jamais le droit d'annulation privée.
+        origine: Option<(u64, (u64, usize), BorneDetention)>,
+    }
+
+    impl<K, A: Persistance<K>> Detention<K, A> {
+        pub(crate) fn nouvelle(cle: K, autorite: A, lot: A::Lot, temoin: A::Temoin) -> Self {
+            Self {
+                cle,
+                autorite,
+                lot,
+                temoin,
+                origine: None,
+            }
+        }
+    }
+
+    trait Continue: Send {
+        fn alias_unique(&self, sid: u16) -> bool;
+        fn verifier(&self, recu: &Recu, canal: Option<u64>, borne: BorneDetention) -> Option<()>;
+    }
+
+    impl<K: Send, A: Persistance<K> + Send> Continue for Detention<K, A>
+    where
+        A::Lot: Send,
+        A::Temoin: Send,
+    {
+        fn alias_unique(&self, sid: u16) -> bool {
+            self.autorite
+                .alias(&self.cle, &self.lot)
+                .is_some_and(|v| v.as_ref() == [sid])
+        }
+        fn verifier(&self, recu: &Recu, canal: Option<u64>, borne: BorneDetention) -> Option<()> {
+            let (initial, bar, suite) = self.origine?;
+            if borne != suite {
+                return None;
+            }
+            let a = &self.autorite;
+            let c = recu.cible;
+            if canal.is_some_and(|v| v != initial)
+                || a.cible(&self.cle, &self.lot)? != c
+                || !a.irq().disponible_pour_prise()
+            {
+                return None;
+            }
+            a.garde(&self.cle, &self.lot, c.pci, bar)?;
+            let vue = VuePubliee {
+                canal: initial,
+                cible: c,
+                destination: recu.destination,
+                cartes: &recu.lot,
+                bar,
+            };
+            a.verifier_intervalle(&self.cle, &self.lot, &self.temoin, &vue, borne)
+        }
+    }
+
+    impl Recu {
+        pub(crate) fn installer<K, A>(
+            &mut self,
+            canal: u64,
+            mut objet: Box<Detention<K, A>>,
+            borne: impl FnMut(Phase) -> bool,
+        ) -> Issue
+        where
+            K: Send + 'static,
+            A: Persistance<K> + Send + 'static,
+            A::Lot: Send + 'static,
+            A::Temoin: Send + 'static,
+        {
+            if self.detention.is_some() {
+                return Issue::Refus;
+            }
+            let Detention {
+                cle,
+                autorite,
+                lot,
+                temoin,
+                origine,
+            } = &mut *objet;
+            let mut initial = None;
+            let issue = self.publier_controle(
+                canal,
+                cle,
+                autorite,
+                lot,
+                Cycle::PublicationSeule,
+                borne,
+                Some(&mut |a, l, vue, phase| {
+                    a.verifier_intervalle(cle, l, temoin, vue, BorneDetention::Publication(phase))?;
+                    if phase == Phase::Avant {
+                        initial = Some(vue.bar);
+                    }
+                    Some(())
+                }),
+            );
+            // Un refus avant la première borne vérifiée ne donne aucune
+            // permission d'annulation. Le reçu reste comptabilisé.
+            *origine = match (initial, issue) {
+                (Some(bar), Issue::Prive) => Some((canal, bar, BorneDetention::Annulation)),
+                (Some(bar), Issue::Publie) => Some((canal, bar, BorneDetention::Reprise)),
+                _ => None,
+            };
+            let inconnu = issue == Issue::Prive && origine.is_none();
+            self.detention = Some(objet);
+            if inconnu {
+                Issue::Conserve(Phase::Avant)
+            } else {
+                issue
+            }
+        }
+
+        // Consultation seule du lot publié. Ne pas ouvrir chercher(), qui
+        // refuse ce domaine à tous les consommateurs historiques. Le dépôt
+        // sélectionne cette entrée seulement depuis l'état Detenu.
+        pub(crate) fn reprendre_detention(
+            &mut self,
+            canal: u64,
+            mut borne: impl FnMut(Phase) -> bool,
+        ) -> Issue {
+            let echec = Issue::Conserve(Phase::Reprise);
+            let Some(garde) = self.detention.as_ref() else {
+                return echec;
+            };
+            // alias() peut allouer. L'autorité couvre aussi cette fenêtre.
+            if !garde.alias_unique(self.cible.sid) {
+                return echec;
+            }
+            let mut slot = UNITES.lock();
+            let unique = slot
+                .iter()
+                .flat_map(|u| &u.domaines)
+                .filter(|d| d.irq.is_some_and(|(_, v)| v == VECTEUR))
+                .count()
+                == 1;
+            let Some(u) = slot.iter_mut().find(|u| u.base == self.token.group.unit) else {
+                return echec;
+            };
+            let Some(k) = u.domaines.iter().position(|d| d.groupe == self.token.group) else {
+                return echec;
+            };
+            let d = &u.domaines[k];
+            let index = usize::from(self.cible.index);
+            let valide = unique
+                && index < 256
+                && destination_valide(u, self.destination)
+                && d.irq == Some((index, VECTEUR))
+                && d.destination_privee == Some(self.destination)
+                && !u
+                    .domaines
+                    .iter()
+                    .enumerate()
+                    .any(|(i, autre)| i != k && autre.irq.is_some_and(|(j, _)| j == index))
+                && identite_etat(u, k, self.token, index, Some(self.destination)).ok()
+                    == Some(self.cible)
+                && verifier_pages(u.base, d, self).is_ok()
+                && u.verifier().is_ok()
+                && garde
+                    .verifier(self, Some(canal), BorneDetention::Reprise)
+                    .is_some()
+                && borne(Phase::Reprise);
+            if !valide {
+                if u.domaines[k].token == Some(self.token) {
+                    u.domaines[k].quarantaine = true;
+                }
+                return echec;
+            }
+            Issue::Maintenu
+        }
+    }
+
     impl Recu {
         /// Seul le dépôt noyau arbitre le signal de fin. La borne est une
         /// section courte sous la garde de l'ordonnanceur, sans attente.
@@ -1747,7 +1961,25 @@ pub(in crate::hardware) mod reservation {
             regie: &mut A,
             lot: &mut A::Lot,
             cycle: Cycle<K, A>,
+            borne: impl FnMut(Phase) -> bool,
+        ) -> Issue {
+            if self.detention.is_some() {
+                return Issue::Refus;
+            }
+            self.publier_controle(canal, cle, regie, lot, cycle, borne, None)
+        }
+
+        fn publier_controle<K, A: Publication<K>>(
+            &mut self,
+            canal: u64,
+            cle: &K,
+            regie: &mut A,
+            lot: &mut A::Lot,
+            cycle: Cycle<K, A>,
             mut borne: impl FnMut(Phase) -> bool,
+            mut continuite: Option<
+                &mut dyn FnMut(&A, &A::Lot, &VuePubliee<'_>, Phase) -> Option<()>,
+            >,
         ) -> Issue {
             use Phase::*;
             // Prélever hors UNITES la vue épinglée des alias (potentiellement
@@ -1803,7 +2035,18 @@ pub(in crate::hardware) mod reservation {
                 {
                     return None;
                 }
-                regie.garde(cle, lot, c.pci, bar)
+                regie.garde(cle, lot, c.pci, bar)?;
+                if let Some(verifier) = &mut continuite {
+                    let vue = VuePubliee {
+                        canal,
+                        cible: c,
+                        destination: self.destination,
+                        cartes: &self.lot,
+                        bar,
+                    };
+                    verifier(regie, lot, &vue, phase)?;
+                }
+                Some(())
             };
             if accord(Avant).is_none() {
                 return Issue::Prive;
@@ -2060,11 +2303,16 @@ pub(in crate::hardware) mod reservation {
         cible: acquits::Cible,
         destination: u32,
         lot: Vec<Mapping>,
+        detention: Option<Box<dyn Continue>>,
     }
 
     impl Recu {
-        // Ces deux opérations ne révèlent aucune adresse et ne permettent
+        // Ces opérations ne révèlent aucune adresse et ne permettent
         // aucune construction. Le superviseur fournit le PID issu du noyau.
+        pub(crate) fn pages_du_lot(&self) -> usize {
+            self.lot.len()
+        }
+
         pub(crate) fn confirme(&self, numero: u64) -> bool {
             numero == self.token.owner && verifier(self.token, self).is_ok()
         }
@@ -2178,14 +2426,24 @@ pub(in crate::hardware) mod reservation {
     }
 
     fn identite(u: &Unite, k: usize, token: Token, index: usize) -> Result<acquits::Cible> {
+        identite_etat(u, k, token, index, None)
+    }
+
+    fn identite_etat(
+        u: &Unite,
+        k: usize,
+        token: Token,
+        index: usize,
+        destination: Option<u32>,
+    ) -> Result<acquits::Cible> {
         let d = &u.domaines[k];
         exige(
             u.disponible.get()
                 && !d.quarantaine
                 && !d.emprunt
                 && !d.moteurs
-                && !d.did_present
-                && d.route.is_none()
+                && d.did_present == destination.is_some()
+                && d.route == destination.map(|v| (VECTEUR, v))
                 && d.token == Some(token)
                 && token.group == d.groupe
                 && token.group.unit == u.base
@@ -2269,6 +2527,7 @@ pub(in crate::hardware) mod reservation {
             cible,
             destination,
             lot,
+            detention: None,
         };
         // Avant de quitter la section critique, relire également les
         // structures publiées : contexte et IRTE de la réservation nuls.
@@ -2331,6 +2590,14 @@ pub(in crate::hardware) mod reservation {
         let mut slot = UNITES.lock();
         let (u, k) = chercher(&mut slot, token.group)?;
         verifier_sous_verrou(u, k, token, r)?;
+        if let Some(garde) = &r.detention
+            && garde
+                .verifier(r, None, BorneDetention::Annulation)
+                .is_none()
+        {
+            u.domaines[k].quarantaine = true;
+            return Err(Error::Quarantined);
+        }
         let d = &mut u.domaines[k];
         liberer_pages(d);
         d.irq = None;

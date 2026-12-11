@@ -231,6 +231,8 @@ pub(super) mod depot_prive {
         Exposition,
         #[cfg(all(target_os = "none", target_arch = "x86_64"))]
         Publie,
+        #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+        Detenu,
         Attente(FinPrivee),
         Controle,
         Conserve,
@@ -270,7 +272,7 @@ pub(super) mod depot_prive {
                 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
                 Verification => Attente(fin),
                 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
-                Exposition | Publie => Conserve,
+                Exposition | Publie | Detenu => Conserve,
                 e => e,
             };
         }
@@ -348,7 +350,7 @@ pub(super) mod depot_prive {
 
     #[cfg(all(target_os = "none", target_arch = "x86_64"))]
     pub(super) use crate::hardware::physical_dma::natif::{
-        BorneRetrait, Cycle, Issue, Phase, Publication, RecuPrive,
+        BorneRetrait, Cycle, Detention, Issue, Persistance, Phase, Publication, RecuPrive,
     };
 
     // Seul le superviseur noyau qui détient l'enfant et le reçu non clonable
@@ -394,10 +396,73 @@ pub(super) mod depot_prive {
         autorite: Option<(&mut A, &mut A::Lot)>,
         cycle: Cycle<K, A>,
     ) -> Issue {
-        use EtatPrive::*;
         let Some((regie, lot)) = autorite else {
             return Issue::Refus;
         };
+        conduire_oem(enfant, canal, Mode::Historique, |r, borne| {
+            r.publier(canal, cle, regie, lot, cycle, borne)
+        })
+    }
+
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    #[derive(PartialEq, Eq)]
+    enum Mode {
+        Historique,
+        Debut,
+        Reprise,
+    }
+
+    // Le superviseur fournit les objets par valeur, avant toute publication.
+    // Le reçu reste leur seul propriétaire après l'installation.
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    #[allow(dead_code)]
+    pub(in crate::sched::process) fn installer_oem<K, A>(
+        enfant: &Child,
+        canal: u64,
+        objet: alloc::boxed::Box<Detention<K, A>>,
+    ) -> Issue
+    where
+        K: Send + 'static,
+        A: Persistance<K> + Send + 'static,
+        A::Lot: Send + 'static,
+        A::Temoin: Send + 'static,
+    {
+        conduire_oem(enfant, canal, Mode::Debut, |r, borne| {
+            r.installer(canal, objet, borne)
+        })
+    }
+
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    #[allow(dead_code)]
+    pub(in crate::sched::process) fn reprendre_oem(enfant: &Child, canal: u64) -> Issue {
+        conduire_oem(enfant, canal, Mode::Reprise, |r, borne| {
+            r.reprendre_detention(canal, borne)
+        })
+    }
+
+    // Observation interne après retour du reçu. Aucun emprunt de table,
+    // droit de reprise ou dépendance à la survie du processus.
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    #[allow(dead_code)]
+    pub(in crate::sched::process) fn retenu_oem() -> Option<(Pid, usize)> {
+        with(|s| {
+            let d = s.ipc.oem.as_ref()?;
+            (d.etat == EtatPrive::Conserve).then_some(())?;
+            Some((d.titre.pid, d.recu.as_ref()?.pages_du_lot()))
+        })
+    }
+
+    // Garde ordonnanceur brève -> relâchement -> UNITES -> garde brève
+    // de décision -> relâchement des deux -> retour au dépôt. L'emplacement
+    // reste occupé même pendant le déplacement exclusif du reçu.
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    fn conduire_oem(
+        enfant: &Child,
+        canal: u64,
+        mode: Mode,
+        operation: impl FnOnce(&mut RecuPrive, &mut dyn FnMut(Phase) -> bool) -> Issue,
+    ) -> Issue {
+        use EtatPrive::*;
         let irq = hal::interrupts::Guard::new();
         let disponible = irq.was_enabled();
         drop(irq);
@@ -408,15 +473,30 @@ pub(super) mod depot_prive {
         let retenu = with(|s| {
             let t = s.ipc.titre_prive(pid, canal)?;
             let d = s.ipc.oem.as_mut()?;
-            d.courant(t)?;
+            let etat = if mode == Mode::Reprise {
+                (d.etat == Detenu && d.titre == t).then_some(())?;
+                if !s.processes
+                    .slots
+                    .get(pid.slot)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|p| p.pid == pid && p.outcome.is_none() && p.space.is_some())
+                {
+                    d.fermer(FinPrivee::Sortie);
+                    return None;
+                }
+                Exposition
+            } else {
+                d.courant(t)?;
+                Verification
+            };
             let recu = d.recu.take()?;
-            d.etat = Verification;
+            d.etat = etat;
             Some((t, recu))
         });
         let Some((t, mut recu)) = retenu else {
             return Issue::Refus;
         };
-        let issue = recu.publier(canal, cle, regie, lot, cycle, |phase| {
+        let issue = operation(&mut recu, &mut |phase| {
             // UNITES -> garde très brève. Ni allocation ni attente.
             with(|s| {
                 let valide = s.ipc.titre_prive(pid, canal) == Some(t)
@@ -444,6 +524,7 @@ pub(super) mod depot_prive {
                     }
                     (
                         Phase::Contextes
+                        | Phase::Reprise
                         | Phase::Route
                         | Phase::Retrait(_)
                         | Phase::Programmation(_),
@@ -469,6 +550,9 @@ pub(super) mod depot_prive {
                 (Issue::Prive, Attente(_)) => return (issue, true),
                 (Issue::Programme, Exposition) => d.etat = Publie,
                 (Issue::Programme, Conserve) => return (Issue::Conserve(Phase::Route), false),
+                (Issue::Publie, Exposition) if mode == Mode::Debut => d.etat = Detenu,
+                (Issue::Maintenu, Exposition) => d.etat = Detenu,
+                (Issue::Maintenu, Conserve) => return (Issue::Conserve(Phase::Reprise), false),
                 (Issue::Publie, Exposition) => d.etat = Publie,
                 (Issue::Publie, Conserve) => return (Issue::Conserve(Phase::Route), false),
                 (Issue::Conserve(_), _) => d.etat = Conserve,
