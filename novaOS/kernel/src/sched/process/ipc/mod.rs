@@ -392,7 +392,7 @@ pub(super) mod depot_prive {
         canal: u64,
         cle: &K,
         autorite: Option<(&mut A, &mut A::Lot)>,
-        cycle: Cycle,
+        cycle: Cycle<K, A>,
     ) -> Issue {
         use EtatPrive::*;
         let Some((regie, lot)) = autorite else {
@@ -442,7 +442,13 @@ pub(super) mod depot_prive {
                         d.etat = Controle;
                         true
                     }
-                    (Phase::Contextes | Phase::Route | Phase::Retrait(_), Exposition) => true,
+                    (
+                        Phase::Contextes
+                        | Phase::Route
+                        | Phase::Retrait(_)
+                        | Phase::Programmation(_),
+                        Exposition,
+                    ) => true,
                     _ => false,
                 }
             })
@@ -461,6 +467,8 @@ pub(super) mod depot_prive {
             match (issue, d.etat) {
                 (Issue::Prive, Verification) => d.etat = Ouvert,
                 (Issue::Prive, Attente(_)) => return (issue, true),
+                (Issue::Programme, Exposition) => d.etat = Publie,
+                (Issue::Programme, Conserve) => return (Issue::Conserve(Phase::Route), false),
                 (Issue::Publie, Exposition) => d.etat = Publie,
                 (Issue::Publie, Conserve) => return (Issue::Conserve(Phase::Route), false),
                 (Issue::Conserve(_), _) => d.etat = Conserve,

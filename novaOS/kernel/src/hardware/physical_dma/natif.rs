@@ -1164,12 +1164,231 @@ pub(in crate::hardware) mod reservation {
         Contextes,
         Route,
         Retrait(BorneRetrait),
+        Programmation(BorneProgrammation),
+    }
+
+    // Le choix est définitif avant la première publication. Seule la
+    // construction spécialisée sait associer le transport à son autorité.
+    pub(crate) enum Cycle<K, A: Publication<K>> {
+        PublicationSeule,
+        Immediat,
+        Anneaux(Programme<K, A>),
+    }
+
+    use super::super::port_oem::Port;
+    use super::super::suivi_irq::files::anneaux::{self, CanalAnneaux, PlanAnneaux};
+
+    pub(crate) struct VuePubliee<'a> {
+        pub canal: u64,
+        pub cible: acquits::Cible,
+        pub destination: u32,
+        pub cartes: &'a [Mapping],
+        pub bar: (u64, usize),
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum Cycle {
-        PublicationSeule,
-        Immediat,
+    pub(crate) enum BorneProgrammation {
+        Plan,
+        Prise,
+        Detention,
+        Acces(u8),
+        Fin,
+        Retour,
+    }
+
+    // Même exclusion que Publication, sans attente, allocation ni réentrée.
+    // Le fournisseur épingle aussi la provenance du plan PORTAL, la garde
+    // des agents, les pointeurs hérités drainés et les pages initialisées.
+    // BME et moteurs fermés sur tout l'intervalle. La prise et SWFLAG
+    // exigent leur titre propre. Aucun implémentant dans le noyau livré.
+    pub(crate) trait ProgrammationAnneaux<K>:
+        Publication<K> + CanalAnneaux<acquits::Cible>
+    {
+        fn verifier_programmation(
+            &self,
+            cle: &K,
+            lot: &Self::Lot,
+            vue: &VuePubliee<'_>,
+            plan: &PlanAnneaux,
+            borne: BorneProgrammation,
+        ) -> Option<()>;
+        fn verifier_prise(&self, cle: &K, lot: &Self::Lot, vue: &VuePubliee<'_>) -> Option<()>;
+        // Port neuf, déjà borné par la délégation indépendante. Son
+        // propriétaire conserve la prise et les mappings même sur refus.
+        fn avec_port(&self, action: impl FnOnce(&mut Port<'_, K>) -> Option<()>) -> Option<()>;
+        // Couverture UC/NX exclusive, même vue que le canal de transport.
+        fn page_active(&self, bus: u64, virtuelle: usize) -> Option<()>;
+        // Source distincte d'observation de l'image chargée, jamais l'écho.
+        fn observation_charge_disponible(&self, cible: acquits::Cible) -> Option<()>;
+    }
+
+    pub(crate) struct Programme<K, A: Publication<K>> {
+        origine: acquits::Cible,
+        mots: PlanAnneaux,
+        executer: fn(
+            &Recu,
+            &mut Unite,
+            usize,
+            &K,
+            &A,
+            &A::Lot,
+            &VuePubliee<'_>,
+            &Self,
+            &mut dyn FnMut(Phase) -> bool,
+        ) -> Option<()>,
+    }
+
+    impl<K: Eq, A: ProgrammationAnneaux<K>> Cycle<K, A> {
+        pub(crate) fn anneaux(origine: acquits::Cible, mots: PlanAnneaux) -> Self {
+            Self::Anneaux(Programme {
+                origine,
+                mots,
+                executer: programmer_lot::<K, A>,
+            })
+        }
+    }
+
+    // Les rôles correspondent à plan(), sans nouvelle allocation sous UNITES.
+    fn bases_publiees(mac: Mac, cartes: &[Mapping]) -> Option<Bases> {
+        use Droits::*;
+        let alx = mac == Mac::Alx;
+        let n = if alx { 3 } else { 2 };
+        let tampons = 256usize.checked_mul(2048)?.div_ceil(PAGE);
+        (cartes.len() == n + 2 * tampons).then_some(())?;
+        for (i, m) in cartes.iter().enumerate() {
+            let t = m.traduction;
+            let droit = if i < n {
+                if !alx {
+                    LectureEcriture
+                } else if i == 2 {
+                    Ecriture
+                } else {
+                    Lecture
+                }
+            } else {
+                let j = (i - n) % tampons;
+                let premier = cartes[i - j].traduction.iova;
+                (t.iova == premier.checked_add(u64::try_from(j.checked_mul(PAGE)?).ok()?)?)
+                    .then_some(())?;
+                if i < n + tampons { Lecture } else { Ecriture }
+            };
+            (t.droits == droit && t.ram.octets == PAGE as u64 && t.iova % PAGE as u64 == 0)
+                .then_some(())?;
+        }
+        Some(Bases {
+            tx: cartes[0].traduction.iova,
+            rx: cartes[1].traduction.iova,
+            retour: alx.then(|| cartes[2].traduction.iova),
+        })
+    }
+
+    // Après la dernière borne du dépôt, ne plus appeler le fournisseur
+    // pour recalculer une base avant l'accès. Les adresses effectives
+    // proviennent des feuilles contrôlées et restent figées sous UNITES.
+    struct CanalEpingle<'a, A>(&'a A, acquits::Cible, Bases);
+    impl<A: CanalAnneaux<acquits::Cible>> CanalAnneaux<acquits::Cible> for CanalEpingle<'_, A> {
+        fn bases(&self, c: acquits::Cible) -> Option<Bases> {
+            (c == self.1).then_some(self.2)
+        }
+        fn deposer(&self, c: acquits::Cible, m: anneaux::MotAnneau) -> Option<()> {
+            self.0.deposer(c, m)
+        }
+        fn observer(&self, c: acquits::Cible, o: u16) -> Option<u32> {
+            self.0.observer(c, o)
+        }
+        fn charge_alx(&self, c: acquits::Cible) -> Option<[u32; 9]> {
+            self.0.charge_alx(c)
+        }
+    }
+
+    fn programmer_lot<K: Eq, A: ProgrammationAnneaux<K>>(
+        recu: &Recu,
+        u: &mut Unite,
+        k: usize,
+        cle: &K,
+        r: &A,
+        lot: &A::Lot,
+        vue: &VuePubliee<'_>,
+        demande: &Programme<K, A>,
+        borne: &mut dyn FnMut(Phase) -> bool,
+    ) -> Option<()> {
+        use BorneProgrammation::*;
+        use acquits::File;
+        let c = vue.cible;
+        (demande.origine == c).then_some(())?;
+        let mac = profil(c.pci.0, c.pci.1)?;
+        let famille = match mac {
+            Mac::Tgp => anneaux::Mac::Tgp,
+            Mac::Alx => anneaux::Mac::Alx,
+        };
+        let bases = bases_publiees(mac, vue.cartes)?;
+        let plan = anneaux::prescription(famille, bases)?;
+        (plan == demande.mots
+            && plan
+                .iter()
+                .all(|&(o, l, _)| l == 32 && usize::from(o) + 4 <= vue.bar.1))
+        .then_some(())?;
+        let file = FileRetrait {
+            u,
+            k,
+            token: recu.token,
+        };
+        let mut controle = |b, port: Option<&Port<'_, K>>| {
+            borne(Phase::Programmation(b)).then_some(())?;
+            let d = &file.u.domaines[k];
+            let v = file.vue()?;
+            if !v.present
+                || v.cible != c
+                || v.alias != [c.sid]
+                || v.destination != Some(vue.destination)
+                || d.destination_privee != Some(vue.destination)
+                || d.moteurs
+                || d.emprunt
+                || crate::boot_id::current() != Some(c.boot)
+                || r.cible(cle, lot)? != c
+            {
+                return None;
+            }
+            verifier_pages(file.u.base, d, recu).ok()?;
+            file.u.verifier().ok()?;
+            r.garde(cle, lot, c.pci, vue.bar)?;
+            r.verifier_prise(cle, lot, vue)?;
+            r.verifier_programmation(cle, lot, vue, &plan, b)?;
+            if mac == Mac::Alx {
+                r.observation_charge_disponible(c)?;
+            }
+            if let Some(port) = port {
+                port.pages_anneaux(cle, c.pci, vue.bar, |bus, va| r.page_active(bus, va))?;
+                port.detenu_au_repos()?;
+            }
+            let suivi = r.irq();
+            let valide = if matches!(b, Plan | Prise) {
+                suivi.disponible_pour_prise()
+            } else {
+                suivi.ouvert() && suivi.nombre() == 0
+            };
+            (valide && r.bases(c)? == bases && borne(Phase::Programmation(b))).then_some(())
+        };
+        controle(Plan, None)?;
+        let mut termine = false;
+        r.avec_port(|port| {
+            port.pages_anneaux(cle, c.pci, vue.bar, |bus, va| r.page_active(bus, va))?;
+            controle(Prise, None)?;
+            port.prendre_sous_garde(cle, &mut || controle(Prise, None))?;
+            r.irq().ouvrir_pour_prise().then_some(())?;
+            controle(Detention, Some(port))?;
+            let mut indice = 0u8;
+            let canal = CanalEpingle(r, c, bases);
+            anneaux::programmer(famille, c, vue.bar.1, &canal, plan, || {
+                indice = indice.checked_add(1)?;
+                controle(Acces(indice), Some(port))
+            })?;
+            controle(Fin, Some(port))?;
+            termine = true;
+            Some(())
+        })?;
+        termine.then_some(())?;
+        controle(Retour, None)
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1196,6 +1415,7 @@ pub(in crate::hardware) mod reservation {
         SoldeConcurrent,
         Conserve(Phase),
         Publie,
+        Programme,
         Rendu,
     }
 
@@ -1248,7 +1468,7 @@ pub(in crate::hardware) mod reservation {
             cle: &K,
             regie: &mut A,
             lot: &mut A::Lot,
-            cycle: Cycle,
+            cycle: Cycle<K, A>,
             mut borne: impl FnMut(Phase) -> bool,
         ) -> Issue {
             use Phase::*;
@@ -1333,7 +1553,33 @@ pub(in crate::hardware) mod reservation {
             {
                 return Issue::Conserve(Route);
             }
-            if cycle == Cycle::Immediat {
+            if let Cycle::Anneaux(demande) = cycle {
+                // Aucune reprise, même après une prise ou un dépôt partiel.
+                // La réservation reste bloquée en l'absence de retrait actif.
+                let Some(bar) = initial else {
+                    return Issue::Conserve(Route);
+                };
+                let vue = VuePubliee {
+                    canal,
+                    cible: c,
+                    destination: self.destination,
+                    cartes: &self.lot,
+                    bar,
+                };
+                let mut etape = Programmation(BorneProgrammation::Plan);
+                let resultat =
+                    (demande.executer)(self, u, k, cle, regie, lot, &vue, &demande, &mut |p| {
+                        etape = p;
+                        borne(p)
+                    });
+                if resultat.is_none() {
+                    regie.irq().bloquer();
+                    regie.isoler(cle);
+                    return Issue::Conserve(etape);
+                }
+                return Issue::Programme;
+            }
+            if let Cycle::Immediat = cycle {
                 let Some(bar) = initial else {
                     return Issue::Conserve(Route);
                 };

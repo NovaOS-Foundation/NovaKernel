@@ -246,9 +246,43 @@ impl<'a, K: Eq> Port<'a, K> {
         self.detention()
     }
 
+    // Le titre de prise et les vues actives sont contrôlés séparément
+    // du titre passif. Ne jamais étendre la liste de lecture de Mac.
+    #[allow(dead_code)]
+    pub(super) fn pages_anneaux(
+        &self,
+        cle: &K,
+        pci: (u32, u32),
+        bar: (u64, usize),
+        mut verifier: impl FnMut(u64, usize) -> Option<()>,
+    ) -> Option<()> {
+        if &self.cle != cle || (self.id, self.cr) != pci || (self.bus, self.taille) != bar {
+            return None;
+        }
+        let pages: &[usize] = match self.mac {
+            Mac::Tgp => &[0x2000, 0x3000],
+            Mac::Alx => &[0x1000],
+        };
+        for &page in pages {
+            (page.checked_add(4096)? <= self.taille).then_some(())?;
+            verifier(
+                self.bus.checked_add(page as u64)?,
+                self.bar.checked_add(page)?,
+            )?;
+        }
+        Some(())
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn detenu_au_repos(&self) -> Option<()> {
+        (self.etat == Etat::Pris(0)).then_some(())?;
+        self.detention()?;
+        self.repos()
+    }
+
     // Même transition pour le domaine à froid et la prise sous bail.
     // Les vérifications encadrent la lecture initiale et précèdent l'ordre.
-    fn prendre_sous_garde(
+    pub(super) fn prendre_sous_garde(
         &mut self,
         cle: &K,
         garde: &mut impl FnMut() -> Option<()>,

@@ -147,7 +147,7 @@ pub(crate) mod files {
             fn charge_alx(&self, cible: C) -> Option<[u32; 9]>;
         }
 
-        fn prescription(mac: Mac, b: Bases) -> Option<PlanAnneaux> {
+        pub(crate) fn prescription(mac: Mac, b: Bases) -> Option<PlanAnneaux> {
             let pages = [Some(b.tx), Some(b.rx), b.retour];
             for (i, &a) in pages.iter().enumerate() {
                 if let Some(p) = a {
