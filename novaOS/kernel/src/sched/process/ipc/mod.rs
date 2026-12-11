@@ -347,7 +347,9 @@ pub(super) mod depot_prive {
     }
 
     #[cfg(all(target_os = "none", target_arch = "x86_64"))]
-    pub(super) use crate::hardware::physical_dma::natif::{Issue, Phase, Publication, RecuPrive};
+    pub(super) use crate::hardware::physical_dma::natif::{
+        BorneRetrait, Cycle, Issue, Phase, Publication, RecuPrive,
+    };
 
     // Seul le superviseur noyau qui détient l'enfant et le reçu non clonable
     // peut les associer. En cas de refus, la responsabilité lui reste entière.
@@ -390,6 +392,7 @@ pub(super) mod depot_prive {
         canal: u64,
         cle: &K,
         autorite: Option<(&mut A, &mut A::Lot)>,
+        cycle: Cycle,
     ) -> Issue {
         use EtatPrive::*;
         let Some((regie, lot)) = autorite else {
@@ -413,7 +416,7 @@ pub(super) mod depot_prive {
         let Some((t, mut recu)) = retenu else {
             return Issue::Refus;
         };
-        let issue = recu.publier(canal, cle, regie, lot, |phase| {
+        let issue = recu.publier(canal, cle, regie, lot, cycle, |phase| {
             // UNITES -> garde très brève. Ni allocation ni attente.
             with(|s| {
                 let valide = s.ipc.titre_prive(pid, canal) == Some(t)
@@ -433,7 +436,13 @@ pub(super) mod depot_prive {
                         d.etat = Exposition;
                         true
                     }
-                    (Phase::Contextes | Phase::Route, Exposition) => true,
+                    (Phase::Retrait(BorneRetrait::Rendre), Exposition) => {
+                        // Point de décision final. Toute fermeture antérieure
+                        // a déjà imposé Conserve. Le reçu reste inaccessible.
+                        d.etat = Controle;
+                        true
+                    }
+                    (Phase::Contextes | Phase::Route | Phase::Retrait(_), Exposition) => true,
                     _ => false,
                 }
             })
@@ -443,6 +452,11 @@ pub(super) mod depot_prive {
         let (issue, terminer) = with(|s| {
             let d = s.ipc.oem.as_mut().expect("dépôt épinglé");
             assert!(d.titre == t && d.recu.is_none());
+            if issue == Issue::Rendu {
+                assert!(d.etat == Controle);
+                s.ipc.oem = None;
+                return (issue, false);
+            }
             d.recu = Some(recu);
             match (issue, d.etat) {
                 (Issue::Prive, Verification) => d.etat = Ouvert,

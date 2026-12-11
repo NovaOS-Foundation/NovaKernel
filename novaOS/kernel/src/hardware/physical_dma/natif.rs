@@ -1140,7 +1140,7 @@ fn construire_prive(
     Ok(())
 }
 
-pub(crate) use reservation::{Issue, Phase, Publication, Recu as RecuPrive};
+pub(crate) use reservation::{BorneRetrait, Cycle, Issue, Phase, Publication, Recu as RecuPrive};
 
 // La réservation seule ne confère aucun droit de publication.
 #[allow(dead_code)]
@@ -1163,6 +1163,29 @@ pub(in crate::hardware) mod reservation {
         Avant,
         Contextes,
         Route,
+        Retrait(BorneRetrait),
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Cycle {
+        PublicationSeule,
+        Immediat,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum BorneRetrait {
+        Entree,
+        Revocation,
+        Masque,
+        Drainage,
+        PurgeAvant,
+        Iec,
+        PurgeApres,
+        DmaAvant,
+        DmaApres,
+        Sources,
+        Prets,
+        Rendre,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1173,6 +1196,7 @@ pub(in crate::hardware) mod reservation {
         SoldeConcurrent,
         Conserve(Phase),
         Publie,
+        Rendu,
     }
 
     /// Aucun implémentant natif. L'emprunt exclusif de la régie et de son
@@ -1196,6 +1220,23 @@ pub(in crate::hardware) mod reservation {
             cartes: &[Mapping],
             phase: Phase,
         ) -> Option<(u64, usize)>;
+        /// Sous les mêmes emprunts depuis la première exposition, prouver
+        /// le droit de retirer le lot exact, l'origine et la continuité de
+        /// garde, la maîtrise des agents et l'absence historique d'armement,
+        /// trafic et prêts. Un bilan final nul ne suffit pas. Pour ce cycle,
+        /// les opérations héritées doivent être bornées, sans IPC ni reprise
+        /// de verrou, et maintenir l'exclusion des producteurs jusqu'au rendu.
+        fn verifier_retrait_non_arme(
+            &self,
+            cle: &K,
+            lot: &Self::Lot,
+            canal: u64,
+            cible: acquits::Cible,
+            destination: u32,
+            cartes: &[Mapping],
+            bar: (u64, usize),
+            borne: BorneRetrait,
+        ) -> Option<()>;
     }
 
     impl Recu {
@@ -1207,6 +1248,7 @@ pub(in crate::hardware) mod reservation {
             cle: &K,
             regie: &mut A,
             lot: &mut A::Lot,
+            cycle: Cycle,
             mut borne: impl FnMut(Phase) -> bool,
         ) -> Issue {
             use Phase::*;
@@ -1291,10 +1333,183 @@ pub(in crate::hardware) mod reservation {
             {
                 return Issue::Conserve(Route);
             }
+            if cycle == Cycle::Immediat {
+                let Some(bar) = initial else {
+                    return Issue::Conserve(Route);
+                };
+                return self.retirer_immediat(u, k, canal, cle, regie, lot, alias, bar, borne);
+            }
             // Le marqueur OEM reste attaché au domaine, même publié. Aucun
             // consommateur historique ne peut emprunter ses pages ou sa route.
             u.domaines[k].quarantaine = false;
             Issue::Publie
+        }
+    }
+
+    // Le contrôle intermédiaire précède la disparition du contexte.
+    // Le moteur d'acquittement commun garde la maîtrise des deux WAIT DMA.
+    struct FileBornee<'a, 'u, F> {
+        file: &'a mut FileRetrait<'u>,
+        avant_coupure: F,
+    }
+    impl<F: FnMut() -> Option<()>> acquits::File for FileBornee<'_, '_, F> {
+        fn vue(&self) -> Option<acquits::Vue<'_>> {
+            self.file.vue()
+        }
+        fn enlever_route(&mut self) -> Option<()> {
+            None
+        }
+        fn enlever_contextes(&mut self) -> Option<()> {
+            (self.avant_coupure)()?;
+            self.file.enlever_contextes()
+        }
+        fn soumettre(&mut self, cmd: &[u64]) -> Option<acquits::Recu> {
+            self.file.soumettre(cmd)
+        }
+    }
+
+    impl Recu {
+        // Appel unique sous UNITES dans publier. Aucun rattachement ultérieur.
+        fn retirer_immediat<K, A: Publication<K>>(
+            &self,
+            u: &mut Unite,
+            k: usize,
+            canal: u64,
+            cle: &K,
+            r: &mut A,
+            lot: &mut A::Lot,
+            alias: A::Alias,
+            bar: (u64, usize),
+            mut borne: impl FnMut(Phase) -> bool,
+        ) -> Issue {
+            use BorneRetrait::*;
+            use acquits::File;
+            let c = self.cible;
+            let mut etape = Entree;
+            let mut controle = |r: &A, b| {
+                r.verifier_retrait_non_arme(
+                    cle,
+                    lot,
+                    canal,
+                    c,
+                    self.destination,
+                    &self.lot,
+                    bar,
+                    b,
+                )?;
+                r.garde(cle, lot, c.pci, bar)?;
+                (r.cible(cle, lot)? == c
+                    && r.irq().disponible_pour_prise()
+                    && borne(Phase::Retrait(b)))
+                .then_some(())
+            };
+            let resultat = (|| {
+                let d = &u.domaines[k];
+                if !d.quarantaine
+                    || d.moteurs
+                    || d.emprunt
+                    || d.destination_privee != Some(self.destination)
+                    || d.route != Some((c.vecteur, self.destination))
+                    || d.irq != Some((usize::from(c.index), c.vecteur))
+                    || crate::boot_id::current() != Some(c.boot)
+                {
+                    return None;
+                }
+                verifier_pages(u.base, d, self).ok()?;
+                u.verifier().ok()?;
+                let mut file = FileRetrait {
+                    u,
+                    k,
+                    token: self.token,
+                };
+                let vue = file.vue()?;
+                if !vue.present
+                    || vue.cible != c
+                    || vue.alias != [c.sid]
+                    || vue.destination != Some(self.destination)
+                {
+                    return None;
+                }
+                controle(r, Entree)?;
+                etape = Revocation;
+                r.revoquer(cle)?;
+                controle(r, etape)?;
+                etape = Masque;
+                r.masquer_irq(cle)?;
+                controle(r, etape)?;
+                etape = Drainage;
+                r.drainer(cle)?;
+                controle(r, etape)?;
+                etape = PurgeAvant;
+                r.purger_irq(cle)?;
+                controle(r, etape)?;
+                etape = Iec;
+                let irq = acquits::retirer_irq(&mut file, c, alias)?;
+                controle(r, etape)?;
+                // IEC ne solde pas une livraison qui aurait déjà quitté l'unité.
+                etape = PurgeApres;
+                r.purger_irq(cle)?;
+                controle(r, etape)?;
+                etape = DmaAvant;
+                let fin = acquits::retirer_dma(
+                    &mut FileBornee {
+                        file: &mut file,
+                        avant_coupure: || {
+                            controle(r, DmaAvant)?;
+                            etape = DmaApres;
+                            Some(())
+                        },
+                    },
+                    c,
+                    irq,
+                )?;
+                controle(r, DmaApres)?;
+                etape = Sources;
+                let avant = r.corroborer(cle)?;
+                r.fermer_sources(cle)?;
+                controle(r, etape)?;
+                // Le suivi n'a jamais été ouvert. L'exclusion réelle des
+                // producteurs relève du fournisseur et de sa garde continue.
+                r.confirme_scellement(cle, &avant)?;
+                fin.verifier(&file, c)?;
+                etape = Prets;
+                r.solder_prets(cle, &avant, &fin)?;
+                controle(r, etape)?;
+                etape = Rendre;
+                if r.corroborer(cle)? != avant {
+                    return None;
+                }
+                r.confirme_scellement(cle, &avant)?;
+                fin.verifier(&file, c)?;
+                u.verifier().ok()?;
+                let d = &u.domaines[k];
+                if d.moteurs
+                    || d.emprunt
+                    || d.did_present
+                    || d.route.is_some()
+                    || d.destination_privee != Some(self.destination)
+                    || crate::boot_id::current() != Some(c.boot)
+                {
+                    return None;
+                }
+                verifier_pages(u.base, d, self).ok()?;
+                // Dernière borne atomique avec la fermeture du titulaire.
+                // Plus aucun appel faillible ni observation déléguée ensuite.
+                controle(r, Rendre)?;
+                Some(())
+            })();
+            if resultat.is_none() {
+                r.irq().bloquer();
+                r.isoler(cle);
+                return Issue::Conserve(Phase::Retrait(etape));
+            }
+            let d = &mut u.domaines[k];
+            liberer_pages(d);
+            d.irq = None;
+            d.destination_privee = None;
+            d.token = None;
+            d.quarantaine = false;
+            Issue::Rendu
         }
     }
 
@@ -1536,7 +1751,12 @@ pub(in crate::hardware) mod reservation {
                 && d.destination_privee == Some(r.destination),
         )?;
         u.verifier()?;
-        let d = &u.domaines[k];
+        verifier_pages(u.base, &u.domaines[k], r)?;
+        u.domaines[k].quarantaine = false;
+        Ok(())
+    }
+
+    fn verifier_pages(base: u64, d: &Domaine, r: &Recu) -> Result<()> {
         exige(
             !d.arbre.is_empty()
                 && d.pages.len() == r.lot.len()
@@ -1547,7 +1767,7 @@ pub(in crate::hardware) mod reservation {
         for ((m, f), p) in r.lot.iter().zip(&d.feuilles).zip(&d.pages) {
             let t = m.traduction;
             exige(
-                m.domaine.unite == u.base
+                m.domaine.unite == base
                     && m.domaine.did == d.did
                     && f.did == d.did
                     && t.ram.debut == f.cadre
@@ -1557,7 +1777,6 @@ pub(in crate::hardware) mod reservation {
                     && bits(t.droits) == f.droits,
             )?;
         }
-        u.domaines[k].quarantaine = false;
         Ok(())
     }
 
