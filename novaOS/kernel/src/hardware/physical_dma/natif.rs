@@ -1566,15 +1566,40 @@ pub(in crate::hardware) mod reservation {
         demande: &Programme<K, A>,
         borne: &mut dyn FnMut(Phase) -> bool,
     ) -> Option<Issue> {
+        valider_plan(recu, u, k, cle, r, lot, vue, demande, borne)?;
+        let mut port = r.extraire_port()?;
+        if programmer_sur_port(recu, u, k, cle, r, &mut port, lot, vue, demande, borne)
+            .and_then(|_| retour(recu, u, k, cle, r, lot, vue, demande, borne))
+            .is_none()
+        {
+            r.ranger_port(port)?;
+            return None;
+        }
+        terminer_port(recu, u, k, cle, r, lot, alias, vue, port, borne, |r, b| {
+            verifier_fin(cle, r, lot, vue, &demande.mots, b)
+        })
+    }
+
+    // Le port est déjà pris. Les deux parcours ont le même terminateur,
+    // mais seul le parcours persistant couvre les intervalles entre appels.
+    fn terminer_port<'p, K: Eq, A: FinProgrammee<'p, K>>(
+        recu: &Recu,
+        u: &mut Unite,
+        k: usize,
+        cle: &K,
+        r: &mut A,
+        lot: &A::Lot,
+        alias: A::Alias,
+        vue: &VuePubliee<'_>,
+        mut port: Port<'p, K>,
+        borne: &mut dyn FnMut(Phase) -> bool,
+        fin: impl Fn(&A, BorneRetrait) -> Option<()>,
+    ) -> Option<Issue> {
         use super::super::port_oem::retrait;
         use BorneRetrait::*;
         use acquits::File;
-        valider_plan(recu, u, k, cle, r, lot, vue, demande, borne)?;
         let c = vue.cible;
-        let mut port = r.extraire_port()?;
         let resultat = (|| {
-            programmer_sur_port(recu, u, k, cle, r, &mut port, lot, vue, demande, borne)?;
-            retour(recu, u, k, cle, r, lot, vue, demande, borne)?;
             let file = FileRetrait {
                 u,
                 k,
@@ -1587,7 +1612,7 @@ pub(in crate::hardware) mod reservation {
                 recu,
                 controle: |r: &A, b| {
                     borne(Phase::Retrait(b)).then_some(())?;
-                    verifier_fin(cle, r, lot, vue, &demande.mots, b)?;
+                    fin(r, b)?;
                     borne(Phase::Retrait(b)).then_some(())
                 },
             };
@@ -1616,7 +1641,7 @@ pub(in crate::hardware) mod reservation {
         })();
         r.ranger_port(port)?;
         resultat?;
-        verifier_fin(cle, r, lot, vue, &demande.mots, Rendre)?;
+        fin(r, Rendre)?;
         let file = FileRetrait {
             u,
             k,
@@ -1803,6 +1828,36 @@ pub(in crate::hardware) mod reservation {
         fn consulter_port(&self, action: impl FnOnce(&Port<'_, K>) -> Option<()>) -> Option<()>;
     }
 
+    /// Branche terminale choisie avant publication. Le profil de cette
+    /// branche est exclusivement celui dont l'alias complet vaut [sid].
+    /// L'autorité conserve le même port et ses dépendances, y compris si
+    /// ranger_port signale une perte APRÈS rangement. Aucun retour en service.
+    /// Histoire indépendante du bilan final : droit de retrait, origine,
+    /// titres, agents, garde et absence historique de BME, armement, trafic
+    /// et prêts depuis le témoin initial, y compris hors UNITES. Preuves
+    /// épinglées après retour local. Ni IPC ni allocation ni réentrée.
+    pub(crate) trait FinPersistante<'p, K>:
+        ProgrammationPersistante<K> + FinProgrammee<'p, K> + Autorite<K, Alias = [u16; 1]>
+    {
+        fn extraire_port_pris(&mut self) -> Option<Port<'p, K>>;
+        fn verifier_histoire(
+            &self,
+            cle: &K,
+            lot: &Self::Lot,
+            temoin: &Self::Temoin,
+            vue: &VuePubliee<'_>,
+            plan: &PlanAnneaux,
+            borne: BorneRetrait,
+        ) -> Option<()>;
+    }
+
+    #[derive(Clone, Copy)]
+    enum Operation {
+        Controle,
+        Programmer(Proposition),
+        Retirer,
+    }
+
     // Données du plan uniquement. L'origine attendue vient toujours du registre.
     #[derive(Clone, Copy)]
     pub(crate) struct Proposition(pub acquits::Cible, pub PlanAnneaux);
@@ -1823,7 +1878,7 @@ pub(in crate::hardware) mod reservation {
                 &Recu,
                 &mut Unite,
                 usize,
-                Option<Proposition>,
+                Operation,
                 &mut dyn FnMut(Phase) -> bool,
             ) -> Option<Issue>,
         >,
@@ -1911,7 +1966,7 @@ pub(in crate::hardware) mod reservation {
             recu: &Recu,
             u: &mut Unite,
             k: usize,
-            demande: Option<Proposition>,
+            demande: Operation,
             borne: &mut dyn FnMut(Phase) -> bool,
         ) -> Option<Issue> {
             let (canal, bar, _) = self.origine?;
@@ -1924,13 +1979,16 @@ pub(in crate::hardware) mod reservation {
             };
             if let Some(plan) = self.programme {
                 self.constater(&vue, plan)?;
-                return Some(if demande.is_some() {
+                return Some(if !matches!(demande, Operation::Controle) {
                     Issue::Refus
                 } else {
                     Issue::Maintenu
                 });
             }
-            let Some(plan) = demande else {
+            if matches!(demande, Operation::Retirer) {
+                return Some(Issue::Refus);
+            }
+            let Operation::Programmer(plan) = demande else {
                 return Some(Issue::Maintenu);
             };
             let Cycle::Anneaux(p) = Cycle::<K, A>::anneaux(plan.0, plan.1) else {
@@ -1971,13 +2029,84 @@ pub(in crate::hardware) mod reservation {
         }
     }
 
+    impl<K: Eq, A: ProgrammationPersistante<K>> Detention<K, A> {
+        pub(crate) fn avec_fin<'p>(cle: K, autorite: A, lot: A::Lot, temoin: A::Temoin) -> Self
+        where
+            A: FinPersistante<'p, K>,
+        {
+            Self {
+                suite: Some(Self::operation_avec_fin),
+                ..Self::nouvelle(cle, autorite, lot, temoin)
+            }
+        }
+
+        fn operation_avec_fin<'p>(
+            &mut self,
+            recu: &Recu,
+            u: &mut Unite,
+            k: usize,
+            demande: Operation,
+            borne: &mut dyn FnMut(Phase) -> bool,
+        ) -> Option<Issue>
+        where
+            A: FinPersistante<'p, K>,
+        {
+            if !matches!(demande, Operation::Retirer) || self.programme.is_none() {
+                return self.anneaux(recu, u, k, demande, borne);
+            }
+            let plan = self.programme?;
+            let (canal, bar, _) = self.origine?;
+            let vue = VuePubliee {
+                canal,
+                bar,
+                cible: recu.cible,
+                destination: recu.destination,
+                cartes: &recu.lot,
+            };
+            self.constater(&vue, plan)?;
+            let Self {
+                cle,
+                autorite,
+                lot,
+                temoin,
+                ..
+            } = self;
+            let entree = Phase::Retrait(BorneRetrait::Entree);
+            borne(entree).then_some(())?;
+            autorite.verifier_histoire(cle, lot, temoin, &vue, &plan.1, BorneRetrait::Entree)?;
+            borne(entree).then_some(())?;
+            // alias_unique a comparé la tranche entière avant UNITES.
+            // La vue privilégiée et la continuité lient encore ce même SID.
+            let alias = [vue.cible.sid];
+            u.domaines[k].quarantaine = true;
+            let port = autorite.extraire_port_pris()?;
+            terminer_port(
+                recu,
+                u,
+                k,
+                cle,
+                autorite,
+                lot,
+                alias,
+                &vue,
+                port,
+                borne,
+                |r, b| {
+                    r.verifier_histoire(cle, lot, temoin, &vue, &plan.1, b)?;
+                    verifier_fin(cle, r, lot, &vue, &plan.1, b)?;
+                    r.verifier_histoire(cle, lot, temoin, &vue, &plan.1, b)
+                },
+            )
+        }
+    }
+
     trait Continue: Send {
         fn agir(
             &mut self,
             recu: &Recu,
             u: &mut Unite,
             k: usize,
-            demande: Option<Proposition>,
+            demande: Operation,
             borne: &mut dyn FnMut(Phase) -> bool,
         ) -> Option<Issue>;
         fn bloquer(&mut self);
@@ -1995,12 +2124,12 @@ pub(in crate::hardware) mod reservation {
             recu: &Recu,
             u: &mut Unite,
             k: usize,
-            demande: Option<Proposition>,
+            demande: Operation,
             borne: &mut dyn FnMut(Phase) -> bool,
         ) -> Option<Issue> {
             match self.suite {
                 Some(f) => f(self, recu, u, k, demande, borne),
-                None => Some(if demande.is_some() {
+                None => Some(if !matches!(demande, Operation::Controle) {
                     Issue::Refus
                 } else {
                     Issue::Maintenu
@@ -2099,19 +2228,36 @@ pub(in crate::hardware) mod reservation {
 
         // Reprise sans commande. Ne pas ouvrir chercher(), qui
         // refuse ce domaine à tous les consommateurs historiques. Le dépôt
-        // sélectionne les deux opérations seulement depuis l'état Detenu.
+        // sélectionne les opérations seulement depuis l'état Detenu.
         pub(crate) fn reprendre_detention(
             &mut self,
             canal: u64,
             mut borne: impl FnMut(Phase) -> bool,
         ) -> Issue {
-            self.continuer(canal, None, &mut borne)
+            self.continuer(canal, Operation::Controle, &mut borne)
         }
 
-        pub(crate) fn continuer(
+        pub(crate) fn programmer_detention(
             &mut self,
             canal: u64,
-            demande: Option<Proposition>,
+            plan: Proposition,
+            borne: &mut dyn FnMut(Phase) -> bool,
+        ) -> Issue {
+            self.continuer(canal, Operation::Programmer(plan), borne)
+        }
+
+        pub(crate) fn retirer_detention(
+            &mut self,
+            canal: u64,
+            borne: &mut dyn FnMut(Phase) -> bool,
+        ) -> Issue {
+            self.continuer(canal, Operation::Retirer, borne)
+        }
+
+        fn continuer(
+            &mut self,
+            canal: u64,
+            demande: Operation,
             borne: &mut dyn FnMut(Phase) -> bool,
         ) -> Issue {
             let Some(mut garde) = self.detention.take() else {
@@ -2131,7 +2277,7 @@ pub(in crate::hardware) mod reservation {
             &self,
             garde: &mut dyn Continue,
             canal: u64,
-            demande: Option<Proposition>,
+            demande: Operation,
             borne: &mut dyn FnMut(Phase) -> bool,
         ) -> Issue {
             let echec = Issue::Conserve(Phase::Reprise);
@@ -2183,10 +2329,15 @@ pub(in crate::hardware) mod reservation {
                 etape = phase;
                 borne(phase)
             });
+            // Retrait(Rendre) a déjà sérialisé la décision avec la fermeture.
+            // Aucune validation faillible ni rappel entre décision et rendu.
+            if let Some(Issue::Rendu) = issue {
+                return self.rendre_apres_controle(u, k);
+            }
             if let Some(resultat) = issue
                 && verifier_pages(u.base, &u.domaines[k], self).is_ok()
                 && u.verifier().is_ok()
-                && (demande.is_none() || borne(Phase::Reprise))
+                && (matches!(demande, Operation::Controle) || borne(Phase::Reprise))
             {
                 if resultat == Issue::Programme {
                     u.domaines[k].quarantaine = false;

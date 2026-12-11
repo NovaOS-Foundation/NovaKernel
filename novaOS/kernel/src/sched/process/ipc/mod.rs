@@ -448,7 +448,15 @@ pub(super) mod depot_prive {
         plan: Proposition,
     ) -> Issue {
         conduire_oem(enfant, canal, Mode::Reprise, |r, borne| {
-            r.continuer(canal, Some(plan), borne)
+            r.programmer_detention(canal, plan, borne)
+        })
+    }
+
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    #[allow(dead_code)]
+    pub(in crate::sched::process) fn retirer_programme_oem(enfant: &Child, canal: u64) -> Issue {
+        conduire_oem(enfant, canal, Mode::Reprise, |r, borne| {
+            r.retirer_detention(canal, borne)
         })
     }
 
