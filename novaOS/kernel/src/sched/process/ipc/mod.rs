@@ -350,8 +350,8 @@ pub(super) mod depot_prive {
 
     #[cfg(all(target_os = "none", target_arch = "x86_64"))]
     pub(super) use crate::hardware::physical_dma::natif::{
-        BorneRetrait, Cycle, Detention, Issue, Persistance, Phase, Proposition, Publication,
-        RecuPrive,
+        BorneRetrait, Cycle, DemandeActive, Detention, Issue, Persistance, Phase, Proposition,
+        Publication, RecuPrive,
     };
 
     // Seul le superviseur noyau qui détient l'enfant et le reçu non clonable
@@ -457,6 +457,18 @@ pub(super) mod depot_prive {
     pub(in crate::sched::process) fn retirer_programme_oem(enfant: &Child, canal: u64) -> Issue {
         conduire_oem(enfant, canal, Mode::Reprise, |r, borne| {
             r.retirer_detention(canal, borne)
+        })
+    }
+
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    #[allow(dead_code)]
+    pub(in crate::sched::process) fn activite_oem(
+        enfant: &Child,
+        canal: u64,
+        demande: DemandeActive,
+    ) -> Issue {
+        conduire_oem(enfant, canal, Mode::Reprise, |r, borne| {
+            r.activite_detention(canal, demande, borne)
         })
     }
 

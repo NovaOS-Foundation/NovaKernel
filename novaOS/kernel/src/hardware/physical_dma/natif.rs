@@ -1141,8 +1141,8 @@ fn construire_prive(
 }
 
 pub(crate) use reservation::{
-    BorneRetrait, Cycle, Detention, Issue, Persistance, Phase, Proposition, Publication,
-    Recu as RecuPrive,
+    BorneRetrait, Cycle, DemandeActive, Detention, Issue, Persistance, Phase, Proposition,
+    Publication, Recu as RecuPrive,
 };
 
 // La réservation seule ne confère aucun droit de publication.
@@ -1591,14 +1591,56 @@ pub(in crate::hardware) mod reservation {
         lot: &A::Lot,
         alias: A::Alias,
         vue: &VuePubliee<'_>,
+        port: Port<'p, K>,
+        borne: &mut dyn FnMut(Phase) -> bool,
+        fin: impl Fn(&A, BorneRetrait) -> Option<()>,
+    ) -> Option<Issue> {
+        clore_port(
+            recu,
+            u,
+            k,
+            cle,
+            r,
+            lot,
+            alias,
+            vue,
+            port,
+            borne,
+            fin,
+            |r, p| r.ranger_port(p),
+            None,
+        )
+    }
+
+    // Seules les obligations du terminateur sont communes. La branche
+    // sans trafic n'a ni moteur modèle à arrêter ni crédit à rapprocher.
+    struct FinFlux<'a, A> {
+        flux: &'a mut Flux,
+        alx: bool,
+        constat: Constat<acquits::Cible>,
+        immobiliser: fn(&mut A, acquits::Cible, Constat<acquits::Cible>) -> Option<()>,
+    }
+
+    fn clore_port<'p, K: Eq, A: Autorite<K>>(
+        recu: &Recu,
+        u: &mut Unite,
+        k: usize,
+        cle: &K,
+        r: &mut A,
+        lot: &A::Lot,
+        alias: A::Alias,
+        vue: &VuePubliee<'_>,
         mut port: Port<'p, K>,
         borne: &mut dyn FnMut(Phase) -> bool,
         fin: impl Fn(&A, BorneRetrait) -> Option<()>,
+        ranger: impl FnOnce(&mut A, Port<'p, K>) -> Option<()>,
+        activite: Option<FinFlux<'_, A>>,
     ) -> Option<Issue> {
         use super::super::port_oem::retrait;
         use BorneRetrait::*;
         use acquits::File;
         let c = vue.cible;
+        let avis = activite.as_ref().map_or(0, |a| a.flux.avis());
         let resultat = (|| {
             let file = FileRetrait {
                 u,
@@ -1624,22 +1666,29 @@ pub(in crate::hardware) mod reservation {
                 c,
                 alias,
                 Some(route),
-                false,
+                activite.is_some(),
                 chemin,
-                // Aucun moteur à refermer. Vérifier la cible et le gel
+                // Vérifier la cible et le gel
                 // avant le premier ordre de la séquence de repos.
                 |_, regie, cle, lot, cible| {
+                    (!regie.irq().ouvert()
+                        && !regie.irq().incident()
+                        && regie.irq().nombre() == avis)
+                        .then_some(())?;
+                    if let Some(a) = &activite {
+                        (a.immobiliser)(regie, cible, a.constat)?;
+                    }
                     let suivi = regie.irq();
                     (regie.cible(cle, lot)? == cible
                         && !suivi.ouvert()
                         && !suivi.incident()
-                        && suivi.nombre() == 0)
+                        && suivi.nombre() == avis)
                         .then_some(())
                 },
             )?;
             Some(())
         })();
-        r.ranger_port(port)?;
+        ranger(r, port)?;
         resultat?;
         fin(r, Rendre)?;
         let file = FileRetrait {
@@ -1657,10 +1706,15 @@ pub(in crate::hardware) mod reservation {
             && d.destination_privee == Some(vue.destination)
             && !r.irq().ouvert()
             && !r.irq().incident()
-            && r.irq().nombre() == 0)
+            && r.irq().nombre() == avis)
             .then_some(())?;
         verifier_pages(file.u.base, d, recu).ok()?;
         file.u.verifier().ok()?;
+        if let Some(a) = activite {
+            vierges(d, a.alx, false)?;
+            a.flux.observer(d, a.alx, false)?;
+            a.flux.observer(d, a.alx, true)?;
+        }
         // Même index et vecteur réservés jusqu'ici. Le contrôle final
         // sérialise la décision avec la fermeture. Aucun rappel ensuite.
         borne(Phase::Retrait(Rendre)).then_some(Issue::Rendu)
@@ -1851,8 +1905,219 @@ pub(in crate::hardware) mod reservation {
         ) -> Option<()>;
     }
 
+    use super::super::suivi_irq::files::{Action, Bilan, Constat, Journal, Sens};
+
+    // Profil du laboratoire : une trame de 64 octets par sens et par lot.
+    // La seule case admise est celle de rang 1, index 0. Le refus au-delà
+    // de ce profil ne modifie ni les 256 cases réelles ni les quotas ABI.
+    // Les opérations de la carte restent des événements RAM. Aucun chemin
+    // de configuration ne met BME ou les moteurs physiques en service.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Geste {
+        Armer,
+        Deposer {
+            descripteur: [u8; 16],
+            largeur: u8,
+            charge: [u8; 64],
+        },
+        Avis,
+        Observer,
+        Solder,
+        Fermer,
+    }
+    #[derive(Clone, Copy)]
+    pub(crate) struct DemandeActive {
+        pub cible: acquits::Cible,
+        pub rx: bool,
+        pub rang: u64,
+        pub index: u8,
+        pub geste: Geste,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum BorneActive {
+        Droit,
+        Suivi,
+        Fin(BorneRetrait),
+    }
+    // Échantillon du contrôleur, indépendant du rapport du port pilote.
+    pub(crate) struct EtatCarte {
+        pub cible: acquits::Cible,
+        pub fins: [u64; 2],
+        pub indices: [u8; 2],
+        pub causes: u32,
+    }
+
+    /// Contrat scellé réservé au modèle. Ni Persistance ni le plan MAC
+    /// n'autorisent la transition. La garde couvre les intervalles hors
+    /// UNITES et lie le même port, lot, témoin et titre à chaque effet.
+    /// Les matériels réels restent fermés. Aucun fournisseur natif.
+    /// Tous les rappels sont bornés, sans allocation, verrou, attente ni
+    /// réentrée. Extraire déplace le port une fois, ranger le conserve
+    /// même sur erreur. Après retour local, observations épinglées seules.
+    pub(crate) trait ActivitePersistante<'p, K>:
+        ProgrammationPersistante<K> + Autorite<K, Alias = [u16; 1]>
+    {
+        fn verifier_activite(
+            &self,
+            cle: &K,
+            lot: &Self::Lot,
+            temoin: &Self::Temoin,
+            vue: &VuePubliee<'_>,
+            plan: &PlanAnneaux,
+            borne: BorneActive,
+            comptes: Bilan,
+        ) -> Option<()>;
+        fn armer_modele(&mut self, cible: acquits::Cible) -> Option<()>;
+        fn exposer_case(&mut self, cible: acquits::Cible, rx: bool) -> Option<()>;
+        fn carte(&self) -> Option<EtatCarte>;
+        fn acquitter_avis(&mut self, cible: acquits::Cible, cause: u32) -> Option<()>;
+        fn prendre_actif(&mut self) -> Option<Port<'p, K>>;
+        fn immobiliser(
+            &mut self,
+            cible: acquits::Cible,
+            fin: Constat<acquits::Cible>,
+        ) -> Option<()>;
+        fn ranger_actif(&mut self, port: Port<'p, K>) -> Option<()>;
+    }
+
+    struct Flux {
+        journal: Journal<acquits::Cible>,
+        annonces: [bool; 2],
+        depots: [[u8; 16]; 2],
+        tx: [u8; 64],
+        rx: Option<[u8; 64]>,
+    }
+    fn lire<const N: usize>(p: Region) -> [u8; N] {
+        core::array::from_fn(|i| p.r8(i))
+    }
+    fn inscrire(p: Region, v: &[u8]) -> Option<()> {
+        (!v.is_empty() && v.len() <= PAGE && v.len() % 8 == 0).then_some(())?;
+        for (i, mot) in v.chunks_exact(8).enumerate() {
+            p.w64(i * 8, u64::from_le_bytes(mot.try_into().ok()?));
+        }
+        Some(())
+    }
+
+    // Les 256 cases existent. Le profil n'offre que la première. Vérifier
+    // les cases non offertes et la moitié inutilisée de la page RFD ALX.
+    fn vierges(d: &Domaine, alx: bool, initial: bool) -> Option<()> {
+        for i in 0..if alx { 3 } else { 2 } {
+            let debut = if initial {
+                0
+            } else if alx && i == 1 {
+                8
+            } else {
+                16
+            };
+            let page = d.pages.get(i)?.mem;
+            (debut..PAGE)
+                .step_by(8)
+                .all(|o| page.r64(o) == 0)
+                .then_some(())?;
+        }
+        Some(())
+    }
+
+    impl Flux {
+        fn avis(&self) -> u64 {
+            self.annonces.iter().filter(|&&b| b).count() as u64
+        }
+        fn carte(&self, c: acquits::Cible, etat: EtatCarte) -> Option<EtatCarte> {
+            let b = self.journal.comptes();
+            (etat.cible == c).then_some(())?;
+            for (i, compte) in [b.tx, b.rx].iter().enumerate() {
+                let fin = etat.fins[i];
+                (fin >= compte.termines
+                    && fin <= compte.depots
+                    && u64::from(etat.indices[i]) == fin
+                    && (!self.annonces[i] || fin == 1))
+                    .then_some(())?;
+            }
+            Some(etat)
+        }
+        fn observer(&mut self, d: &Domaine, alx: bool, rx: bool) -> Option<()> {
+            let i = usize::from(rx);
+            let donnees = if alx { 3 } else { 2 };
+            let mut attendu = self.depots[i];
+            if rx {
+                attendu = [0; 16];
+                if alx {
+                    (lire::<8>(d.pages.get(1)?.mem) == self.depots[1][..8]).then_some(())?;
+                    attendu[2] = 1;
+                    attendu[12..].copy_from_slice(&0x80000044u32.to_le_bytes());
+                } else {
+                    attendu[8] = 3;
+                    attendu[12] = 64;
+                }
+                let trame = lire::<64>(d.pages.get(donnees + 128)?.mem);
+                if let Some(ancienne) = self.rx {
+                    (ancienne == trame).then_some(())?;
+                }
+                self.rx = Some(trame);
+            } else {
+                if !alx {
+                    attendu[12] = 1;
+                }
+                (lire::<64>(d.pages.get(donnees)?.mem) == self.tx).then_some(())?;
+            }
+            let index = if alx && rx { 2 } else { i };
+            (lire::<16>(d.pages.get(index)?.mem) == attendu).then_some(())
+        }
+        fn deposer(
+            &mut self,
+            c: acquits::Cible,
+            d: &Domaine,
+            v: &VuePubliee<'_>,
+            alx: bool,
+            rx: bool,
+            desc: [u8; 16],
+            largeur: u8,
+            charge: [u8; 64],
+        ) -> Option<()> {
+            let i = usize::from(rx);
+            let base = if alx { 3 } else { 2 };
+            let donnees = base + if rx { 128 } else { 0 };
+            let adresse = v.cartes.get(donnees)?.traduction.iova;
+            adresse.checked_add(63)?;
+            let mut attendu = [0; 16];
+            if rx {
+                attendu[..8].copy_from_slice(&adresse.to_le_bytes());
+                (charge == [0; 64] && (!alx || lire::<16>(d.pages.get(2)?.mem) == [0; 16]))
+                    .then_some(())?;
+            } else if alx {
+                attendu[0] = 64;
+                attendu[7] = 128;
+                attendu[8..].copy_from_slice(&adresse.to_le_bytes());
+            } else {
+                attendu[..8].copy_from_slice(&adresse.to_le_bytes());
+                attendu[8] = 64;
+                attendu[11] = 11;
+            }
+            let taille = if alx && rx { 8 } else { 16 };
+            let page = d.pages.get(i)?.mem;
+            (desc == attendu && usize::from(largeur) == taille && lire::<16>(page) == [0; 16])
+                .then_some(())?;
+            let tampon = d.pages.get(donnees)?.mem;
+            self.journal.noter(
+                &c,
+                if rx { Sens::Rx } else { Sens::Tx },
+                Action::Deposer,
+                1,
+                0,
+            )?;
+            self.depots[i] = desc;
+            if !rx {
+                self.tx = charge;
+                inscrire(tampon, &charge)?;
+            }
+            inscrire(page, &desc[..taille])?;
+            (lire::<16>(page) == desc && (rx || lire::<64>(tampon) == charge)).then_some(())
+        }
+    }
+
     #[derive(Clone, Copy)]
     enum Operation {
+        Active(DemandeActive),
         Controle,
         Programmer(Proposition),
         Retirer,
@@ -1883,6 +2148,7 @@ pub(in crate::hardware) mod reservation {
             ) -> Option<Issue>,
         >,
         programme: Option<Proposition>,
+        flux: Option<Flux>,
     }
 
     impl<K, A: Persistance<K>> Detention<K, A> {
@@ -1895,6 +2161,7 @@ pub(in crate::hardware) mod reservation {
                 origine: None,
                 suite: None,
                 programme: None,
+                flux: None,
             }
         }
     }
@@ -1910,6 +2177,15 @@ pub(in crate::hardware) mod reservation {
         // Ni extraction ni reconstruction du port. L'emprunt partagé ne
         // consulte que l'état logiciel, les titres et les observations épinglées.
         fn constater(&self, vue: &VuePubliee<'_>, plan: Proposition) -> Option<()> {
+            self.constater_avec_avis(vue, plan, 0)
+        }
+
+        fn constater_avec_avis(
+            &self,
+            vue: &VuePubliee<'_>,
+            plan: Proposition,
+            avis: u64,
+        ) -> Option<()> {
             let a = &self.autorite;
             let c = vue.cible;
             let mac = profil(c.pci.0, c.pci.1)?;
@@ -1922,7 +2198,7 @@ pub(in crate::hardware) mod reservation {
                 && anneaux::prescription(famille, bases)? == plan.1
                 && a.bases(c)? == bases
                 && a.irq().ouvert()
-                && a.irq().nombre() == 0)
+                && a.irq().nombre() == avis)
                 .then_some(())?;
             a.verifier_prise(&self.cle, &self.lot, vue)?;
             a.verifier_intervalle(
@@ -1951,7 +2227,7 @@ pub(in crate::hardware) mod reservation {
             for (bus, va) in pages.into_iter().flatten() {
                 a.page_active(bus, va)?;
             }
-            (a.irq().ouvert() && a.irq().nombre() == 0).then_some(())?;
+            (a.irq().ouvert() && a.irq().nombre() == avis).then_some(())?;
             a.verifier_intervalle(
                 &self.cle,
                 &self.lot,
@@ -1985,7 +2261,7 @@ pub(in crate::hardware) mod reservation {
                     Issue::Maintenu
                 });
             }
-            if matches!(demande, Operation::Retirer) {
+            if matches!(demande, Operation::Retirer | Operation::Active(_)) {
                 return Some(Issue::Refus);
             }
             let Operation::Programmer(plan) = demande else {
@@ -2097,6 +2373,219 @@ pub(in crate::hardware) mod reservation {
                     r.verifier_histoire(cle, lot, temoin, &vue, &plan.1, b)
                 },
             )
+        }
+    }
+
+    impl<K: Eq, A: ProgrammationPersistante<K>> Detention<K, A> {
+        pub(crate) fn avec_activite<'p>(cle: K, autorite: A, lot: A::Lot, temoin: A::Temoin) -> Self
+        where
+            A: ActivitePersistante<'p, K>,
+        {
+            Self {
+                suite: Some(Self::operation_active),
+                ..Self::nouvelle(cle, autorite, lot, temoin)
+            }
+        }
+
+        fn operation_active<'p>(
+            &mut self,
+            recu: &Recu,
+            u: &mut Unite,
+            k: usize,
+            demande: Operation,
+            borne: &mut dyn FnMut(Phase) -> bool,
+        ) -> Option<Issue>
+        where
+            A: ActivitePersistante<'p, K>,
+        {
+            use Geste::*;
+            let refus = Some(Issue::Refus);
+            let Operation::Active(q) = demande else {
+                if self.flux.is_some() || matches!(demande, Operation::Retirer) {
+                    return refus;
+                }
+                return self.anneaux(recu, u, k, demande, borne);
+            };
+            let Some(plan) = self.programme else {
+                return refus;
+            };
+            let c = recu.cible;
+            if q.cible != c
+                || q.index != 0
+                || (if matches!(q.geste, Armer | Fermer) {
+                    q.rang != 0 || q.rx
+                } else {
+                    q.rang != 1
+                })
+            {
+                return refus;
+            }
+            let (canal, bar, _) = self.origine?;
+            let vue = VuePubliee {
+                canal,
+                bar,
+                cible: c,
+                destination: recu.destination,
+                cartes: &recu.lot,
+            };
+            let alx = profil(c.pci.0, c.pci.1)? == Mac::Alx;
+            let avis = self.flux.as_ref().map_or(0, Flux::avis);
+            self.constater_avec_avis(&vue, plan, avis)?;
+            let Self {
+                cle,
+                lot,
+                temoin,
+                autorite: r,
+                flux,
+                ..
+            } = self;
+            let valider = |r: &A, etape, b| {
+                (crate::boot_id::current() == Some(c.boot)
+                    && !r.irq().incident()
+                    && r.cible(cle, lot)? == c)
+                    .then_some(())?;
+                r.garde(cle, lot, c.pci, vue.bar)?;
+                r.verifier_activite(cle, lot, temoin, &vue, &plan.1, etape, b)
+            };
+            let d = &u.domaines[k];
+            vierges(d, alx, flux.is_none())?;
+            if matches!(q.geste, Armer) {
+                if flux.is_some() {
+                    return refus;
+                }
+                let f = Flux {
+                    journal: Journal::neuf(c),
+                    annonces: [false; 2],
+                    depots: [[0; 16]; 2],
+                    tx: [0; 64],
+                    rx: None,
+                };
+                valider(r, BorneActive::Droit, f.journal.comptes())?;
+                let e = f.carte(c, r.carte()?)?;
+                (e.causes == 0).then_some(())?;
+                borne(Phase::Reprise).then_some(())?;
+                // Jamais d'effacement du droit consommé, même si le premier
+                // effet du modèle est suivi d'un refus ou d'une fermeture.
+                *flux = Some(f);
+                r.armer_modele(c)?;
+            } else {
+                let Some(f) = flux.as_mut() else { return refus };
+                let b = f.journal.comptes();
+                valider(r, BorneActive::Suivi, b)?;
+                let e = f.carte(c, r.carte()?)?;
+                let i = usize::from(q.rx);
+                let sens = if q.rx { Sens::Rx } else { Sens::Tx };
+                let compte = if q.rx { b.rx } else { b.tx };
+                let cause = match (alx, q.rx) {
+                    (false, false) => 1,
+                    (false, true) => 128,
+                    (true, false) => 0x8000,
+                    (true, true) => 0x10000,
+                };
+                borne(Phase::Reprise).then_some(())?;
+                match q.geste {
+                    Armer => return None,
+                    Deposer {
+                        descripteur,
+                        largeur,
+                        charge,
+                    } => {
+                        if f.journal.place(&c, sens) != Some(1) {
+                            return refus;
+                        }
+                        f.deposer(c, d, &vue, alx, q.rx, descripteur, largeur, charge)?;
+                        borne(Phase::Reprise).then_some(())?;
+                        r.exposer_case(c, q.rx)?;
+                    }
+                    Avis => {
+                        if f.annonces[i] || compte.depots != 1 {
+                            return refus;
+                        }
+                        (e.causes == cause && e.fins[i] == 1).then_some(())?;
+                        r.acquitter_avis(c, cause)?;
+                        (f.carte(c, r.carte()?)?.causes == 0).then_some(())?;
+                        r.irq().signaler(e.causes == cause && e.fins[i] == 1);
+                        f.annonces[i] = true;
+                    }
+                    Observer | Solder => {
+                        let observer = matches!(q.geste, Observer);
+                        if !f.annonces[i]
+                            || (observer && compte.termines != 0)
+                            || (!observer && (compte.termines != 1 || compte.soldes != 0))
+                        {
+                            return refus;
+                        }
+                        (e.fins[i] == 1 && e.causes & cause == 0).then_some(())?;
+                        f.observer(d, alx, q.rx)?;
+                        f.journal.noter(
+                            &c,
+                            sens,
+                            if observer {
+                                Action::Completer
+                            } else {
+                                Action::Solder
+                            },
+                            q.rang,
+                            q.index,
+                        )?;
+                    }
+                    Fermer => {
+                        (b.tx.soldes == 1
+                            && b.rx.soldes == 1
+                            && e.causes == 0
+                            && e.fins == [1, 1]
+                            && f.annonces == [true, true])
+                        .then_some(())?;
+                        f.observer(d, alx, false)?;
+                        f.observer(d, alx, true)?;
+                        let fin = f
+                            .journal
+                            .rapprocher(&c, e.fins[0], e.fins[1], b.rx.depots)?;
+                        let n = f.avis();
+                        let verifier = |a: &A, etape| {
+                            valider(a, BorneActive::Fin(etape), b)?;
+                            // Avant le retour du Port, le constat de la régie doit
+                            // décrire les deux mêmes soldes que le journal du dépôt.
+                            if matches!(
+                                etape,
+                                BorneRetrait::Sources
+                                    | BorneRetrait::Prets
+                                    | BorneRetrait::AvantRetour
+                            ) {
+                                (a.files(cle, c)?.pour(&c)? == b).then_some(())?;
+                            }
+                            (a.irq().nombre() == n).then_some(())
+                        };
+                        verifier(r, BorneRetrait::Entree)?;
+                        borne(Phase::Retrait(BorneRetrait::Entree)).then_some(())?;
+                        u.domaines[k].quarantaine = true;
+                        let port = r.prendre_actif()?;
+                        return clore_port(
+                            recu,
+                            u,
+                            k,
+                            cle,
+                            r,
+                            lot,
+                            [c.sid],
+                            &vue,
+                            port,
+                            borne,
+                            verifier,
+                            A::ranger_actif,
+                            Some(FinFlux {
+                                flux: f,
+                                alx,
+                                constat: fin,
+                                immobiliser: A::immobiliser,
+                            }),
+                        );
+                    }
+                }
+            }
+            let f = flux.as_ref()?;
+            valider(r, BorneActive::Suivi, f.journal.comptes())?;
+            (r.irq().ouvert() && r.irq().nombre() == f.avis()).then_some(Issue::Maintenu)
         }
     }
 
@@ -2244,6 +2733,15 @@ pub(in crate::hardware) mod reservation {
             borne: &mut dyn FnMut(Phase) -> bool,
         ) -> Issue {
             self.continuer(canal, Operation::Programmer(plan), borne)
+        }
+
+        pub(crate) fn activite_detention(
+            &mut self,
+            canal: u64,
+            q: DemandeActive,
+            borne: &mut dyn FnMut(Phase) -> bool,
+        ) -> Issue {
+            self.continuer(canal, Operation::Active(q), borne)
         }
 
         pub(crate) fn retirer_detention(
