@@ -372,6 +372,7 @@ pub(super) mod depot_prive {
         geste: Option<crate::hardware::physical_dma::natif::invite::ActionRam>,
         rx: bool,
         w: &mut [u8; 128],
+        sortie: &mut [u8],
     ) -> Issue {
         use crate::hardware::physical_dma::natif::invite::ActionRam;
         // Le reçu est extrait du dépôt existant après revalidation du titre.
@@ -388,7 +389,7 @@ pub(super) mod depot_prive {
                     let issue = r.activite_detention(canal, r.geste_ram(g, rx, rang, index), borne);
                     if matches!(g, ActionRam::Observer)
                         && issue == Issue::Maintenu
-                        && (!borne(Phase::Reprise) || r.lire_ram(rx, w).is_none())
+                        && (!borne(Phase::Reprise) || r.lire_ram(rx, w, sortie).is_none())
                     {
                         return Issue::Conserve(Phase::Reprise);
                     }

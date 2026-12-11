@@ -1947,18 +1947,16 @@ pub(in crate::hardware) mod reservation {
 
     use super::super::suivi_irq::files::{Action, Bilan, Constat, Journal, Sens};
 
-    // Profil du laboratoire : une trame de 64 octets par sens et par lot.
-    // La seule case admise est celle de rang 1, index 0. Le refus au-delà
-    // de ce profil ne modifie ni les 256 cases réelles ni les quotas ABI.
-    // Les opérations de la carte restent des événements RAM. Aucun chemin
-    // de configuration ne met BME ou les moteurs physiques en service.
+    // Profil Ethernet sans VLAN, hors FCS. Le slot DMA reste de 2048 octets.
+    pub(crate) const TRAME_MAX: usize = 1514;
+    const TRAME_MIN: usize = 60;
     #[derive(Clone, Copy)]
-    pub(crate) enum Geste {
+    pub(crate) enum Geste<'a> {
         Armer,
         Deposer {
             descripteur: [u8; 16],
             largeur: u8,
-            charge: [u8; 64],
+            charge: &'a [u8],
         },
         Avis,
         Observer,
@@ -1966,12 +1964,12 @@ pub(in crate::hardware) mod reservation {
         Fermer,
     }
     #[derive(Clone, Copy)]
-    pub(crate) struct DemandeActive {
+    pub(crate) struct DemandeActive<'a> {
         pub cible: acquits::Cible,
         pub rx: bool,
         pub rang: u64,
         pub index: u8,
-        pub geste: Geste,
+        pub geste: Geste<'a>,
     }
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) enum BorneActive {
@@ -1984,6 +1982,7 @@ pub(in crate::hardware) mod reservation {
         pub cible: acquits::Cible,
         pub fins: [u64; 2],
         pub indices: [u8; 2],
+        pub longueurs: [u16; 2],
         pub causes: u32,
     }
 
@@ -2026,8 +2025,38 @@ pub(in crate::hardware) mod reservation {
         journal: Journal<acquits::Cible>,
         annonces: [u64; 2],
         vues: [u64; 2],
-        tx: [u8; 64],
-        rx: Option<[u8; 64]>,
+        // Les longueurs des cases soldées sont remplacées uniquement au solde
+        // du rang suivant de la même case, après contrôle du journal du lot.
+        soldes: [[u16; 256]; 2],
+        vues_longueurs: [u16; 2],
+        tx: Trame,
+        rx: Option<Trame>,
+    }
+
+    struct Trame {
+        octets: [u8; TRAME_MAX],
+        utile: usize,
+        deposee: usize,
+    }
+    impl Trame {
+        fn vide() -> Self {
+            Self { octets: [0; TRAME_MAX], utile: 0, deposee: 0 }
+        }
+        fn donnees(&self) -> &[u8] {
+            &self.octets[..self.deposee]
+        }
+        fn charger_tx(&mut self, charge: &[u8]) -> Option<()> {
+            let utile = charge.len();
+            (14..=TRAME_MAX).contains(&utile).then_some(())?;
+            self.utile = utile;
+            self.deposee = utile.max(TRAME_MIN);
+            self.octets[..utile].copy_from_slice(charge);
+            self.octets[utile..self.deposee].fill(0);
+            Some(())
+        }
+        fn conforme(&self, p: Region, off: usize) -> bool {
+            self.donnees().iter().enumerate().all(|(i, &v)| p.r8(off + i) == v)
+        }
     }
     fn lire<const N: usize>(p: Region, off: usize) -> Option<[u8; N]> {
         (off.checked_add(N)? <= PAGE).then_some(())?;
@@ -2058,31 +2087,58 @@ pub(in crate::hardware) mod reservation {
         base.checked_add(2047)?;
         Some((d.pages.get(page)?.mem, off, base))
     }
-    fn description(alx: bool, rx: bool, adresse: u64) -> [u8; 16] {
+    fn description(alx: bool, rx: bool, adresse: u64, n: u16) -> [u8; 16] {
         let mut mot = [0; 16];
         if alx && !rx {
-            mot[0] = 64;
+            mot[..2].copy_from_slice(&n.to_le_bytes());
             mot[7] = 128;
             mot[8..].copy_from_slice(&adresse.to_le_bytes());
         } else {
             mot[..8].copy_from_slice(&adresse.to_le_bytes());
             if !rx {
-                mot[8] = 64;
+                mot[8..10].copy_from_slice(&n.to_le_bytes());
                 mot[11] = 11;
             }
         }
         mot
     }
-    fn retour_rx(alx: bool, index: u8) -> [u8; 16] {
+    fn retour_rx(alx: bool, index: u8, n: u16) -> [u8; 16] {
         let mut mot = [0; 16];
         if alx {
             mot[2..4].copy_from_slice(&(1 + 16 * u16::from(index)).to_le_bytes());
-            mot[12..].copy_from_slice(&0x80000044u32.to_le_bytes());
+            mot[12..].copy_from_slice(&(0x80000000u32 | (u32::from(n) + 4)).to_le_bytes());
         } else {
             mot[8] = 3;
-            mot[12] = 64;
+            mot[12..14].copy_from_slice(&n.to_le_bytes());
         }
         mot
+    }
+    #[cfg(test)]
+    #[test]
+    fn longueurs_et_limites_des_trames_oem() {
+        let motif = [0x73; TRAME_MAX + 1];
+        for n in [14usize, 47, 60, 64, 129, 157, 256, 1501, TRAME_MAX] {
+            let mut t = Trame::vide();
+            t.octets.fill(0xcc);
+            t.charger_tx(&motif[..n]).unwrap();
+            let fil = n.max(60);
+            assert_eq!(t.utile, n);
+            assert_eq!(t.deposee, fil);
+            assert_eq!(&t.octets[..n], &motif[..n]);
+            assert!(t.octets[n..fil].iter().all(|v| *v == 0));
+            assert!(t.octets[fil..].iter().all(|v| *v == 0xcc));
+            for alx in [false, true] {
+                let desc = description(alx, false, 0x1234, fil as u16);
+                let d = if alx { 0 } else { 8 };
+                assert_eq!(u16::from_le_bytes([desc[d],desc[d+1]]), fil as u16);
+                let r = retour_rx(alx, 255, fil as u16);
+                let brut = u16::from_le_bytes([r[12],r[13]]) as usize;
+                assert_eq!(brut, fil + if alx { 4 } else { 0 });
+            }
+        }
+        let mut t = Trame::vide();
+        assert!(t.charger_tx(&motif[..13]).is_none() && t.charger_tx(&motif).is_none());
+        assert_eq!(t.deposee, 0);
     }
     // Sans trou ni parallélisme, les indices < soldes ont tous été
     // soldés au moins une fois. Le seul encours possible reste contrôlé
@@ -2098,16 +2154,22 @@ pub(in crate::hardware) mod reservation {
                     continue;
                 }
                 let off = usize::from(j) * pas;
+                let n = u64::from(flux.map_or(0, |f| f.soldes[usize::from(rx)][usize::from(j)]));
+                if u64::from(j) < compte.soldes {
+                    (60..=TRAME_MAX as u64).contains(&n).then_some(())?;
+                } else {
+                    (n == 0).then_some(())?;
+                }
                 let (bas, haut) = if u64::from(j) >= compte.soldes {
                     (0, 0)
                 } else if rx && !alx {
-                    (0, 3 | (64u64 << 32))
+                    (0, 3 | (n << 32))
                 } else {
                     let adresse = tampon(d, alx, rx, j)?.2;
                     match (alx, rx) {
                         (true, true) => (adresse, 0),
-                        (true, false) => (64 | (1u64 << 63), adresse),
-                        _ => (adresse, 64 | (11 << 24) | (1u64 << 32)),
+                        (true, false) => (n | (1u64 << 63), adresse),
+                        _ => (adresse, n | (11 << 24) | (1u64 << 32)),
                     }
                 };
                 (page.r64(off) == bas && (pas == 8 || page.r64(off + 8) == haut)).then_some(())?;
@@ -2136,6 +2198,9 @@ pub(in crate::hardware) mod reservation {
             (etat.cible == c).then_some(())?;
             for (i, compte) in [b.tx, b.rx].iter().enumerate() {
                 let fin = etat.fins[i];
+                let n = usize::from(etat.longueurs[i]);
+                (if fin == 0 { n == 0 } else { (TRAME_MIN..=TRAME_MAX).contains(&n) }).then_some(())?;
+                (fin != self.vues[i] || etat.longueurs[i] == self.vues_longueurs[i]).then_some(())?;
                 (fin >= compte.termines
                     && fin >= self.vues[i]
                     && fin >= self.annonces[i]
@@ -2144,6 +2209,7 @@ pub(in crate::hardware) mod reservation {
                     .then_some(())?;
             }
             self.vues = etat.fins;
+            self.vues_longueurs = etat.longueurs;
             Some(etat)
         }
         // Avant progression, une fin visible au même index est ambiguë.
@@ -2169,10 +2235,10 @@ pub(in crate::hardware) mod reservation {
                         && lire::<16>(d.pages.get(2)?.mem, j * 16)? == [0; 16])
                         .then_some(())?;
                 } else {
-                    (lire::<16>(anneau, j * 16)? == description(alx, rx, adresse)).then_some(())?;
+                    (lire::<16>(anneau, j * 16)? == description(alx, rx, adresse, self.tx.deposee as u16)).then_some(())?;
                 }
                 if !rx {
-                    (lire::<64>(p, off)? == self.tx).then_some(())?;
+                    self.tx.conforme(p, off).then_some(())?;
                 }
             }
             Some(())
@@ -2183,29 +2249,36 @@ pub(in crate::hardware) mod reservation {
             let index = indice(compte.depots)?;
             let off = usize::from(index) * 16;
             let (page, position, adresse) = tampon(d, alx, rx, index)?;
-            let trame = lire::<64>(page, position)?;
+            let n = self.vues_longueurs[usize::from(rx)];
+            let longueur = usize::from(n);
+            (TRAME_MIN..=TRAME_MAX).contains(&longueur).then_some(())?;
             if rx {
                 let attendu = if alx && compte.depots == compte.soldes {
                     [0; 16]
                 } else {
-                    retour_rx(alx, index)
+                    retour_rx(alx, index, n)
                 };
                 if alx {
                     (d.pages.get(1)?.mem.r64(usize::from(index) * 8) == adresse).then_some(())?;
                 }
                 (lire::<16>(d.pages.get(if alx { 2 } else { 1 })?.mem, off)? == attendu)
                     .then_some(())?;
-                if let Some(ancienne) = self.rx {
-                    (ancienne == trame).then_some(())?;
+                if let Some(ancienne) = &self.rx {
+                    (ancienne.deposee == longueur && ancienne.conforme(page, position)).then_some(())?;
+                } else {
+                    let mut trame = Trame::vide();
+                    trame.utile = longueur;
+                    trame.deposee = longueur;
+                    page.bytes(position, &mut trame.octets[..longueur]);
+                    self.rx = Some(trame);
                 }
-                self.rx = Some(trame);
             } else {
-                let mut attendu = description(alx, false, adresse);
+                (longueur == self.tx.deposee).then_some(())?;
+                let mut attendu = description(alx, false, adresse, n);
                 if !alx {
                     attendu[12] = 1;
                 }
-                (lire::<16>(d.pages.first()?.mem, off)? == attendu && trame == self.tx)
-                    .then_some(())?;
+                (lire::<16>(d.pages.first()?.mem, off)? == attendu && self.tx.conforme(page, position)).then_some(())?;
             }
             Some(())
         }
@@ -2222,9 +2295,11 @@ pub(in crate::hardware) mod reservation {
             let taille = if alx && q.rx { 8 } else { 16 };
             let off = usize::from(q.index) * taille;
             let anneau = d.pages.get(usize::from(q.rx))?.mem;
-            (desc == description(alx, q.rx, adresse)
-                && usize::from(largeur) == taille
-                && (!q.rx || charge == [0; 64]))
+            let utile = charge.len();
+            (if q.rx { utile == 0 } else { (14..=TRAME_MAX).contains(&utile) }).then_some(())?;
+            let deposee = if q.rx { 0 } else { utile.max(TRAME_MIN) };
+            (desc == description(alx, q.rx, adresse, u16::try_from(deposee).ok()?)
+                && usize::from(largeur) == taille)
                 .then_some(())?;
             self.journal.noter(
                 &q.cible,
@@ -2236,9 +2311,9 @@ pub(in crate::hardware) mod reservation {
             if q.rx {
                 self.rx = None;
             } else {
-                self.tx = charge;
-                inscrire(page, position, &charge)?;
-                (lire::<64>(page, position)? == charge).then_some(())?;
+                self.tx.charger_tx(charge)?;
+                page.put(position, self.tx.donnees());
+                self.tx.conforme(page, position).then_some(())?;
             }
             inscrire(anneau, off, &desc[..taille])?;
             (lire::<8>(anneau, off)? == desc[..8]
@@ -2248,8 +2323,8 @@ pub(in crate::hardware) mod reservation {
     }
 
     #[derive(Clone, Copy)]
-    enum Operation {
-        Active(DemandeActive),
+    enum Operation<'a> {
+        Active(DemandeActive<'a>),
         Identifier,
         Controle,
         Programmer(Proposition),
@@ -2675,7 +2750,9 @@ pub(in crate::hardware) mod reservation {
                     journal: Journal::neuf(c),
                     annonces: [0; 2],
                     vues: [0; 2],
-                    tx: [0; 64],
+                    soldes: [[0; 256]; 2],
+                    vues_longueurs: [0; 2],
+                    tx: Trame::vide(),
                     rx: None,
                 };
                 valider(r, BorneActive::Droit, f.journal.comptes())?;
@@ -2760,6 +2837,9 @@ pub(in crate::hardware) mod reservation {
                             q.rang,
                             q.index,
                         )?;
+                        if !observer {
+                            f.soldes[i][usize::from(q.index)] = f.vues_longueurs[i];
+                        }
                     }
                     Fermer => {
                         (b.tx.soldes > 0
@@ -2824,6 +2904,8 @@ pub(in crate::hardware) mod reservation {
     }
 
     trait Continue: Send {
+        #[cfg(feature = "ethernet-oem-ram")]
+        fn recolte(&self, rx: bool, rang: u64) -> Option<&Trame>;
         fn agir(
             &mut self,
             recu: &Recu,
@@ -2858,6 +2940,14 @@ pub(in crate::hardware) mod reservation {
                     Issue::Maintenu
                 }),
             }
+        }
+        #[cfg(feature = "ethernet-oem-ram")]
+        fn recolte(&self, rx: bool, rang: u64) -> Option<&Trame> {
+            let flux = self.flux.as_ref()?;
+            let b = flux.journal.comptes();
+            let c = if rx { b.rx } else { b.tx };
+            (c.termines == rang && c.depots == rang && c.soldes.checked_add(1)? == rang).then_some(())?;
+            if rx { flux.rx.as_ref() } else { Some(&flux.tx) }
         }
         fn bloquer(&mut self) {
             self.autorite.irq().bloquer();

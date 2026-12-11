@@ -794,8 +794,9 @@ pub(crate) mod ethernet {
         // L'épingle n'est ni un reçu de domaine ni une seconde table de droits.
         use crate::hardware::physical_dma::natif::{Issue as Verdict, invite as ram};
         use alloc::sync::Arc;
-        pub(crate) struct Lancement(Pid, u64, bool, bool);
+        pub(crate) struct Lancement(Pid, u64, bool, bool, u64);
         impl Lancement {
+            pub(crate) fn mode(&self) -> u64 { self.4 }
             pub(crate) fn donnees(&self) -> (u64, u64, bool, bool) {
                 (self.0.number, self.1, self.2, self.3)
             }
@@ -983,6 +984,10 @@ pub(crate) mod ethernet {
                 b"perte-alx" => (true, 1),
                 b"wait" => (false, 2),
                 b"revocation" => (true, 3),
+                b"trames-tgp" | b"trames-alx" => (cas.ends_with(b"alx"), 10),
+                b"capacite-tgp" | b"capacite-alx" => (cas.ends_with(b"alx"), 11),
+                b"longueur-tgp" | b"longueur-alx" => (cas.ends_with(b"alx"), 12),
+                b"mort-trames-tgp" | b"mort-trames-alx" => (cas.ends_with(b"alx"), 13),
                 b"avis-tgp" | b"avis-alx" => (cas.ends_with(b"alx"), 4),
                 b"257-tgp" | b"257-alx" => (cas.ends_with(b"alx"), 5),
                 b"513-tgp" | b"513-alx" => (cas.ends_with(b"alx"), 6),
@@ -1006,7 +1011,7 @@ pub(crate) mod ethernet {
                 (enfant, cle)
             };
             let pid = enfant.0;
-            let lancement = Lancement(pid, cle, alx, matches!(mode, 2 | 9));
+            let lancement = Lancement(pid, cle, alx, matches!(mode, 2 | 9), mode);
             hal::log(format_args!(
                 "OEM debut famille={} cas={mode} pid={} canal={cle} droits=SEND",
                 if alx { "ALX" } else { "TGP" },
@@ -1112,7 +1117,7 @@ pub(crate) mod ethernet {
                         let Some(l) = s.ipc.livraison_oem else { return };
                         let Some((a, phase)) = l.attente else { return };
                         let ep = s.ipc.epingle_oem.as_ref().unwrap().clone();
-                        if mode == 7 && a.rx && phase == Etape::Envoyee && word_marque(s, pid) {
+                        if matches!(mode, 7 | 13) && a.rx && phase == Etape::Envoyee && word_marque(s, pid) {
                             stop_process(s, pid, Outcome::Exit(125), hal::timer::counter());
                             assert!(s.ipc.livraison_oem.is_none());
                             hal::log(format_args!("OEM mort avis pid={} code=125", pid.number));
@@ -1147,13 +1152,15 @@ pub(crate) mod ethernet {
             ));
             assert_eq!(
                 issue,
-                Outcome::Exit(if matches!(mode, 1 | 7) { 125 } else { 0 })
+                Outcome::Exit(if matches!(mode, 1 | 7 | 13) { 125 } else { 0 })
             );
             assert_eq!(trace.prises(), u64::from(mode != 3));
             assert_eq!(
                 trace.comptes(),
                 match mode {
-                    1 | 7 | 8 => [1, 1, 1, 1, 0, 0],
+                    1 | 7 | 8 | 12 | 13 => [1, 1, 1, 1, 0, 0],
+                    11 => [1, 1, 1, 1, 1, 0],
+                    10 => [2; 6],
                     4 | 9 => [2; 6],
                     5 => [257; 6],
                     6 => [513; 6],
@@ -1161,7 +1168,7 @@ pub(crate) mod ethernet {
                     _ => [1; 6],
                 }
             );
-            let rendu = matches!(mode, 0 | 4..=6);
+            let rendu = matches!(mode, 0 | 4..=6 | 10);
             if rendu {
                 assert!(with(|s| s.ipc.oem.is_none()));
             } else {
@@ -1198,7 +1205,14 @@ pub(crate) mod ethernet {
             taille: u64,
         ) -> Res<u64> {
             use ram::ActionRam::{Armer, Avis as Signaler, Deposer, Fermer, Observer, Solder};
-            if taille != 128 || adresse % 8 != 0 {
+            let taille = usize::try_from(taille).map_err(|_| BAD_ARGUMENT)?;
+            if !(128..=128 + ram::MAX_OCTETS).contains(&taille) || adresse % 8 != 0 {
+                return Err(BAD_ARGUMENT);
+            }
+            let corps = adresse.checked_add(128).ok_or(BAD_ADDRESS)?;
+            let mut capture = [0; ram::MAX_OCTETS];
+            let mut retour = [0; ram::MAX_OCTETS];
+            if adresse.checked_add(taille as u64).is_none() {
                 return Err(BAD_ARGUMENT);
             }
             // Le canal n'est jamais conservé par référence. Seuls le Child épinglé,
@@ -1215,12 +1229,37 @@ pub(crate) mod ethernet {
                 }
                 let e = s.processes.get(p).space.as_ref().ok_or(REVOKED)?;
                 let mut w = [0; 128];
+                if ep.mode < 10 && taille != 128 { return Err(BAD_ARGUMENT); }
                 if !heap::with_pages(|m| {
-                    Ok(e.writable(m, adresse, 128) && e.copy_from_user(m, adresse, &mut w))
+                    Ok(e.writable(m, adresse, taille) && e.copy_from_user(m, adresse, &mut w))
                 })
                 .unwrap_or(false)
                 {
                     return Err(BAD_ADDRESS);
+                }
+                if ep.mode >= 10 {
+                    let utile = usize::from(u16::from_le_bytes([w[4], w[5]]));
+                    let capacite = usize::from(u16::from_le_bytes([w[6], w[7]]));
+                    if w[0] == 1 && w[1] == 0 && !(14..=ram::MAX_OCTETS).contains(&utile) {
+                        hal::log(format_args!("OEM longueur TX refusee avant depot utile={utile}"));
+                        return Err(BAD_ARGUMENT);
+                    }
+                    let extra = match (w[0], w[1]) {
+                        (1, 0) if (14..=ram::MAX_OCTETS).contains(&utile) && capacite == 0 => utile,
+                        (3, 0 | 1) if utile == 0 && (1..=ram::MAX_OCTETS).contains(&capacite) => capacite,
+                        (1, 1) | (2 | 4 | 5 | 8, _) if utile == 0 && capacite == 0 => 0,
+                        _ => return Err(BAD_ARGUMENT),
+                    };
+                    if taille != 128 + extra || (w[0] == 1 && w[48..112] != [0; 64]) {
+                        return Err(BAD_ARGUMENT);
+                    }
+                    if w[0] == 1 && w[1] == 0 && !heap::with_pages(|m| {
+                        Ok(e.copy_from_user(m, corps, &mut capture[..utile]))
+                    }).unwrap_or(false) {
+                        return Err(BAD_ADDRESS);
+                    }
+                } else if w[0] == 1 {
+                    capture[..64].copy_from_slice(&w[48..112]);
                 }
                 Ok((ep.clone(), titre, w))
             })?;
@@ -1232,7 +1271,7 @@ pub(crate) mod ethernet {
                 hal::log(format_args!("OEM perime pid={} avant_effet=1", p.number));
                 return Err(REVOKED);
             }
-            if w[1] > 1 || w[4..8] != [0; 4] || w[112..] != [0; 16] {
+            if w[1] > 1 || (ep.mode < 10 && w[4..8] != [0; 4]) || w[112..] != [0; 16] {
                 return Err(BAD_ARGUMENT);
             }
             let rang = mot(24);
@@ -1255,7 +1294,7 @@ pub(crate) mod ethernet {
                             u32::from_le_bytes(w[a + 3..a + 7].try_into().unwrap()),
                         )
                     });
-                    appliquer_ram(&ep.enfant, cle, Some(m), None, false, &mut w)
+                    appliquer_ram(&ep.enfant, cle, Some(m), None, false, &mut w, &mut [])
                 }
                 1 | 2 | 3 | 4 | 8 => {
                     if (op == 8 && (rx || rang != 0 || w[2] != 0))
@@ -1294,14 +1333,17 @@ pub(crate) mod ethernet {
                         1 => Deposer {
                             descripteur: w[32..48].try_into().unwrap(),
                             largeur: w[3],
-                            charge: w[48..112].try_into().unwrap(),
+                            charge: if ep.mode < 10 {
+                                if rx && capture[..64] == [0;64] { &[] } else { &capture[..64] }
+                            } else if rx { &[] } else { &capture[..taille - 128] },
                         },
                         2 => Signaler,
                         3 => Observer,
                         4 => Solder,
                         _ => Fermer,
                     };
-                    appliquer_ram(&ep.enfant, cle, None, Some(g), rx, &mut w)
+                    let cap = if op == 3 && ep.mode >= 10 { taille - 128 } else { 0 };
+                    appliquer_ram(&ep.enfant, cle, None, Some(g), rx, &mut w, &mut retour[..cap])
                 }
                 _ => return Err(BAD_ARGUMENT),
             };
@@ -1334,6 +1376,9 @@ pub(crate) mod ethernet {
             if op == 3 {
                 w[112..120].copy_from_slice(&ep.trace.consommateur().to_le_bytes());
             }
+            let livres = if ep.mode >= 10 && op == 3 {
+                usize::from(u16::from_le_bytes([w[6], w[7]]))
+            } else { 0 };
             w[127] = 0xa5;
             let copie = with(|s| {
                 if s.thread(s.current()).owner != Some(p)
@@ -1355,7 +1400,9 @@ pub(crate) mod ethernet {
                     return false;
                 };
                 heap::with_pages(|m| {
-                    Ok(e.writable(m, adresse, 128) && e.copy_to_user(m, adresse, &w))
+                    Ok(livres <= taille - 128 && e.writable(m, adresse, taille)
+                        && e.copy_to_user(m, adresse, &w)
+                        && (livres == 0 || e.copy_to_user(m, corps, &retour[..livres])))
                 })
                 .unwrap_or(false)
             });
@@ -1373,7 +1420,7 @@ pub(crate) mod ethernet {
                             return Err(REVOKED);
                         }
                         let i = usize::from(rx);
-                        for octet in &w[48..112] {
+                        for octet in if ep.mode >= 10 { &retour[..livres] } else { &w[48..112] } {
                             l.empreintes[i] = (l.empreintes[i] ^ u64::from(*octet)).wrapping_mul(0x100000001b3);
                         }
                         if remarquable(rang) {
@@ -1398,7 +1445,7 @@ pub(crate) mod ethernet {
                             return Err(REVOKED);
                         }
                     }
-                    if !(rang == 1 && rx && ep.mode != 7) {
+                    if !(rang == 1 && rx && !matches!(ep.mode, 7 | 13)) {
                         livrer(s, &ep, titre, a, false)?;
                         if rang == 1 && livrer(s, &ep, titre, a, false) != Err(REFUSED) {
                             return Err(REVOKED);
@@ -1420,7 +1467,7 @@ pub(crate) mod ethernet {
                         }
                     });
                 }
-                let issue = appliquer_ram(&ep.enfant, cle, None, Some(Armer), false, &mut w);
+                let issue = appliquer_ram(&ep.enfant, cle, None, Some(Armer), false, &mut w, &mut []);
                 hal::log(format_args!(
                     "OEM armement pid={} issue={issue:?} prises={}",
                     p.number,
@@ -1430,7 +1477,7 @@ pub(crate) mod ethernet {
                     return Err(REVOKED);
                 }
             }
-            Ok(128)
+            Ok((128 + livres) as u64)
         }
     }
     #[cfg(feature = "ethernet-oem-ram")]
