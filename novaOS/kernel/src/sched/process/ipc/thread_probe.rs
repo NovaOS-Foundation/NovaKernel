@@ -1608,7 +1608,249 @@ pub(crate) mod ethernet {
             Option<(u8, usize, usize)>,
             bool,
         );
+        // Interruption de carte modélisée. La réception et la mise en attente
+        // utilisent les IPC ordinaires. Aucun pointeur de trame dans une notification.
+        #[derive(Clone, Copy)]
+        pub(super) struct Livraison {
+            cle: u64,
+            noeud: Reference,
+            ep: Reference,
+            cause: u64,
+            registre: u64,
+            masque: bool,
+            annonce: bool,
+            pub(super) publiees: u64,
+            pub(super) recoltes: u64,
+            pub(super) silencieuses: u64,
+            purge: bool,
+        }
+
+        impl Livraison {
+            pub(super) fn creer(d: &mut Domain, p: Pid) -> Self {
+                let cle = d.create(p).unwrap();
+                reduire(d, p, cle, RECEIVE);
+                let node = d.lookup(p, cle, RECEIVE).unwrap();
+                assert!(d.lookup(p, cle, SEND).is_err());
+                Self {
+                    cle,
+                    noeud: node.id,
+                    ep: node.endpoint,
+                    cause: 0,
+                    registre: 0,
+                    masque: false,
+                    annonce: false,
+                    publiees: 0,
+                    recoltes: 0,
+                    silencieuses: 0,
+                    purge: false,
+                }
+            }
+            pub(super) fn cle(&self) -> u64 {
+                self.cle
+            }
+            fn bits(self, d: &Domain, p: Pid) -> Res<u64> {
+                let n = d.lookup(p, self.cle, RECEIVE)?;
+                if self.purge || n.id != self.noeud || n.endpoint != self.ep || n.rights != RECEIVE
+                {
+                    return Err(REVOKED);
+                }
+                let e = d.ends.get(self.ep.slot());
+                if e.id != self.ep || e.root != self.noeud || e.owner != p.number || e.len != 0 {
+                    return Err(REVOKED);
+                }
+                Ok(e.bits)
+            }
+            fn attend(self, d: &Domain, p: Pid) -> bool {
+                d.waits.ids().any(|i| {
+                    let w = d.waits.get(i);
+                    w.pid == p
+                        && w.ep == self.ep
+                        && w.done.is_none()
+                        && matches!(w.op, Operation::Receive { .. })
+                })
+            }
+            pub(super) fn vide(self) -> bool {
+                self.cause == 0
+                    && self.registre == 0
+                    && !self.masque
+                    && !self.annonce
+                    && self.publiees.checked_add(self.silencieuses) == Some(self.recoltes)
+            }
+            fn source(intel: bool, tx: bool) -> u64 {
+                match (intel, tx) {
+                    (true, true) => 1,
+                    (true, false) => 0x80,
+                    (false, true) => 0x8000,
+                    (false, false) => 0x10000,
+                }
+            }
+            // L'autorité est celle du domaine sous verrou. Le producteur relit
+            // la complétion déjà inscrite, y compris le consommateur ALX.
+            fn verifier(d: &Domain, o: Origine, tx: bool, source: u64) -> Res<Self> {
+                let b = d.bail.as_ref().ok_or(REVOKED)?;
+                let s = b.suivi.as_ref().ok_or(REVOKED)?;
+                let l = s.interruption;
+                if b.mort
+                    || b.phase != Phase::Libre
+                    || b.commande_ram != 1024
+                    || b.etape != 2
+                    || s.banque.origine != o
+                    || !s.banque.arme
+                    || source != Self::source(b.intel, tx)
+                    || (b.titulaire, b.cle, b.noeud) != s.roles[PIL]
+                    || l.bits(d, b.titulaire)? != 0
+                    || s.fragment.is_some()
+                    || !s.lien
+                {
+                    return Err(REVOKED);
+                }
+                let (op, rang) = if tx && s.etat == Consomme && s.tx {
+                    (24, s.serie)
+                } else if !tx && s.etat == Livre && s.pret {
+                    (28, s.rx.checked_add(1).ok_or(REFUSED)?)
+                } else {
+                    return Err(REFUSED);
+                };
+                if s.banque.consulter(o, op, rang) != Some(s.descripteur(b.intel, op, s.rx_len)) {
+                    return Err(REVOKED);
+                }
+                Ok(l)
+            }
+            fn publier(d: &mut Domain, o: Origine, tx: bool, demasquer: bool) -> Res<()> {
+                let g = o.0;
+                let source = Self::source(o.3, tx);
+                let mut l = Self::verifier(d, o, tx, source)?;
+                let b = d.bail.as_ref().unwrap();
+                let p = b.titulaire;
+                let suivi = b.suivi.as_ref().unwrap();
+                // Les retours RX ne suivent pas le rang TX en cas de perte.
+                let s = if tx {
+                    suivi.serie
+                } else {
+                    suivi.rx.checked_add(1).ok_or(REFUSED)?
+                };
+                let attente = l.attend(d, p);
+                suivi.banque.routes(o).ok_or(REVOKED)?;
+                if demasquer {
+                    if !l.masque || l.registre != source || l.cause != source || l.annonce {
+                        return Err(REVOKED);
+                    }
+                    l.masque = false;
+                } else {
+                    if !l.vide() {
+                        return Err(REVOKED);
+                    }
+                    if s == 1 && tx {
+                        let mut ancien = o;
+                        ancien.0 = if g > 11 { g - 2 } else { g - 1 };
+                        assert!(Self::verifier(d, ancien, tx, source).is_err());
+                        assert!(Self::verifier(d, o, tx, Self::source(o.3, !tx)).is_err());
+                        assert_eq!(l.bits(d, p), Ok(0));
+                        hal::log(format_args!(
+                            "NTF refus g={g} ancien={} source=refusee bits=0",
+                            ancien.0
+                        ));
+                    }
+                    l.cause = source;
+                    l.registre = source;
+                    // Injections du banc limitées à l'état de la livraison.
+                    l.masque = tx && s == 3;
+                }
+                // Lecture ICR du modèle TGP à la capture. ALX attend son W1C.
+                if !l.masque && o.3 {
+                    l.registre = 0;
+                }
+                if l.masque {
+                    hal::log(format_args!("NTF masque g={g} s={s} cause={source} bits=0"));
+                } else if tx && s == 4 {
+                    l.silencieuses = l.silencieuses.checked_add(1).ok_or(REFUSED)?;
+                    hal::log(format_args!(
+                        "NTF silence g={g} s={s} cause={source} bits=0"
+                    ));
+                } else {
+                    d.add_notification(l.ep, source)?;
+                    l.annonce = true;
+                    l.publiees = l.publiees.checked_add(1).ok_or(REFUSED)?;
+                    if tx && s == 5 {
+                        let rang = d.ends.get(l.ep.slot()).notified;
+                        for _ in 0..64 {
+                            d.add_notification(l.ep, source)?;
+                        }
+                        assert_eq!(d.ends.get(l.ep.slot()).notified, rang);
+                        assert_eq!(l.bits(d, p), Ok(source));
+                        hal::log(format_args!(
+                            "NTF fusion g={g} s=5 repetitions=64 rang_unique=1"
+                        ));
+                    }
+                    if l.bits(d, p)? != source {
+                        return Err(REVOKED);
+                    }
+                    d.signal_heads();
+                    if s <= 5 || matches!(s, 255..=257) {
+                        hal::log(format_args!(
+                            "NTF envoi g={g} s={s} pid={} cause={source} attend={} intx=masque",
+                            p.number, attente as u8
+                        ));
+                    }
+                }
+                d.bail
+                    .as_mut()
+                    .unwrap()
+                    .suivi
+                    .as_mut()
+                    .unwrap()
+                    .interruption = l;
+                Ok(())
+            }
+            // Un bit seul réveille mais ne fait progresser aucune file.
+            pub(super) fn doublon(d: &mut Domain, g: u64, arret: bool) {
+                let b = d.bail.as_ref().unwrap();
+                let p = b.titulaire;
+                let s = b.suivi.as_ref().unwrap();
+                let l = s.interruption;
+                assert!(
+                    b.generation == g
+                        && !b.mort
+                        && b.phase == Phase::Libre
+                        && s.banque.arme
+                        && l.vide()
+                );
+                assert_eq!(l.bits(d, p), Ok(0));
+                assert_eq!(s.tx, arret);
+                let bit = Self::source(b.intel, true);
+                d.add_notification(l.ep, bit).unwrap();
+                d.signal_heads();
+                assert_eq!(l.bits(d, p), Ok(bit));
+                hal::log(format_args!(
+                    "NTF double g={g} arret={} bits={bit} credit=0",
+                    arret as u8
+                ));
+            }
+            pub(super) fn verifier_retrait(d: &Domain, b: &mut Bail) {
+                let l = &mut b.suivi.as_mut().unwrap().interruption;
+                let disparu = d.node(l.noeud).is_none()
+                    && (!d.ends.has(l.ep.slot()) || d.ends.get(l.ep.slot()).id != l.ep);
+                // La mort détruit la racine et retire toutes les attentes sous
+                // la même exclusion. Ne pas déduire la purge d'un silence.
+                l.purge = b.mort
+                    && disparu
+                    && !d.waits.ids().any(|i| d.waits.get(i).ep == l.ep)
+                    && d.lookup(b.titulaire, l.cle, RECEIVE).is_err();
+                assert!(l.purge);
+                hal::log(format_args!(
+                    "NTF fin g={} pid={} publiees={} silencieuses={} recoltes={} cause={} purge=1",
+                    b.generation,
+                    b.titulaire.number,
+                    l.publiees,
+                    l.silencieuses,
+                    l.recoltes,
+                    l.cause
+                ));
+            }
+        }
+
         pub(super) struct Suivi {
+            pub(super) interruption: Livraison,
             #[cfg(feature = "ethernet-net4-ram")]
             pub(super) attente: Option<Point>,
             banque: Banque,
@@ -1634,9 +1876,11 @@ pub(crate) mod ethernet {
             pub(super) fn neuf(
                 roles: [(Pid, u64, Reference); 3],
                 origine: Origine,
+                interruption: Livraison,
                 pages: Pages,
             ) -> Self {
                 Self {
+                    interruption,
                     banque: Banque::neuve(origine, pages),
                     files: Journal::neuf(origine),
                     roles,
@@ -1733,7 +1977,9 @@ pub(crate) mod ethernet {
                 let o = (b.generation, b.cle, b.cadre.alias(), b.intel);
                 assert!(b.mort && b.commande_ram == 1024 && v.origine == o);
                 let (t, r, _, tx, rx) = suivi.compte();
-                let libre = b.phase == Phase::Ferme
+                let libre = suivi.interruption.purge
+                    && suivi.interruption.vide()
+                    && b.phase == Phase::Ferme
                     && v.vide(o)
                     && suivi.etat == Clos
                     && !tx
@@ -2314,6 +2560,41 @@ pub(crate) mod ethernet {
                     return Err(REFUSED);
                 }
                 // Cadre entier privé et exclusif sous verrou du domaine, jamais projeté.
+                let origine = (g, b.cle, b.cadre.alias(), b.intel);
+                let pid = b.titulaire;
+                let suivi = b.suivi.as_ref().unwrap();
+                let l = suivi.interruption;
+                let serie = suivi.serie;
+                // Barrière privée du deuxième TX. Le pair laisse le pilote
+                // se bloquer réellement sur RECEIVE avant de proposer le retour.
+                if role == PAIR && w[0] == 23 && serie == 2 && !l.attend(&s.ipc, pid) {
+                    return Err(WOULD_BLOCK);
+                }
+                if role == PIL && matches!(w[0], 24 | 28 | 32 | 33 | 34) {
+                    if l.bits(&s.ipc, pid)? != 0 {
+                        return Err(WOULD_BLOCK);
+                    }
+                    if w[0] == 34 && !l.vide() {
+                        return Err(REFUSED);
+                    }
+                    if w[0] == 24 && l.masque {
+                        let s0 = s.ipc.bail.as_ref().unwrap().suivi.as_ref().unwrap();
+                        let mut attendu = [0u8; 128];
+                        attendu[0] = 24;
+                        attendu[8..16].copy_from_slice(&g.to_le_bytes());
+                        attendu[16..24].copy_from_slice(&serie.to_le_bytes());
+                        attendu[24..26].copy_from_slice(&(s0.rx_len as u16).to_le_bytes());
+                        if w != attendu {
+                            return Err(REFUSED);
+                        }
+                        if Livraison::publier(&mut s.ipc, origine, true, true).is_err() {
+                            s.ipc.bail.as_mut().unwrap().phase = Phase::Incertain;
+                            return Err(REVOKED);
+                        }
+                        return Err(WOULD_BLOCK);
+                    }
+                }
+                let b = s.ipc.bail.as_mut().unwrap();
                 let page = unsafe { &mut *(b.cadre.alias() as *mut [u8; 4096]) };
                 let suivi = b.suivi.as_mut().unwrap();
                 if let Err(erreur) =
@@ -2324,6 +2605,40 @@ pub(crate) mod ethernet {
                         b.phase = Phase::Incertain
                     }
                     return Err(erreur);
+                }
+                if suivi.fragment.is_none() && matches!(w[0], 24 | 28) {
+                    // L'événement a été consommé, ou la complétion retrouvée
+                    // par scrutation. Le contrôle de la case vient de réussir.
+                    let l = &mut suivi.interruption;
+                    let tx = w[0] == 24;
+                    let cause = Livraison::source(b.intel, tx);
+                    if l.registre != (if b.intel { 0 } else { cause })
+                        || l.cause != cause
+                        || l.masque
+                        || (!l.annonce && !(tx && serie == 4))
+                    {
+                        b.phase = Phase::Incertain;
+                        return Err(REVOKED);
+                    }
+                    let rang = if tx {
+                        serie
+                    } else {
+                        suivi.rx.checked_add(1).ok_or(REVOKED)?
+                    };
+                    if !b.intel {
+                        l.registre &= !cause;
+                    }
+                    if rang <= 5 || matches!(rang, 255..=257) {
+                        hal::log(format_args!(
+                            "NTF recolte g={g} s={rang} cause={cause} ipc={} ack={} reste={}",
+                            l.annonce as u8,
+                            if b.intel { "icr" } else { "w1c" },
+                            l.registre
+                        ));
+                    }
+                    l.cause = 0;
+                    l.annonce = false;
+                    l.recoltes = l.recoltes.checked_add(1).ok_or(REVOKED)?;
                 }
                 if suivi.tx {
                     page[1632..1640].copy_from_slice(&g.to_le_bytes());
@@ -2337,10 +2652,59 @@ pub(crate) mod ethernet {
                     b.phase = Phase::Ferme
                 }
             }
+            let b = s.ipc.bail.as_mut().unwrap();
             if !heap::with_pages(|m| Ok(e.copy_to_user(m, addr, &w))).unwrap() {
                 b.phase = Phase::Incertain;
                 b.suivi.as_mut().unwrap().banque.garde.set(false);
                 return Err(BAD_ADDRESS);
+            }
+            let suivi = b.suivi.as_ref().unwrap();
+            if role == PAIR && matches!(w[0], 23 | 27) && suivi.fragment.is_none() {
+                let o = (g, b.cle, b.cadre.alias(), b.intel);
+                // PORTAL ne passe pas par la sortie ordinaire de l'appel IPC.
+                // Vider les réveils sous la même exclusion que signal_heads.
+                let synchro = w[0] == 23 && suivi.serie == 2;
+                let ep = suivi.interruption.ep;
+                let titulaire = b.titulaire;
+                if Livraison::publier(&mut s.ipc, o, w[0] == 23, false).is_err() {
+                    let b = s.ipc.bail.as_mut().unwrap();
+                    b.phase = Phase::Incertain;
+                    b.suivi.as_mut().unwrap().banque.garde.set(false);
+                    return Err(REVOKED);
+                }
+                let attente = if synchro {
+                    let i = s
+                        .ipc
+                        .waits
+                        .ids()
+                        .find(|&i| {
+                            let w = s.ipc.waits.get(i);
+                            w.pid == titulaire
+                                && w.ep == ep
+                                && w.done.is_none()
+                                && matches!(w.op, Operation::Receive { .. })
+                        })
+                        .unwrap();
+                    let w = s.ipc.waits.get(i);
+                    assert_eq!(
+                        s.thread(i).state,
+                        crate::sched::State::Blocked(crate::sched::Wait::Ipc(w.cookie))
+                    );
+                    assert_eq!(s.thread(i).id, w.thread);
+                    Some(i)
+                } else {
+                    None
+                };
+                s.flush_ipc();
+                if let Some(i) = attente {
+                    assert_eq!(s.thread(i).state, crate::sched::State::Ready);
+                    hal::log(format_args!(
+                        "NTF reveil g={g} s=2 pid={} bloque=1 pret=1",
+                        titulaire.number
+                    ));
+                }
+            } else if role == PIL && w[0] == 32 && suivi.serie == 5 {
+                Livraison::doublon(&mut s.ipc, g, false)
             }
             Ok(128)
         }
@@ -2455,6 +2819,8 @@ pub(crate) mod ethernet {
                     reduire(&mut s.ipc, p, k, SEND);
                     (p, k, s.ipc.lookup(p, k, SEND).unwrap().id)
                 });
+                #[cfg(feature = "ethernet-net3-ram")]
+                let notification = commun::Livraison::creer(&mut s.ipc, b);
                 let espaces = [a, b, c].map(|p| s.processes.get(p).space.as_ref().unwrap());
                 assert!(
                     espaces[0].id() != espaces[1].id()
@@ -2540,6 +2906,9 @@ pub(crate) mod ethernet {
                                 },
                             );
                             e.write_data(m, 9, b.number);
+                            if _i == 1 {
+                                e.write_data(m, 11, notification.cle());
+                            }
                         }
                         for cadre in s.ipc.retenus.iter().flatten() {
                             assert!(e.sans_cadre(m, cadre));
@@ -2573,6 +2942,7 @@ pub(crate) mod ethernet {
                             suivi: Some(commun::Suivi::neuf(
                                 roles,
                                 (g, roles[1].1, cadre.alias(), intel),
+                                notification,
                                 registre,
                             )),
                             cadre,
@@ -2663,6 +3033,7 @@ pub(crate) mod ethernet {
                 assert_eq!(suivi.copie.as_slice(), unsafe {
                     &*(b.cadre.alias() as *const [u8; 4096])
                 });
+                commun::Livraison::verifier_retrait(&s.ipc, &mut b);
                 assert!(!commun::Suivi::sceller(&mut b));
                 assert!(s.ipc.echecs[reserve].is_none());
                 s.ipc.echecs[reserve] = Some(alloc::boxed::Box::new(b));
@@ -2752,6 +3123,22 @@ pub(crate) mod ethernet {
             "NET2 pilote g={g} credits={} rendus_rx={} plein={} retenus_tx={} retenus_rx={} delai={}",
             tests[0], tests[1], tests[2], tests[3], tests[4], tests[5]
         ));
+        #[cfg(feature = "ethernet-net3-ram")]
+        {
+            let receptions = word(pilote, 32, None);
+            let delais = word(pilote, 33, None);
+            with(|s| {
+                let b = s.ipc.bail.as_ref().unwrap();
+                let l = b.suivi.as_ref().unwrap().interruption;
+                let extra = u64::from(tests[0] >= 5);
+                assert!(l.vide() && receptions == l.publiees + extra && delais == l.silencieuses);
+                assert_eq!(l.recoltes, tests[0] + tests[1]);
+                hal::log(format_args!(
+                    "NTF pilote g={g} pid={} recus={receptions} delais={delais} tx={} rx={}",
+                    pilote.number, tests[0], tests[1]
+                ));
+            });
+        }
         let attendu = bilan(station);
         for e in &enfants {
             let r = bilan(e.0);
@@ -2899,7 +3286,8 @@ pub(crate) mod ethernet {
                         .suivi
                         .as_mut()
                         .unwrap()
-                        .perturber(g)
+                        .perturber(g);
+                    commun::Livraison::doublon(&mut s.ipc, g, true)
                 }
                 stop_process(s, pilote.0, Outcome::Exit(125), hal::timer::counter());
             });
@@ -2987,6 +3375,7 @@ pub(crate) mod ethernet {
             if altere {
                 b.suivi.as_mut().unwrap().perturber(g)
             }
+            commun::Livraison::verifier_retrait(&s.ipc, &mut b);
             let rendre = commun::Suivi::sceller(&mut b);
             assert_eq!(rendre, !(interruption(g) || altere));
             if !rendre {
