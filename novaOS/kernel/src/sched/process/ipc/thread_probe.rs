@@ -1042,6 +1042,7 @@ pub(crate) mod ethernet {
             });
             // Le tiers connaît le numéro de canal mais n'a ni la racine SEND ni
             // le PID du titulaire. Son ELF exécute vraiment PORTAL en Ring 3.
+            let mut ancienne_reception = None;
             if mode >= 4 {
                 let rx = with(|s| {
                     let d = &mut s.ipc;
@@ -1064,6 +1065,7 @@ pub(crate) mod ethernet {
                         reveils: 0,
                         empreintes: [0xcbf29ce484222325;2],
                     });
+                    ancienne_reception = Some((rx,n.id,n.endpoint));
                     rx
                 });
                 word(pid, 9, Some(rx));
@@ -1164,6 +1166,27 @@ pub(crate) mod ethernet {
                 assert!(with(|s| s.ipc.oem.is_none()));
             } else {
                 assert_eq!(retenu_oem(), Some((pid, 258 + usize::from(alx))));
+            }
+            if matches!(mode,7 | 8) {
+                let (ancienne,racine,endpoint) = ancienne_reception.unwrap();
+                let autre = create_image(spawn::thread_witness(), &[], None, None).unwrap();
+                let nouveau = autre.0;
+                let (rx, racine_reutilisee, endpoint_reutilise) = with(|s| {
+                    let d = &mut s.ipc;
+                    assert!(d.livraison_oem.is_none());
+                    let rx = d.create(nouveau).unwrap();
+                    reduire(d,nouveau,rx,RECEIVE);
+                    let n = d.lookup(nouveau,rx,RECEIVE).unwrap();
+                    assert!(n.id != racine && n.endpoint != endpoint && d.ends.get(n.endpoint.slot()).bits == 0);
+                    (rx,n.id.slot()==racine.slot(),n.endpoint.slot()==endpoint.slot())
+                });
+                word(nouveau,1,Some(cle));
+                word(nouveau,2,Some(ancienne));
+                word(nouveau,3,Some(rx));
+                word(nouveau,0,Some(98));
+                assert_eq!(autre.join(),Outcome::Exit(0));
+                assert_eq!(retenu_oem(),Some((pid,258 + usize::from(alx))));
+                hal::log(format_args!("OEM IPC tiers apres purge pid={} ancien={} racine_meme_case={} endpoint_meme_case={} reception=vide",nouveau.number,pid.number,racine_reutilisee,endpoint_reutilise));
             }
             ram::bilan(&lancement, rendu).expect("solde du registre OEM");
             hal::log(format_args!("OEM fin cas={mode}"));
