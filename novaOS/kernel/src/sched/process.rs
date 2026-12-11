@@ -550,6 +550,8 @@ pub(crate) fn executer_pilote_vtd(
 ) -> core::result::Result<u64,&'static str> {
     let numero=NumeroReserve::reserver().ok_or("numero de processus")?;
     let key=installer(numero.0)?;
+    use ipc::liaison_ethernet::avis;
+    let source = crate::hardware::physical_dma::source_ethernet(numero.0, key).ok_or("route IRQ 82574")?;
     let mut cfg=[0u8;40];
     cfg[..8].copy_from_slice(b"NVTD8257");
     cfg[8..16].copy_from_slice(&key.to_le_bytes());
@@ -560,6 +562,10 @@ pub(crate) fn executer_pilote_vtd(
     let groupe = {
         let _g = Guard::new();
         let pilote = publish_image_numerote(espace,None,iw::SYSTEM,None,Some(numero)).map_err(|_| "publication Ring 3")?;
+        if with(|s| avis::installer(s, pilote.0, key, source)).is_err() {
+            ipc::retire_unpublished(pilote);
+            return Err("reception IRQ 82574");
+        }
         if crate::hardware::physical_dma::banc_q35::port_ip() {
             match ethernet_82574::connecter(&pilote) {
                 Ok(pair) => (pilote, Some(pair)),
@@ -569,8 +575,8 @@ pub(crate) fn executer_pilote_vtd(
     };
     let (child, pair) = groupe;
     if let Some((service, client, shell, serveur)) = pair {
-        let rc = client.join();
-        let rs = service.join();
+        let rc = avis::rejoindre(client);
+        let rs = avis::rejoindre(service);
         if let Some(shell) = shell {
             let resultat = shell.join();
             let role=if crate::hardware::physical_dma::banc_q35::suite_ip() {"application SDK UDP"}else{"nsh"};
@@ -588,7 +594,7 @@ pub(crate) fn executer_pilote_vtd(
             return Err("dialogue du port Ethernet");
         }
     }
-    match child.join() { Outcome::Exit(v)=>Ok(v), Outcome::Fault(_)=>Err("faute Ring 3") }
+    match avis::rejoindre(child) { Outcome::Exit(v)=>Ok(v), Outcome::Fault(_)=>Err("faute Ring 3") }
 }
 
 /// Exécute une image utilisateur du profil passif, sans création d'un handle matériel.

@@ -116,6 +116,7 @@ struct Port {
     msix: Option<Msix>,
     etat: Etat,
     negocie: bool,
+    borne: u64,
     irq_initial: u64,
     prochain: u32,
     rx: u32,
@@ -181,6 +182,43 @@ pub(super) fn sans_droit(t: Token) -> bool {
 
 pub(super) fn titulaire_present() -> bool {
     PROPRIETAIRE.load(Ordering::Acquire) != 0
+}
+
+// Seul le port admis fournit cette identité. Les travaux différés ne gardent
+// aucune référence à l'anneau ni au port matériel.
+#[derive(Clone, Copy)]
+pub(crate) struct Source82574 {
+    pub(crate) generation: u64,
+    pub(crate) sid: u16,
+    pub(crate) index: usize,
+    pub(crate) msix: bool,
+    pub(crate) avant: u64,
+}
+
+impl Source82574 {
+    pub(crate) fn meme_route(self, autre: Self) -> bool {
+        self.generation == autre.generation
+            && self.sid == autre.sid
+            && self.index == autre.index
+            && self.msix == autre.msix
+    }
+}
+
+pub(crate) fn source_ethernet(pid: u64, cle: u64) -> Option<Source82574> {
+    let slot = PORT.lock();
+    let p = slot.as_ref()?;
+    (titulaire(pid, cle) && p.token.owner == pid && !IRQ.incident()).then_some(Source82574 {
+        generation: p.token.incarnation,
+        sid: p.rid,
+        index: p.index_irq,
+        msix: p.msix.is_some(),
+        avant: p.borne,
+    })
+}
+
+// Sous exclusion de l'ordonnanceur, accès atomiques seuls, jamais PORT.
+pub(crate) fn compteur_ethernet(pid: u64, cle: u64) -> Option<u64> {
+    (titulaire(pid, cle) && IRQ.ouvert() && !IRQ.incident()).then(|| IRQ.nombre())
 }
 
 pub(crate) fn signaler(isr: bool) {
@@ -273,6 +311,7 @@ pub(super) fn installer(
         causes: 0,
         taille_tx: 0,
         negocie: false,
+        borne: 0,
         irq_initial: IRQ.nombre(),
     });
     CLE.store(cle, Ordering::Relaxed);
@@ -430,6 +469,8 @@ impl Port {
                 self.offert = true;
             }
             exige(IRQ.ouvert())?;
+            // Borne juste avant la sonnette. Toute IRQ antérieure est exclue.
+            self.borne = IRQ.nombre();
             self.bar.w32(0x3818, suivant);
             Ok(())
         })?;

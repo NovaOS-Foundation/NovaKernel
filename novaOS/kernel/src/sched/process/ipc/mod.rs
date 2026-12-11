@@ -203,6 +203,10 @@ const _: () = assert!(
 const RESTES: usize = if cfg!(feature = "ethernet-net4-ram") { 5 } else { 4 };
 
 pub(crate) struct Domain {
+    #[cfg(all(target_arch = "x86_64", feature = "vtd-natif-q35"))]
+    avis: Option<liaison_ethernet::avis::Avis>,
+    #[cfg(all(target_arch = "x86_64", feature = "vtd-natif-q35"))]
+    ancien_82574: Option<u64>,
     #[cfg(feature = "ethernet-bail-ram")]
     bail: Option<thread_probe::ethernet::Bail>,
     #[cfg(feature = "ethernet-bail-ram")]
@@ -234,6 +238,10 @@ pub(crate) struct Domain {
 impl Domain {
     pub const fn new() -> Self {
         Self {
+            #[cfg(all(target_arch = "x86_64", feature = "vtd-natif-q35"))]
+            avis: None,
+            #[cfg(all(target_arch = "x86_64", feature = "vtd-natif-q35"))]
+            ancien_82574: None,
             #[cfg(feature = "ethernet-bail-ram")]
             bail: None,
             #[cfg(feature = "ethernet-bail-ram")]
@@ -476,7 +484,7 @@ impl Domain {
         Ok(key)
     }
     /// Racine privée, uniquement RECEIVE dès sa première publication à ce PID.
-    #[cfg(any(feature = "materiel-lab", gestionnaire_reprise))]
+    #[cfg(any(feature = "materiel-lab", gestionnaire_reprise, all(target_arch = "x86_64", feature = "vtd-natif-q35")))]
     pub(super) fn lab_receiver(&mut self, pid: Pid) -> Res<u64> {
         let key = self.create(pid)?;
         let node = self.lookup(pid, key, ALL).expect("racine à peine créée");
@@ -694,6 +702,8 @@ impl Domain {
         count
     }
     pub(super) fn death(&mut self, p: Pid, now: u64) {
+        #[cfg(all(target_arch = "x86_64", feature = "vtd-natif-q35"))]
+        let sortant = liaison_ethernet::avis::sortant(self, p);
         #[cfg(feature = "ethernet-bail-ram")]
         if let Some(b) = self.bail.as_mut() {
             b.depart(p);
@@ -721,6 +731,10 @@ impl Domain {
         }
         self.sweep();
         self.signal_heads();
+        #[cfg(all(target_arch = "x86_64", feature = "vtd-natif-q35"))]
+        if let Some((a, bits)) = sortant {
+            liaison_ethernet::avis::mort(self, a, bits);
+        }
     }
 }
 

@@ -359,6 +359,6 @@ pub(crate) fn motif_physique() -> &'static str {
 }
 
 #[cfg(all(target_os="none",target_arch="x86_64",feature="vtd-natif-q35"))]
-pub(crate) use port_82574::{signaler as signaler_ethernet, deces as deces_ethernet, titulaire as titulaire_ethernet, reconnait as reconnait_ethernet, commande as commande_ethernet};
+pub(crate) use port_82574::{Source82574, source_ethernet, compteur_ethernet, signaler as signaler_ethernet, deces as deces_ethernet, titulaire as titulaire_ethernet, reconnait as reconnait_ethernet, commande as commande_ethernet};
 #[cfg(all(target_os="none",target_arch="x86_64",feature="vtd-natif-q35"))]
 pub(crate) const VECTEUR_ETHERNET:u8=natif::VECTEUR;

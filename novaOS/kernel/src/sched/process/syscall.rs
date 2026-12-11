@@ -275,10 +275,20 @@ fn device(key: u64, addr: u64, size: u64) -> Result<u64, u64> {
             heap::with_pages(|m| Ok(espace.writable(m,addr,wire.len()) && espace.copy_from_user(m,addr,wire))).unwrap()
         });
         if !valide {return Err(BAD_ADDRESS);}
-        let fermeture=wire[0]==4;
+        use super::ipc::liaison_ethernet::avis;
+        let op = wire[0];
+        let fermeture = op == 4;
+        with(|s| avis::avant(&mut s.ipc, pid, key, op))?;
         crate::hardware::physical_dma::commande_ethernet(pid.number,key,wire).map_err(|e|match e {
             crate::hardware::physical_dma::Error::Denied=>DENIED,_=>REFUSED
         })?;
+        if op == 2 {
+            let route = crate::hardware::physical_dma::source_ethernet(pid.number, key).ok_or(REVOKED)?;
+            with(|s| avis::armer(s, pid, key, route))?;
+        } else if op == 3 {
+            // Seule la réussite du contrôle de descripteur solde l'opération.
+            with(|s| avis::solde(&mut s.ipc, pid, key))?;
+        }
         // La fermeture a consommé le droit ; aucune donnée de réponse à copier.
         if fermeture {return Ok(128);}
         if !crate::hardware::physical_dma::titulaire_ethernet(pid.number,key) {return Err(REVOKED);}
