@@ -273,6 +273,29 @@ impl<'a, K: Eq> Port<'a, K> {
         Some(())
     }
 
+    // Adresse du seul mot de commande sur le Port pris. Cette vue décrit
+    // le registre ; l'autorité distincte du dialogue doit autoriser son usage.
+    pub(super) fn registre_identification(
+        &self,
+        cle: &K,
+        pci: (u32, u32),
+        bar: (u64, usize),
+    ) -> Option<(u64, usize)> {
+        self.prise_initiale()?;
+        if &self.cle != cle || (self.id, self.cr) != pci || (self.bus, self.taille) != bar {
+            return None;
+        }
+        let offset: usize = match self.mac {
+            Mac::Tgp => 0x20,
+            Mac::Alx => 0x1414,
+        };
+        (offset.checked_add(4)? <= self.taille).then_some(())?;
+        Some((
+            self.bus.checked_add(offset as u64)?,
+            self.bar.checked_add(offset)?,
+        ))
+    }
+
     #[allow(dead_code)]
     pub(super) fn prise_initiale(&self) -> Option<()> {
         // État logiciel uniquement. Aucune lecture de configuration ou de MAC.
@@ -649,6 +672,11 @@ pub(crate) mod retrait {
         fn demander(&mut self, numero: u64, registre: u8, commande: u32) -> Option<()>;
         fn relire(&mut self) -> Option<(u64, u32)>;
     }
+    fn commande_lecture(alx: bool, registre: u8) -> Option<u32> {
+        (matches!(registre, 1..=3) || alx && matches!(registre, 17 | 19))
+            .then_some((if alx { 0x07a0_0000 } else { 0x0840_0000 }) | (u32::from(registre) << 16))
+    }
+
     pub(crate) fn lire_phy(
         canal: &mut impl CanalPhy,
         cible: acquits::Cible,
@@ -661,13 +689,10 @@ pub(crate) mod retrait {
             Mac::Tgp => false,
             Mac::Alx => true,
         };
-        if numero == 0
-            || essais == 0
-            || !(matches!(registre, 1..=3) || alx && matches!(registre, 17 | 19))
-        {
+        if numero == 0 || essais == 0 {
             return None;
         }
-        let attendu = (if alx { 0x07a0_0000 } else { 0x0840_0000 }) | (u32::from(registre) << 16);
+        let attendu = commande_lecture(alx, registre)?;
         if commande != attendu {
             return None;
         }
@@ -695,6 +720,79 @@ pub(crate) mod retrait {
             }
         }
         None
+    }
+
+    /// Transport intercepté. Le numéro retourné provient de la consommation
+    /// de la commande sur cette cible, jamais du seul numéro demandé. Avant
+    /// le premier dépôt, le numéro zéro désigne un moteur remis, drainé, sans
+    /// commande héritée. Une valeur de registre seule ne garantit pas ce fait.
+    pub(crate) trait TransportIdentite: CanalPhy {
+        fn derniere_fin(&mut self) -> Option<(u64, u32)>;
+    }
+
+    struct CommandeIdentite<'a, T, F> {
+        canal: &'a mut T,
+        verifier: &'a mut F,
+    }
+    impl<T: TransportIdentite, F: FnMut() -> Option<()>> CanalPhy for CommandeIdentite<'_, T, F> {
+        fn garde(&self, c: acquits::Cible, n: u64) -> Option<()> {
+            self.canal.garde(c, n)
+        }
+        fn demander(&mut self, n: u64, r: u8, cmd: u32) -> Option<()> {
+            (self.verifier)()?;
+            self.canal.demander(n, r, cmd)
+        }
+        fn relire(&mut self) -> Option<(u64, u32)> {
+            (self.verifier)()?;
+            let retour = self.canal.relire()?;
+            (self.verifier)()?;
+            Some(retour)
+        }
+    }
+
+    pub(crate) fn identifier_phy(
+        canal: &mut impl TransportIdentite,
+        cible: acquits::Cible,
+        mut verifier: impl FnMut() -> Option<()>,
+    ) -> Option<u32> {
+        let alx = super::profil(cible.pci.0, cible.pci.1)? == Mac::Alx;
+        let mut precedent = None;
+        let mut id = 0u32;
+        // Deux commandes par incarnation et quatre lectures par commande :
+        // bornes du profil intercepté, sans hypothèse sur le temps du silicium.
+        for (numero, registre) in [(1, 2), (2, 3)] {
+            verifier()?;
+            canal.garde(cible, numero)?;
+            let (n, etat) = canal.derniere_fin()?;
+            let libre = if alx {
+                etat & ((1 << 27) | (1 << 23)) == 0
+            } else {
+                etat & ((1 << 28) | (1 << 30)) == 1 << 28
+            };
+            if n != numero - 1
+                || !libre
+                || etat == u32::MAX
+                || precedent.is_some_and(|mot| mot != etat)
+            {
+                return None;
+            }
+            let cmd = commande_lecture(alx, registre)?;
+            let v = lire_phy(
+                &mut CommandeIdentite {
+                    canal,
+                    verifier: &mut verifier,
+                },
+                cible,
+                numero,
+                registre,
+                cmd,
+                4,
+            )?;
+            precedent = Some(v);
+            id = (id << 16) | u32::from(v as u16);
+        }
+        verifier()?;
+        (!matches!(id >> 4, 0 | 0x0fff_ffff)).then_some(id)
     }
 
     /// Observations supplémentaires du chemin actif RAM. Les deux lectures

@@ -487,6 +487,14 @@ pub(super) mod depot_prive {
     }
 
     #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    #[allow(dead_code)]
+    pub(in crate::sched::process) fn identifier_phy_oem(enfant: &Child, canal: u64) -> Issue {
+        conduire_oem(enfant, canal, Mode::Reprise, |r, borne| {
+            r.identifier_detention(canal, borne)
+        })
+    }
+
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
     pub(in crate::sched::process) fn programmer_oem(
         enfant: &Child,
         canal: u64,
@@ -642,6 +650,8 @@ pub(super) mod depot_prive {
                 (Issue::Programme, Exposition) => d.etat = Publie,
                 (Issue::Programme, Conserve) => return (Issue::Conserve(Phase::Route), false),
                 (Issue::Publie, Exposition) if mode == Mode::Debut => d.etat = Detenu,
+                (Issue::Identifie(_), Exposition) if mode == Mode::Reprise => d.etat = Detenu,
+                (Issue::Identifie(_), Conserve) => return (Issue::Conserve(Phase::Reprise), false),
                 (Issue::Maintenu, Exposition) => d.etat = Detenu,
                 (Issue::Maintenu, Conserve) => return (Issue::Conserve(Phase::Reprise), false),
                 (Issue::Publie, Exposition) => d.etat = Publie,

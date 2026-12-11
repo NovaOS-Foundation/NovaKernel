@@ -1806,6 +1806,7 @@ pub(in crate::hardware) mod reservation {
         Conserve(Phase),
         Publie,
         Maintenu,
+        Identifie(u32),
         Programme,
         Rendu,
     }
@@ -1895,6 +1896,30 @@ pub(in crate::hardware) mod reservation {
         Persistance<K> + ProgrammationAnneaux<K>
     {
         fn consulter_port(&self, action: impl FnOnce(&Port<'_, K>) -> Option<()>) -> Option<()>;
+    }
+
+    /// Branche privée interceptée. Le fournisseur possède le même Port,
+    /// moteur et mapping UC/NX exclusif avec droit de déposer/lire un mot
+    /// de 32 bits ; le droit des anneaux ne les confère pas. Sa garde couvre
+    /// la page standard, le sélecteur de variante, la maîtrise des agents et
+    /// la fin des commandes héritées depuis la remise. Un retour porte la
+    /// corrélation observée par le transport. Aucun accès PC ni constructeur
+    /// depuis Lecture. Consultations et transport bornés, sans verrou, IPC,
+    /// allocation ni réentrée sous UNITES.
+    pub(crate) trait IdentificationPhy<K>: ProgrammationPersistante<K> {
+        fn droit_identification(
+            &self,
+            cle: &K,
+            lot: &Self::Lot,
+            temoin: &Self::Temoin,
+            vue: &VuePubliee<'_>,
+            registre: (u64, usize),
+        ) -> Option<()>;
+        fn canal_identification(
+            &self,
+            cible: acquits::Cible,
+            registre: (u64, usize),
+        ) -> Option<impl super::super::port_oem::retrait::TransportIdentite + '_>;
     }
 
     /// Branche terminale choisie avant publication. Le profil de cette
@@ -2225,6 +2250,7 @@ pub(in crate::hardware) mod reservation {
     #[derive(Clone, Copy)]
     enum Operation {
         Active(DemandeActive),
+        Identifier,
         Controle,
         Programmer(Proposition),
         Retirer,
@@ -2368,7 +2394,10 @@ pub(in crate::hardware) mod reservation {
                     Issue::Maintenu
                 });
             }
-            if matches!(demande, Operation::Retirer | Operation::Active(_)) {
+            if matches!(
+                demande,
+                Operation::Identifier | Operation::Retirer | Operation::Active(_)
+            ) {
                 return Some(Issue::Refus);
             }
             let Operation::Programmer(plan) = demande else {
@@ -2409,6 +2438,89 @@ pub(in crate::hardware) mod reservation {
             self.constater(&vue, plan)?;
             self.programme = Some(plan);
             Some(Issue::Programme)
+        }
+    }
+
+    impl<K: Eq, A: IdentificationPhy<K>> Detention<K, A> {
+        pub(crate) fn avec_identification(
+            cle: K,
+            autorite: A,
+            lot: A::Lot,
+            temoin: A::Temoin,
+        ) -> Self {
+            Self {
+                suite: Some(Self::identification),
+                ..Self::nouvelle(cle, autorite, lot, temoin)
+            }
+        }
+
+        fn identification(
+            &mut self,
+            recu: &Recu,
+            u: &mut Unite,
+            k: usize,
+            demande: Operation,
+            borne: &mut dyn FnMut(Phase) -> bool,
+        ) -> Option<Issue> {
+            if !matches!(demande, Operation::Identifier) {
+                return self.anneaux(recu, u, k, demande, borne);
+            }
+            let Some(plan) = self.programme else {
+                return Some(Issue::Refus);
+            };
+            let (canal, bar, _) = self.origine?;
+            let c = recu.cible;
+            let vue = VuePubliee {
+                canal,
+                bar,
+                cible: c,
+                destination: recu.destination,
+                cartes: &recu.lot,
+            };
+            let a = &self.autorite;
+            let registre_pris = || {
+                let mut adresse = None;
+                a.consulter_port(|port| {
+                    adresse = Some(port.registre_identification(&self.cle, c.pci, bar)?);
+                    Some(())
+                })?;
+                adresse
+            };
+            let registre = registre_pris()?;
+            let mut verifier = || {
+                let d = &u.domaines[k];
+                (d.token == Some(recu.token)
+                    && !d.moteurs
+                    && !d.emprunt
+                    && !d.quarantaine
+                    && d.destination_privee == Some(vue.destination)
+                    && identite_etat(
+                        u,
+                        k,
+                        recu.token,
+                        usize::from(c.index),
+                        Some(vue.destination),
+                    )
+                    .ok()
+                        == Some(c))
+                .then_some(())?;
+                verifier_pages(u.base, d, recu).ok()?;
+                u.verifier().ok()?;
+                self.constater(&vue, plan)?;
+                (registre_pris()? == registre).then_some(())?;
+                a.garde(&self.cle, &self.lot, c.pci, bar)?;
+                a.droit_identification(&self.cle, &self.lot, &self.temoin, &vue, registre)?;
+                borne(Phase::Reprise).then_some(())
+            };
+            verifier()?;
+            let id = {
+                let mut transport = a.canal_identification(c, registre)?;
+                super::super::port_oem::retrait::identifier_phy(&mut transport, c, verifier)?
+            };
+            // Deux mots lus. Cette incarnation ne peut plus redéposer de
+            // commande PHY. Toute erreur ultérieure conserve le reçu publié.
+            self.suite = Some(Self::anneaux);
+            Some(Issue::Identifie(id))
         }
     }
 
@@ -2855,6 +2967,14 @@ pub(in crate::hardware) mod reservation {
             borne: &mut dyn FnMut(Phase) -> bool,
         ) -> Issue {
             self.continuer(canal, Operation::Programmer(plan), borne)
+        }
+
+        pub(crate) fn identifier_detention(
+            &mut self,
+            canal: u64,
+            borne: &mut dyn FnMut(Phase) -> bool,
+        ) -> Issue {
+            self.continuer(canal, Operation::Identifier, borne)
         }
 
         pub(crate) fn activite_detention(
