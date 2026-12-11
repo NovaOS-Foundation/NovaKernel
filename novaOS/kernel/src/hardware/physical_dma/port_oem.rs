@@ -1026,7 +1026,8 @@ pub(crate) mod retrait {
                         lot,
                         c,
                         a,
-                        route_active,
+                        route_active.or(self.route_prise),
+                        route_active.is_some(),
                         fermer,
                     )
                 })
@@ -1067,12 +1068,15 @@ pub(crate) mod retrait {
         lot: &R::Lot,
         cible: acquits::Cible,
         mut alias: R::Alias,
-        route_active: Option<(u32, u32)>,
+        // Même sans activité, la route constatée lors de la prise
+        // reste contraignante jusqu'au reçu de retrait de l'IRTE.
+        route_attendue: Option<(u32, u32)>,
+        actif: bool,
         fermer: impl FnOnce(&Port<'_, K>, &mut R, &K, &R::Lot, acquits::Cible) -> Option<()>,
     ) -> Option<()> {
         borne(p, r, cle, lot, cible)?;
         let debut = acquits::admise(&r.unite(), cible, alias.as_mut())?;
-        if let Some((destination, minimum)) = route_active {
+        if let Some((destination, minimum)) = route_attendue {
             (debut.0 == destination && debut.1 >= minimum).then_some(())?;
         }
         if p.etat != Etat::Pris(0) || !r.irq().ouvert() {
@@ -1098,7 +1102,7 @@ pub(crate) mod retrait {
         borne(p, r, cle, lot, cible)?;
         p.detention()?;
         p.repos()?;
-        let repos = if route_active.is_some() {
+        let repos = if actif {
             Some(r.repos_actif(cle)?.conforme(p.mac)?)
         } else {
             None
@@ -1112,7 +1116,7 @@ pub(crate) mod retrait {
         }
         r.purger_irq(cle)?;
         borne(p, r, cle, lot, cible)?;
-        let avant = if route_active.is_some() {
+        let avant = if route_attendue.is_some() {
             let v = acquits::admise(&r.unite(), cible, alias.as_mut())?;
             (v.0 == debut.0 && v.1 >= debut.1).then_some(())?;
             Some(v)
@@ -1130,7 +1134,7 @@ pub(crate) mod retrait {
         let fin = acquits::retirer_dma(&mut r.unite(), cible, irq)?;
         borne(p, r, cle, lot, cible)?;
         let avant = r.corroborer(cle)?;
-        let files = if route_active.is_some() {
+        let files = if actif {
             Some(r.files(cle, cible)?.pour(&cible)?)
         } else {
             None
