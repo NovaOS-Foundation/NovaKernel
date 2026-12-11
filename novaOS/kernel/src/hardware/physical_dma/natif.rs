@@ -252,6 +252,8 @@ struct Domaine {
     route: Option<(u8, u32)>,
     // Conservés jusqu'à la purge du LAPIC du destinataire.
     irq: Option<(usize, u8)>,
+    // Réservation privée : occupe l'index et le vecteur sans route.
+    destination_privee: Option<u32>,
     moteurs: bool,
     emprunt: bool,
 }
@@ -278,6 +280,7 @@ impl Domaine {
             did_present: false,
             route: None,
             irq: None,
+            destination_privee: None,
             moteurs: false,
             emprunt: false,
         }
@@ -369,13 +372,22 @@ fn rendre(frames: &mut Vec<Frame>) {
     }
 }
 
+// Le banc hôte ARM ne fournit que des pages cohérentes. Toute tentative
+// d'y demander CLFLUSH est une erreur, jamais une réussite simulée.
+fn nettoyer_ligne(adresse: usize) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::x86_64::_mm_clflush(adresse as *const u8);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    panic!("CLFLUSH hors x86: {adresse}");
+}
+
 pub(in crate::hardware) fn publier(f: Frame, ligne: usize) {
     if ligne != 0 {
         for off in (0..PAGE).step_by(ligne) {
             // Adresse d’une allocation noyau et instruction contrôlée par CPUID.
-            unsafe {
-                core::arch::x86_64::_mm_clflush((f.mem.base() + off) as *const u8);
-            }
+            nettoyer_ligne(f.mem.base() + off);
         }
     }
     barrier();
@@ -385,10 +397,15 @@ fn ligne_cache(ecap: u64) -> Result<usize> {
     if ecap & 1 != 0 {
         return Ok(0);
     }
-    let id = core::arch::x86_64::__cpuid(1);
-    let taille = ((id.ebx >> 8) & 255) as usize * 8;
-    exige(id.edx & (1 << 19) != 0 && taille.is_power_of_two() && taille <= PAGE)?;
-    Ok(taille)
+    #[cfg(not(target_arch = "x86_64"))]
+    return Err(Error::Denied);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let id = core::arch::x86_64::__cpuid(1);
+        let taille = ((id.ebx >> 8) & 255) as usize * 8;
+        exige(id.edx & (1 << 19) != 0 && taille.is_power_of_two() && taille <= PAGE)?;
+        Ok(taille)
+    }
 }
 
 /// Une file, une racine ou une protection héritée impose de traiter avec
@@ -701,6 +718,18 @@ pub(in crate::hardware) unsafe fn installer(
     Ok(groupe)
 }
 
+fn verifier_arbre(d: &Domaine) -> Result<()> {
+    exige(d.arbre.len().checked_mul(512) == Some(d.traductions_attendues.len()))?;
+    for (f, mots) in d
+        .arbre
+        .iter()
+        .zip(d.traductions_attendues.chunks_exact(512))
+    {
+        exige(mots.iter().enumerate().all(|(i, v)| f.mem.r64(i * 8) == *v))?;
+    }
+    Ok(())
+}
+
 impl Unite {
     fn irta(&self) -> u64 {
         self.service[2].pa | 7 | (u64::from(self.x2apic) << 11)
@@ -816,14 +845,7 @@ impl Unite {
             }
         }
         for d in self.domaines.iter().filter(|d| d.did_present) {
-            exige(d.arbre.len().checked_mul(512) == Some(d.traductions_attendues.len()))?;
-            for (f, mots) in d
-                .arbre
-                .iter()
-                .zip(d.traductions_attendues.chunks_exact(512))
-            {
-                exige(mots.iter().enumerate().all(|(i, v)| f.mem.r64(i * 8) == *v))?;
-            }
+            verifier_arbre(d)?;
         }
         Ok(())
     }
@@ -921,9 +943,7 @@ impl Unite {
                 let tete = r.r64(0x80);
                 let queue = r.r64(0x88);
                 if self.ligne != 0 {
-                    unsafe {
-                        core::arch::x86_64::_mm_clflush(statut.mem.base() as *const u8);
-                    }
+                    nettoyer_ligne(statut.mem.base());
                     barrier();
                 }
                 acquits::Lecture {
@@ -977,6 +997,7 @@ pub(crate) fn preparer(token: Token, droits: &[u8], iova: u64) -> Result<()> {
             && !u.domaines[k].quarantaine
             && u.domaines[k].token == Some(token)
             && !u.domaines[k].did_present
+            && u.domaines[k].destination_privee.is_none()
             && !droits.is_empty()
             && iova != 0
             && iova % 4096 == 0
@@ -997,7 +1018,42 @@ pub(crate) fn preparer(token: Token, droits: &[u8], iova: u64) -> Result<()> {
             n.checked_add(usize::try_from((fin >> s) - (iova >> s) + 1).ok()?)
         })
         .ok_or(Error::Geometry)?;
-    if droits
+    construire_prive(
+        u,
+        k,
+        n,
+        droits
+            .iter()
+            .enumerate()
+            .map(|(i, &d)| (iova + i as u64 * 4096, d)),
+    )?;
+    u.publier_contextes(k, true)?;
+    u.domaines[k].quarantaine = false;
+    Ok(())
+}
+
+// Sous UNITES, entrée vide, sortie encore en quarantaine. Le nettoyage
+// du cache privé ne crée aucune référence depuis la racine matérielle.
+fn construire_prive(
+    u: &mut Unite,
+    k: usize,
+    n: usize,
+    pages: impl ExactSizeIterator<Item = (u64, u8)>,
+) -> Result<()> {
+    let d = &u.domaines[k];
+    exige(
+        !d.did_present
+            && d.route.is_none()
+            && d.irq.is_none()
+            && !d.emprunt
+            && !d.moteurs
+            && d.pages.is_empty()
+            && d.feuilles.is_empty()
+            && d.arbre.is_empty()
+            && d.traductions_attendues.is_empty()
+            && pages.len() != 0,
+    )?;
+    if pages
         .len()
         .checked_add(n)
         .and_then(|v| v.checked_add(u.service.len()))
@@ -1007,11 +1063,11 @@ pub(crate) fn preparer(token: Token, droits: &[u8], iova: u64) -> Result<()> {
     }
     u.domaines[k]
         .pages
-        .try_reserve_exact(droits.len())
+        .try_reserve_exact(pages.len())
         .map_err(|_| Error::Exhausted)?;
     u.domaines[k]
         .feuilles
-        .try_reserve_exact(droits.len())
+        .try_reserve_exact(pages.len())
         .map_err(|_| Error::Exhausted)?;
     u.domaines[k]
         .arbre
@@ -1020,13 +1076,13 @@ pub(crate) fn preparer(token: Token, droits: &[u8], iova: u64) -> Result<()> {
     u.domaines[k].quarantaine = true;
     u.verifier()?;
     let construire = (|| {
-        for (i, &d) in droits.iter().enumerate() {
+        for (adresse, d) in pages {
             let f = epingler(u.largeur)?;
             u.domaines[k].pages.push(f);
             let did = u.domaines[k].did;
             u.domaines[k].feuilles.push(tables::Feuille {
                 did,
-                iova: iova + i as u64 * 4096,
+                iova: adresse,
                 cadre: f.pa,
                 droits: d,
             });
@@ -1062,15 +1118,297 @@ pub(crate) fn preparer(token: Token, droits: &[u8], iova: u64) -> Result<()> {
         Ok(())
     })();
     if let Err(e) = construire {
+        // Même sur épuisement, ne rendre que si les contextes sont restés fermés.
+        u.verifier()?;
         rendre(&mut u.domaines[k].pages);
         rendre(&mut u.domaines[k].arbre);
         u.domaines[k].feuilles.clear();
         u.domaines[k].quarantaine = false;
         return Err(e);
     }
-    u.publier_contextes(k, true)?;
-    u.domaines[k].quarantaine = false;
     Ok(())
+}
+
+// Exclusivement interne au courtier. L'état réservé occupe d.irq, jamais
+// d.route. Aucun passage à l'état publié n'est défini par cette interface.
+#[allow(dead_code)]
+pub(in crate::hardware) mod reservation {
+    use super::super::port_oem::lecture::{Mac, profil};
+    use super::super::suivi_irq::files::anneaux::Bases;
+    use super::*;
+    use novaos_vtd_multi::{Droits, Mapping, Plage, Traduction};
+
+    /// Cliché descriptif pour le contrôle de remise. Aucune adresse de
+    /// contexte ni capacité de publication. Sa validité exige revalidation.
+    pub(in crate::hardware) struct Recu {
+        token: Token,
+        cible: acquits::Cible,
+        destination: u32,
+        lot: Vec<Mapping>,
+    }
+
+    impl Recu {
+        pub(in crate::hardware) fn vue(
+            &self,
+            token: Token,
+        ) -> Result<(acquits::Cible, u32, &[Mapping])> {
+            verifier(token, self)?;
+            Ok((self.cible, self.destination, &self.lot))
+        }
+    }
+
+    // Profil privé actuel : 256 tampons de 2 Kio par sens. Une page
+    // réservée par anneau, y compris les 2048 octets inutilisés du RFD.
+    fn plan(
+        mac: Mac,
+        bases: Bases,
+        tx: u64,
+        rx: u64,
+        largeur: u8,
+        domaine: novaos_vtd_multi::Domaine,
+    ) -> Result<(Vec<Mapping>, usize)> {
+        use Droits::*;
+        let mixte = match (mac, bases.retour) {
+            (Mac::Tgp, None) => LectureEcriture,
+            (Mac::Alx, Some(r))
+                if bases.tx >> 32 == bases.rx >> 32 && r >> 32 == bases.tx >> 32 =>
+            {
+                Lecture
+            }
+            _ => return Err(Error::Geometry),
+        };
+        let tampons = 256usize
+            .checked_mul(2048)
+            .ok_or(Error::Geometry)?
+            .div_ceil(PAGE);
+        let zones = [
+            (bases.tx, 1, mixte),
+            (bases.rx, 1, mixte),
+            (
+                bases.retour.unwrap_or(0),
+                usize::from(bases.retour.is_some()),
+                Ecriture,
+            ),
+            (tx, tampons, Lecture),
+            (rx, tampons, Ecriture),
+        ];
+        let mut lot = Vec::new();
+        let mut tables = 1usize;
+        for (i, &(base, pages, droits)) in zones.iter().enumerate() {
+            if pages == 0 {
+                continue;
+            }
+            let taille = u64::try_from(pages)
+                .ok()
+                .and_then(|n| n.checked_mul(PAGE as u64))
+                .ok_or(Error::Geometry)?;
+            let fin = base.checked_add(taille - 1).ok_or(Error::Geometry)?;
+            if base == 0 || base % PAGE as u64 != 0 || fin >> largeur != 0 {
+                return Err(Error::Geometry);
+            }
+            // Les plages peuvent être discontinues et dans un ordre quelconque.
+            // Les fins des plages précédentes ont déjà été contrôlées.
+            let avant = &zones[..i];
+            if avant
+                .iter()
+                .any(|&(p, n, _)| n != 0 && p <= fin && base <= p + (n * PAGE - 1) as u64)
+            {
+                return Err(Error::Geometry);
+            }
+            for s in [21, 30, 39] {
+                for prefixe in (base >> s)..=(fin >> s) {
+                    if !avant.iter().any(|&(p, n, _)| {
+                        n != 0
+                            && (p >> s) <= prefixe
+                            && prefixe <= ((p + (n * PAGE - 1) as u64) >> s)
+                    }) {
+                        tables = tables.checked_add(1).ok_or(Error::Geometry)?;
+                    }
+                }
+            }
+            lot.try_reserve_exact(pages).map_err(|_| Error::Exhausted)?;
+            for j in 0..pages {
+                lot.push(Mapping {
+                    domaine,
+                    traduction: Traduction {
+                        iova: base + (j * PAGE) as u64,
+                        ram: Plage {
+                            debut: 0,
+                            octets: PAGE as u64,
+                        },
+                        droits,
+                    },
+                });
+            }
+        }
+        Ok((lot, tables))
+    }
+
+    fn bits(droits: Droits) -> u8 {
+        match droits {
+            Droits::Lecture => 1,
+            Droits::Ecriture => 2,
+            Droits::LectureEcriture => 3,
+        }
+    }
+
+    fn identite(u: &Unite, k: usize, token: Token, index: usize) -> Result<acquits::Cible> {
+        let d = &u.domaines[k];
+        exige(
+            u.disponible.get()
+                && !d.quarantaine
+                && !d.emprunt
+                && !d.moteurs
+                && !d.did_present
+                && d.route.is_none()
+                && d.token == Some(token)
+                && token.group == d.groupe
+                && token.group.unit == u.base
+                && token.group.group == (u32::from(u.segment) << 16 | u32::from(d.sid))
+                && d.titulaire == token.owner
+                && token.owner != 0
+                && token.incarnation != 0
+                && d.incarnation == token.incarnation
+                && token.epoch != 0
+                && d.epoque == token.epoch
+                && u.boot == token.demarrage
+                && u.boot != [0; 16]
+                && crate::boot_id::current() == Some(u.boot)
+                && d.vecteur == VECTEUR
+                && d.did != 0
+                && d.alias.as_slice() == [d.sid]
+                && d.identites.len() == 1
+                && d.identites[0].rid == d.sid,
+        )?;
+        let nic = &d.identites[0];
+        Ok(acquits::Cible {
+            boot: u.boot,
+            titulaire: d.titulaire,
+            incarnation: d.incarnation,
+            epoque: d.epoque,
+            unite: u.base,
+            segment: u.segment,
+            sid: d.sid,
+            pci: (nic.id, nic.classe_revision),
+            did: d.did,
+            index: u16::try_from(index).map_err(|_| Error::Geometry)?,
+            vecteur: d.vecteur,
+            service: u.service_qi(),
+        })
+    }
+
+    /// # Safety
+    /// L'autorité d'installation maintient sa garde sur l'unité, le
+    /// groupe et les cadres depuis leur première exposition et jusqu'au
+    /// retour certain. Ni le Token ni ce reçu ne prouvent cette garde.
+    /// Aucun appel de pilote, attente IPC ou délégation sous UNITES.
+    pub(in crate::hardware) unsafe fn reserver(
+        token: Token,
+        bases: Bases,
+        tx: u64,
+        rx: u64,
+        destination: u32,
+    ) -> Result<Recu> {
+        let mut slot = UNITES.lock();
+        if vecteur_occupe(&slot, VECTEUR) {
+            return Err(Error::Busy);
+        }
+        let (u, k) = chercher(&mut slot, token.group)?;
+        let index = index_libre(u)?;
+        let cible = identite(u, k, token, index)?;
+        let d = &u.domaines[k];
+        exige(
+            d.irq.is_none() && d.destination_privee.is_none() && destination_valide(u, destination),
+        )?;
+        let mac = profil(cible.pci.0, cible.pci.1).ok_or(Error::Denied)?;
+        let domaine = novaos_vtd_multi::Domaine {
+            unite: u.base,
+            did: d.did,
+        };
+        let (mut lot, n) = plan(mac, bases, tx, rx, u.largeur, domaine)?;
+        construire_prive(
+            u,
+            k,
+            n,
+            lot.iter()
+                .map(|m| (m.traduction.iova, bits(m.traduction.droits))),
+        )?;
+        let d = &mut u.domaines[k];
+        d.irq = Some((index, VECTEUR));
+        d.destination_privee = Some(destination);
+        for (m, f) in lot.iter_mut().zip(&d.pages) {
+            m.traduction.ram.debut = f.pa;
+        }
+        let recu = Recu {
+            token,
+            cible,
+            destination,
+            lot,
+        };
+        // Avant de quitter la section critique, relire également les
+        // structures publiées : contexte et IRTE de la réservation nuls.
+        d.quarantaine = false;
+        verifier_sous_verrou(u, k, token, &recu)?;
+        Ok(recu)
+    }
+
+    fn verifier_sous_verrou(u: &mut Unite, k: usize, token: Token, r: &Recu) -> Result<()> {
+        exige(token == r.token && u.domaines[k].token == Some(token))?;
+        let index = usize::from(r.cible.index);
+        // Une demande étrangère ne modifie rien. Pour le vrai reçu, toute
+        // divergence du registre conserve le lot, même après retour à la normale.
+        let cible = identite(u, k, token, index);
+        u.domaines[k].quarantaine = true;
+        let d = &u.domaines[k];
+        exige(
+            cible? == r.cible
+                && d.irq == Some((index, VECTEUR))
+                && d.destination_privee == Some(r.destination),
+        )?;
+        u.verifier()?;
+        let d = &u.domaines[k];
+        exige(
+            !d.arbre.is_empty()
+                && d.pages.len() == r.lot.len()
+                && d.feuilles.len() == r.lot.len()
+                && !r.lot.is_empty(),
+        )?;
+        verifier_arbre(d)?;
+        for ((m, f), p) in r.lot.iter().zip(&d.feuilles).zip(&d.pages) {
+            let t = m.traduction;
+            exige(
+                m.domaine.unite == u.base
+                    && m.domaine.did == d.did
+                    && f.did == d.did
+                    && t.ram.debut == f.cadre
+                    && f.cadre == p.pa
+                    && t.ram.octets == PAGE as u64
+                    && t.iova == f.iova
+                    && bits(t.droits) == f.droits,
+            )?;
+        }
+        u.domaines[k].quarantaine = false;
+        Ok(())
+    }
+
+    pub(in crate::hardware) fn verifier(token: Token, r: &Recu) -> Result<()> {
+        let mut slot = UNITES.lock();
+        let (u, k) = chercher(&mut slot, token.group)?;
+        verifier_sous_verrou(u, k, token, r)
+    }
+
+    // L'emprunt exclusif empêche l'annulation tant que la vue du lot sert.
+    pub(in crate::hardware) fn annuler(token: Token, r: &mut Recu) -> Result<()> {
+        let mut slot = UNITES.lock();
+        let (u, k) = chercher(&mut slot, token.group)?;
+        verifier_sous_verrou(u, k, token, r)?;
+        let d = &mut u.domaines[k];
+        liberer_pages(d);
+        d.irq = None;
+        d.destination_privee = None;
+        d.token = None;
+        Ok(())
+    }
 }
 
 /// Retrait d'une seule feuille d'un groupe fermé. Le reste de la hiérarchie
@@ -1156,6 +1494,25 @@ pub(crate) fn retirer_ferme(token: Token) -> Result<()> {
     Ok(())
 }
 
+fn vecteur_occupe(slot: &[Unite], vecteur: u8) -> bool {
+    slot.iter().any(|u| {
+        u.domaines
+            .iter()
+            .any(|d| d.irq.is_some_and(|(_, v)| v == vecteur))
+    })
+}
+
+fn index_libre(u: &Unite) -> Result<usize> {
+    (PREMIERE_IRTE..256)
+        .chain(0..PREMIERE_IRTE)
+        .find(|&i| u.domaines.iter().all(|d| d.irq.is_none_or(|(j, _)| i != j)))
+        .ok_or(Error::Exhausted)
+}
+
+fn destination_valide(u: &Unite, d: u32) -> bool {
+    d != u32::MAX && (u.x2apic || d < 255)
+}
+
 /// L'index est propre au domaine, le vecteur à la classe de service. L'appelant
 /// maintient MSI et MSI-X masqués pendant la publication ou la suppression.
 pub(in crate::hardware) fn router(
@@ -1164,13 +1521,7 @@ pub(in crate::hardware) fn router(
     destination: Option<u32>,
 ) -> Result<usize> {
     let mut slot = UNITES.lock();
-    if destination.is_some()
-        && slot.iter().any(|u| {
-            u.domaines
-                .iter()
-                .any(|d| d.irq.is_some_and(|(_, v)| v == vecteur))
-        })
-    {
+    if destination.is_some() && vecteur_occupe(&slot, vecteur) {
         return Err(Error::Busy);
     }
     let (u, k) = chercher(&mut slot, token.group)?;
@@ -1183,15 +1534,12 @@ pub(in crate::hardware) fn router(
             && vecteur == u.domaines[k].vecteur
             && (destination.is_none() || u.domaines[k].irq.is_none())
             && u.domaines[k].route.is_none() == destination.is_some()
-            && destination.is_none_or(|d| d != u32::MAX && (u.x2apic || d < 255)),
+            && destination.is_none_or(|d| destination_valide(u, d)),
     )?;
     u.domaines[k].quarantaine = true;
     u.verifier()?;
     if destination.is_some() {
-        let index = (PREMIERE_IRTE..256)
-            .chain(0..PREMIERE_IRTE)
-            .find(|&i| u.domaines.iter().all(|d| d.irq.is_none_or(|(j, _)| i != j)))
-            .ok_or(Error::Exhausted)?;
+        let index = index_libre(u)?;
         u.domaines[k].irq = Some((index, vecteur));
     }
     let (index, v) = u.domaines[k].irq.ok_or(Error::Denied)?;
