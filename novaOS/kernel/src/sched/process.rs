@@ -521,6 +521,12 @@ impl Child {
     fn join(self) -> Outcome {
         loop {
             if let Some(outcome) = self.try_result() {
+                // Le superviseur retrouve le reçu par sa référence forte.
+                // Ne jamais prendre UNITES dans le retrait sous la garde.
+                #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+                {
+                    let _ = ipc::depot_prive::solder_oem(&self);
+                }
                 return outcome;
             }
             sleep(1);

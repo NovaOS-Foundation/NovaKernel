@@ -406,6 +406,10 @@ impl Domain {
         let value = match id {
             IPC_DUP => self.derive(p, a, p, b)?,
             IPC_CLOSE => {
+                #[cfg(any(all(target_os = "none", target_arch = "x86_64"), feature = "ethernet-net4-ram"))]
+                if let Some(titre) = self.titre_prive(p, a) {
+                    self.clore_prive(SignalPrive::Fermeture(titre));
+                }
                 self.close(n);
                 0
             }

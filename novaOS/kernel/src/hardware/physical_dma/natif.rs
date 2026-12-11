@@ -1129,6 +1129,8 @@ fn construire_prive(
     Ok(())
 }
 
+pub(crate) use reservation::Recu as RecuPrive;
+
 // Exclusivement interne au courtier. L'état réservé occupe d.irq, jamais
 // d.route. Aucun passage à l'état publié n'est défini par cette interface.
 #[allow(dead_code)]
@@ -1140,7 +1142,7 @@ pub(in crate::hardware) mod reservation {
 
     /// Cliché descriptif pour le contrôle de remise. Aucune adresse de
     /// contexte ni capacité de publication. Sa validité exige revalidation.
-    pub(in crate::hardware) struct Recu {
+    pub(crate) struct Recu {
         token: Token,
         cible: acquits::Cible,
         destination: u32,
@@ -1148,6 +1150,16 @@ pub(in crate::hardware) mod reservation {
     }
 
     impl Recu {
+        // Ces deux opérations ne révèlent aucune adresse et ne permettent
+        // aucune construction. Le superviseur fournit le PID issu du noyau.
+        pub(crate) fn confirme(&self, numero: u64) -> bool {
+            numero == self.token.owner && verifier(self.token, self).is_ok()
+        }
+
+        pub(crate) fn annuler_pour(&mut self, numero: u64) -> bool {
+            numero == self.token.owner && annuler(self.token, self).is_ok()
+        }
+
         pub(in crate::hardware) fn vue(
             &self,
             token: Token,

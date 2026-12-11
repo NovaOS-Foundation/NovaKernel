@@ -202,7 +202,212 @@ const _: () = assert!(
 #[cfg(feature = "ethernet-net3-ram")]
 const RESTES: usize = if cfg!(feature = "ethernet-net4-ram") { 5 } else { 4 };
 
+#[cfg(any(all(target_os = "none", target_arch = "x86_64"), feature = "ethernet-net4-ram"))]
+#[allow(dead_code)]
+pub(super) mod depot_prive {
+    use super::*;
+    // Un dossier par réservation. Le numéro de processus ne se répète pas au
+    // recyclage du slot. La référence du noeud contient sa propre génération.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) struct Titulaire {
+        pub(super) pid: Pid,
+        cle: u64,
+        noeud: Reference,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum FinPrivee {
+        Demande,
+        Sortie,
+        Revocation,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum EtatPrive {
+        Ouvert,
+        Attente(FinPrivee),
+        Controle,
+        Conserve,
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) enum SignalPrive {
+        Fermeture(Titulaire),
+        Mort(Pid),
+        Retrait(Reference),
+    }
+
+    pub(super) struct Depot<R> {
+        titre: Titulaire,
+        pub(super) etat: EtatPrive,
+        recu: Option<R>,
+    }
+
+    impl<R> Depot<R> {
+        pub(super) fn nouveau(titre: Titulaire, recu: R) -> Self {
+            Self {
+                titre,
+                etat: EtatPrive::Ouvert,
+                recu: Some(recu),
+            }
+        }
+        pub(super) fn courant(&self, titre: Titulaire) -> Option<&R> {
+            (self.titre == titre && self.etat == EtatPrive::Ouvert).then_some(())?;
+            self.recu.as_ref()
+        }
+        // Première cause irréversible. L'invalidation du noeud qui suit une
+        // sortie ou un IPC_CLOSE ne remplace jamais le motif initial.
+        fn fermer(&mut self, fin: FinPrivee) {
+            if self.etat == EtatPrive::Ouvert {
+                self.etat = EtatPrive::Attente(fin);
+            }
+        }
+        fn demande(&mut self, titre: Titulaire) -> bool {
+            if self.courant(titre).is_none() {
+                return false;
+            }
+            self.fermer(FinPrivee::Demande);
+            true
+        }
+        fn sortie(&mut self, pid: Pid) {
+            if self.titre.pid == pid {
+                self.fermer(FinPrivee::Sortie);
+            }
+        }
+        fn retrait(&mut self, id: Reference) {
+            if self.titre.noeud == id {
+                self.fermer(FinPrivee::Revocation);
+            }
+        }
+        pub(super) fn signal(&mut self, signal: SignalPrive) {
+            match signal {
+                SignalPrive::Fermeture(t) => {
+                    self.demande(t);
+                }
+                SignalPrive::Mort(p) => self.sortie(p),
+                SignalPrive::Retrait(n) => self.retrait(n),
+            }
+        }
+        pub(super) fn reprendre(&mut self) -> Option<(FinPrivee, R)> {
+            let EtatPrive::Attente(fin) = self.etat else {
+                return None;
+            };
+            let recu = self.recu.take()?;
+            self.etat = EtatPrive::Controle;
+            Some((fin, recu))
+        }
+        pub(super) fn conserver(&mut self, recu: R) {
+            assert!(self.etat == EtatPrive::Controle && self.recu.is_none());
+            self.etat = EtatPrive::Conserve;
+            self.recu = Some(recu);
+        }
+    }
+
+    // Le titulaire vient de la table des capacités du noyau. Aucun mot du
+    // message utilisateur ne fournit un numéro de processus ou de noeud.
+    impl Domain {
+        pub(super) fn titre_prive(&self, pid: Pid, cle: u64) -> Option<Titulaire> {
+            let n = self.lookup(pid, cle, SEND).ok()?;
+            if !self.ends.has(n.endpoint.slot()) {
+                return None;
+            }
+            let ep = self.ends.get(n.endpoint.slot());
+            (n.rights == SEND
+                && !n.reserved
+                && ep.id == n.endpoint
+                && ep.root == n.id
+                && ep.owner == pid.number)
+                .then_some(Titulaire {
+                    pid,
+                    cle,
+                    noeud: n.id,
+                })
+        }
+
+        pub(super) fn clore_prive(&mut self, signal: SignalPrive) {
+            #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+            if let Some(d) = &mut self.oem {
+                d.signal(signal);
+            }
+            #[cfg(feature = "ethernet-net4-ram")]
+            if let Some(b) = &mut self.bail {
+                b.signal_prive(signal);
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    pub(super) use crate::hardware::physical_dma::natif::RecuPrive;
+
+    // Seul le superviseur noyau qui détient l'enfant et le reçu non clonable
+    // peut les associer. En cas de refus, la responsabilité lui reste entière.
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    #[allow(dead_code)]
+    pub(in crate::sched::process) fn confier_oem(
+        enfant: &Child,
+        cle: u64,
+        recu: RecuPrive,
+    ) -> core::result::Result<(), RecuPrive> {
+        let pid = enfant.0;
+        if !recu.confirme(pid.number) {
+            return Err(recu);
+        }
+        with(|s| {
+            let vivant = s
+                .processes
+                .slots
+                .get(pid.slot)
+                .and_then(Option::as_ref)
+                .is_some_and(|p| p.pid == pid && p.outcome.is_none() && p.space.is_some());
+            if vivant
+                && s.ipc.oem.is_none()
+                && let Some(titre) = s.ipc.titre_prive(pid, cle)
+            {
+                s.ipc.oem = Some(Depot::nouveau(titre, recu));
+                Ok(())
+            } else {
+                Err(recu)
+            }
+        })
+    }
+
+    // Appelé par le superviseur en contexte de thread, IRQ ouvertes. Le mutex
+    // UNITES peut dormir. Aucun emprunt de Core, aucune attente IPC sous UNITES.
+    // Même si le processus a été collecté, le domaine reste occupé jusqu'au solde.
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    pub(in crate::sched::process) fn solder_oem(enfant: &Child) -> Option<bool> {
+        let (titre, mut r) = with(|s| {
+            let d = s.ipc.oem.as_mut()?;
+            if d.titre.pid != enfant.0 {
+                return None;
+            }
+            Some((d.titre, d.reprendre()?.1))
+        })?;
+        // Même un appel atypique sous garde reste terminal. Le reçu
+        // revient alors au registre intact, sans tenter de prendre UNITES.
+        let irq = hal::interrupts::Guard::new();
+        let disponible = irq.was_enabled();
+        drop(irq);
+        let rendu = disponible && r.annuler_pour(titre.pid.number);
+        with(|s| {
+            let d = s.ipc.oem.as_mut().expect("contrôle exclusif");
+            assert!(d.titre == titre && d.etat == EtatPrive::Controle);
+            if rendu {
+                s.ipc.oem = None;
+            } else {
+                d.conserver(r);
+            }
+        });
+        Some(rendu)
+    }
+}
+#[cfg(any(all(target_os = "none", target_arch = "x86_64"), feature = "ethernet-net4-ram"))]
+use depot_prive::*;
+
 pub(crate) struct Domain {
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    // Le vecteur Ethernet exclusif ne permet qu'un reçu OEM simultané.
+    oem: Option<Depot<RecuPrive>>,
     #[cfg(all(target_arch = "x86_64", feature = "vtd-natif-q35"))]
     avis: Option<liaison_ethernet::avis::Avis>,
     #[cfg(all(target_arch = "x86_64", feature = "vtd-natif-q35"))]
@@ -240,6 +445,8 @@ impl Domain {
         Self {
             #[cfg(all(target_arch = "x86_64", feature = "vtd-natif-q35"))]
             avis: None,
+            #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+            oem: None,
             #[cfg(all(target_arch = "x86_64", feature = "vtd-natif-q35"))]
             ancien_82574: None,
             #[cfg(feature = "ethernet-bail-ram")]
@@ -389,6 +596,8 @@ impl Domain {
         *e = Entry { key, node: id };
     }
     fn unlink(&mut self, id: Reference) {
+        #[cfg(any(all(target_os = "none", target_arch = "x86_64"), feature = "ethernet-net4-ram"))]
+        self.clore_prive(SignalPrive::Retrait(id));
         let n = self.nodes.get_mut(id.slot());
         if n.holder == ABSENT {
             return;
@@ -702,6 +911,8 @@ impl Domain {
         count
     }
     pub(super) fn death(&mut self, p: Pid, now: u64) {
+        #[cfg(any(all(target_os = "none", target_arch = "x86_64"), feature = "ethernet-net4-ram"))]
+        self.clore_prive(SignalPrive::Mort(p));
         #[cfg(all(target_arch = "x86_64", feature = "vtd-natif-q35"))]
         let sortant = liaison_ethernet::avis::sortant(self, p);
         #[cfg(feature = "ethernet-bail-ram")]
