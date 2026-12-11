@@ -318,6 +318,17 @@ fn chercher(unites: &mut [Unite], groupe: Group) -> Result<(&mut Unite, usize)> 
         .iter()
         .position(|d| d.groupe == groupe)
         .ok_or(Error::Denied)?;
+    // Aucun appel historique, y compris avec l'ancien Token, ne peut
+    // reprendre une traduction OEM exposée. Seule une future procédure
+    // de drainage OEM dédiée pourra lever cette rétention.
+    let d = &u.domaines[k];
+    if d.destination_privee.is_some() && d.did_present {
+        return Err(if d.quarantaine {
+            Error::Quarantined
+        } else {
+            Error::Busy
+        });
+    }
     Ok((u, k))
 }
 
@@ -1129,16 +1140,163 @@ fn construire_prive(
     Ok(())
 }
 
-pub(crate) use reservation::Recu as RecuPrive;
+pub(crate) use reservation::{Issue, Phase, Publication, Recu as RecuPrive};
 
-// Exclusivement interne au courtier. L'état réservé occupe d.irq, jamais
-// d.route. Aucun passage à l'état publié n'est défini par cette interface.
+// La réservation seule ne confère aucun droit de publication.
 #[allow(dead_code)]
 pub(in crate::hardware) mod reservation {
     use super::super::port_oem::lecture::{Mac, profil};
     use super::super::suivi_irq::files::anneaux::Bases;
     use super::*;
     use novaos_vtd_multi::{Droits, Mapping, Plage, Traduction};
+
+    use super::super::port_oem::retrait::Autorite;
+
+    mod sceau {
+        pub trait Exclusif {}
+    }
+    #[cfg(test)]
+    pub(super) use sceau::Exclusif;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Phase {
+        Avant,
+        Contextes,
+        Route,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Issue {
+        Refus,
+        Prive,
+        Annule,
+        SoldeConcurrent,
+        Conserve(Phase),
+        Publie,
+    }
+
+    /// Aucun implémentant natif. L'emprunt exclusif de la régie et de son
+    /// lot doit épingler, jusqu'au retour, l'autorisation explicite de publier,
+    /// la liaison authentifiée du démarrage court à la remise complète et la
+    /// garde ininterrompue. Le veto de Protegee reste nécessaire et ne suffit
+    /// pas. Ni égalité de champs ni titre passif ne confèrent cette autorité.
+    ///
+    /// Sous UNITES, toutes les consultations portent sur l'état déjà épinglé
+    /// et sont bornées, sans allocation, IPC, verrou ni rappel au courtier.
+    /// Vérifier aussi l'identité de la clé et du canal, les droits et chaque
+    /// mapping dans l'ordre. Renvoyer le BAR couvert, jamais une délégation.
+    pub(crate) trait Publication<K>: sceau::Exclusif + Autorite<K> {
+        fn verifier_publication(
+            &self,
+            cle: &K,
+            lot: &Self::Lot,
+            canal: u64,
+            cible: acquits::Cible,
+            destination: u32,
+            cartes: &[Mapping],
+            phase: Phase,
+        ) -> Option<(u64, usize)>;
+    }
+
+    impl Recu {
+        /// Seul le dépôt noyau arbitre le signal de fin. La borne est une
+        /// section courte sous la garde de l'ordonnanceur, sans attente.
+        pub(crate) fn publier<K, A: Publication<K>>(
+            &mut self,
+            canal: u64,
+            cle: &K,
+            regie: &mut A,
+            lot: &mut A::Lot,
+            mut borne: impl FnMut(Phase) -> bool,
+        ) -> Issue {
+            use Phase::*;
+            // Prélever hors UNITES la vue épinglée des alias (potentiellement
+            // allouée). Le profil de réservation n'accepte qu'un seul RID.
+            let Some(alias) = regie.alias(cle, lot) else {
+                return Issue::Prive;
+            };
+            if alias.as_ref() != [self.cible.sid] {
+                return Issue::Prive;
+            }
+            let mut slot = UNITES.lock();
+            let c = self.cible;
+            let index = usize::from(c.index);
+            let mut vecteurs = slot
+                .iter()
+                .flat_map(|u| &u.domaines)
+                .filter(|d| d.irq.is_some_and(|(_, v)| v == VECTEUR));
+            let seul = vecteurs.next().is_some() && vecteurs.next().is_none();
+            let Ok((u, k)) = chercher(&mut slot, self.token.group) else {
+                return Issue::Conserve(Avant);
+            };
+            if verifier_sous_verrou(u, k, self.token, self).is_err() {
+                return Issue::Conserve(Avant);
+            }
+            if !seul
+                || index >= 256
+                || !destination_valide(u, self.destination)
+                || u.domaines
+                    .iter()
+                    .enumerate()
+                    .any(|(i, d)| i != k && d.irq.is_some_and(|(j, _)| j == index))
+            {
+                u.domaines[k].quarantaine = true;
+                return Issue::Conserve(Avant);
+            }
+            let mut initial = None;
+            let mut accord = |phase| {
+                let bar = regie.verifier_publication(
+                    cle,
+                    lot,
+                    canal,
+                    c,
+                    self.destination,
+                    &self.lot,
+                    phase,
+                )?;
+                if bar.0 == 0
+                    || bar.1 == 0
+                    || bar.0.checked_add(u64::try_from(bar.1).ok()?).is_none()
+                    || *initial.get_or_insert(bar) != bar
+                    || regie.cible(cle, lot)? != c
+                    || !regie.irq().disponible_pour_prise()
+                {
+                    return None;
+                }
+                regie.garde(cle, lot, c.pci, bar)
+            };
+            if accord(Avant).is_none() {
+                return Issue::Prive;
+            }
+            // Relecture sous le même verrou avant la décision irréversible.
+            if verifier_sous_verrou(u, k, self.token, self).is_err() {
+                return Issue::Conserve(Avant);
+            }
+            if !borne(Avant) {
+                return Issue::Prive;
+            }
+            // Même un échec au premier mot reste une exposition possible.
+            u.domaines[k].quarantaine = true;
+            if u.publier_contextes(k, true).is_err()
+                || accord(Contextes).is_none()
+                || u.verifier().is_err()
+                || !borne(Contextes)
+            {
+                return Issue::Conserve(Contextes);
+            }
+            if publier_route(u, k, Some(self.destination)).is_err()
+                || accord(Route).is_none()
+                || u.verifier().is_err()
+                || !borne(Route)
+            {
+                return Issue::Conserve(Route);
+            }
+            // Le marqueur OEM reste attaché au domaine, même publié. Aucun
+            // consommateur historique ne peut emprunter ses pages ou sa route.
+            u.domaines[k].quarantaine = false;
+            Issue::Publie
+        }
+    }
 
     /// Cliché descriptif pour le contrôle de remise. Aucune adresse de
     /// contexte ni capacité de publication. Sa validité exige revalidation.

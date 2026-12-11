@@ -225,6 +225,12 @@ pub(super) mod depot_prive {
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub(super) enum EtatPrive {
         Ouvert,
+        #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+        Verification,
+        #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+        Exposition,
+        #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+        Publie,
         Attente(FinPrivee),
         Controle,
         Conserve,
@@ -258,16 +264,20 @@ pub(super) mod depot_prive {
         // Première cause irréversible. L'invalidation du noeud qui suit une
         // sortie ou un IPC_CLOSE ne remplace jamais le motif initial.
         fn fermer(&mut self, fin: FinPrivee) {
-            if self.etat == EtatPrive::Ouvert {
-                self.etat = EtatPrive::Attente(fin);
-            }
+            use EtatPrive::*;
+            self.etat = match self.etat {
+                Ouvert => Attente(fin),
+                #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+                Verification => Attente(fin),
+                #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+                Exposition | Publie => Conserve,
+                e => e,
+            };
         }
-        fn demande(&mut self, titre: Titulaire) -> bool {
-            if self.courant(titre).is_none() {
-                return false;
+        fn demande(&mut self, titre: Titulaire) {
+            if self.titre == titre {
+                self.fermer(FinPrivee::Demande);
             }
-            self.fermer(FinPrivee::Demande);
-            true
         }
         fn sortie(&mut self, pid: Pid) {
             if self.titre.pid == pid {
@@ -337,7 +347,7 @@ pub(super) mod depot_prive {
     }
 
     #[cfg(all(target_os = "none", target_arch = "x86_64"))]
-    pub(super) use crate::hardware::physical_dma::natif::RecuPrive;
+    pub(super) use crate::hardware::physical_dma::natif::{Issue, Phase, Publication, RecuPrive};
 
     // Seul le superviseur noyau qui détient l'enfant et le reçu non clonable
     // peut les associer. En cas de refus, la responsabilité lui reste entière.
@@ -369,6 +379,89 @@ pub(super) mod depot_prive {
                 Err(recu)
             }
         })
+    }
+
+    // Le superviseur possède les deux emprunts pendant toute la transition.
+    // Contrôle court sous la garde, relâchée AVANT de prendre UNITES.
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    #[allow(dead_code)]
+    pub(in crate::sched::process) fn publier_oem<K, A: Publication<K>>(
+        enfant: &Child,
+        canal: u64,
+        cle: &K,
+        autorite: Option<(&mut A, &mut A::Lot)>,
+    ) -> Issue {
+        use EtatPrive::*;
+        let Some((regie, lot)) = autorite else {
+            return Issue::Refus;
+        };
+        let irq = hal::interrupts::Guard::new();
+        let disponible = irq.was_enabled();
+        drop(irq);
+        if !disponible {
+            return Issue::Refus;
+        }
+        let pid = enfant.0;
+        let retenu = with(|s| {
+            let t = s.ipc.titre_prive(pid, canal)?;
+            let d = s.ipc.oem.as_mut()?;
+            d.courant(t)?;
+            let recu = d.recu.take()?;
+            d.etat = Verification;
+            Some((t, recu))
+        });
+        let Some((t, mut recu)) = retenu else {
+            return Issue::Refus;
+        };
+        let issue = recu.publier(canal, cle, regie, lot, |phase| {
+            // UNITES -> garde très brève. Ni allocation ni attente.
+            with(|s| {
+                let valide = s.ipc.titre_prive(pid, canal) == Some(t)
+                    && s.processes
+                        .slots
+                        .get(pid.slot)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|p| p.pid == pid && p.outcome.is_none() && p.space.is_some());
+                let d = s.ipc.oem.as_mut().expect("dépôt épinglé");
+                assert!(d.titre == t && d.recu.is_none());
+                if !valide {
+                    d.fermer(FinPrivee::Revocation);
+                }
+                match (phase, d.etat) {
+                    (Phase::Avant, Verification) => {
+                        // Point de sérialisation contre fermeture, révocation et mort.
+                        d.etat = Exposition;
+                        true
+                    }
+                    (Phase::Contextes | Phase::Route, Exposition) => true,
+                    _ => false,
+                }
+            })
+        });
+        // Le superviseur peut avoir déjà tenté le solde pendant l'emprunt.
+        // Reprendre alors son travail uniquement si aucune exposition n'a eu lieu.
+        let (issue, terminer) = with(|s| {
+            let d = s.ipc.oem.as_mut().expect("dépôt épinglé");
+            assert!(d.titre == t && d.recu.is_none());
+            d.recu = Some(recu);
+            match (issue, d.etat) {
+                (Issue::Prive, Verification) => d.etat = Ouvert,
+                (Issue::Prive, Attente(_)) => return (issue, true),
+                (Issue::Publie, Exposition) => d.etat = Publie,
+                (Issue::Publie, Conserve) => return (Issue::Conserve(Phase::Route), false),
+                (Issue::Conserve(_), _) => d.etat = Conserve,
+                _ => unreachable!("transition de publication"),
+            }
+            (issue, false)
+        });
+        if terminer {
+            return match solder_oem(enfant) {
+                Some(true) => Issue::Annule,
+                Some(false) => Issue::Conserve(Phase::Avant),
+                None => Issue::SoldeConcurrent,
+            };
+        }
+        issue
     }
 
     // Appelé par le superviseur en contexte de thread, IRQ ouvertes. Le mutex
