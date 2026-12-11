@@ -1222,6 +1222,31 @@ pub(in crate::hardware) mod reservation {
         fn observation_charge_disponible(&self, cible: acquits::Cible) -> Option<()>;
     }
 
+    /// Sous les mêmes emprunts depuis la publication. Le fournisseur doit
+    /// garantir explicitement le droit de retrait, la provenance, la maîtrise
+    /// continue des agents et l'absence historique de BME, moteurs, trafic et
+    /// prêts. Vérifier l'image ALX réellement chargée, puis la neutralisation
+    /// des pointeurs dès Drainage et jusqu'au rendu. Après RetourPort, seules
+    /// les preuves épinglées sont consultables, sans reprise de la MAC/du PHY.
+    /// Les contraintes de verrouillage de Publication s'appliquent partout.
+    pub(crate) trait FinProgrammee<'p, K>: ProgrammationAnneaux<K> {
+        // Transfert par valeur. La régie reste occupée et le port n'est
+        // plus un sous-objet de la régie pendant tout le prêt. L'emprunt
+        // 'p est celui des titres PCI immuables, sans emprunt de Self.
+        fn extraire_port(&mut self) -> Option<Port<'p, K>>;
+        // Ranger l'objet même sur refus. Ni réouverture, ni rendu des
+        // ressources. Aucun droit d'accès au périphérique à cette borne.
+        fn ranger_port(&mut self, port: Port<'p, K>) -> Option<()>;
+        fn verifier_fin_programmee(
+            &self,
+            cle: &K,
+            lot: &Self::Lot,
+            vue: &VuePubliee<'_>,
+            plan: &PlanAnneaux,
+            borne: BorneRetrait,
+        ) -> Option<()>;
+    }
+
     pub(crate) struct Programme<K, A: Publication<K>> {
         origine: acquits::Cible,
         mots: PlanAnneaux,
@@ -1230,12 +1255,13 @@ pub(in crate::hardware) mod reservation {
             &mut Unite,
             usize,
             &K,
-            &A,
+            &mut A,
             &A::Lot,
+            A::Alias,
             &VuePubliee<'_>,
             &Self,
             &mut dyn FnMut(Phase) -> bool,
-        ) -> Option<()>,
+        ) -> Option<Issue>,
     }
 
     impl<K: Eq, A: ProgrammationAnneaux<K>> Cycle<K, A> {
@@ -1244,6 +1270,16 @@ pub(in crate::hardware) mod reservation {
                 origine,
                 mots,
                 executer: programmer_lot::<K, A>,
+            })
+        }
+    }
+
+    impl<'p, K: Eq, A: FinProgrammee<'p, K>> Cycle<K, A> {
+        pub(crate) fn anneaux_et_retrait(origine: acquits::Cible, mots: PlanAnneaux) -> Self {
+            Self::Anneaux(Programme {
+                origine,
+                mots,
+                executer: programmer_et_retirer::<K, A>,
             })
         }
     }
@@ -1301,7 +1337,61 @@ pub(in crate::hardware) mod reservation {
         }
     }
 
-    fn programmer_lot<K: Eq, A: ProgrammationAnneaux<K>>(
+    fn verifier_programme<K: Eq, A: ProgrammationAnneaux<K>>(
+        recu: &Recu,
+        file: &FileRetrait<'_>,
+        cle: &K,
+        r: &A,
+        lot: &A::Lot,
+        vue: &VuePubliee<'_>,
+        plan: &PlanAnneaux,
+        bases: Bases,
+        b: BorneProgrammation,
+        port: Option<&Port<'_, K>>,
+        borne: &mut dyn FnMut(Phase) -> bool,
+    ) -> Option<()> {
+        use BorneProgrammation::*;
+        use acquits::File;
+        let c = vue.cible;
+        let k = file.k;
+        let mac = profil(c.pci.0, c.pci.1)?;
+        borne(Phase::Programmation(b)).then_some(())?;
+        let d = &file.u.domaines[k];
+        let v = file.vue()?;
+        if !v.present
+            || v.cible != c
+            || v.alias != [c.sid]
+            || v.destination != Some(vue.destination)
+            || d.destination_privee != Some(vue.destination)
+            || d.moteurs
+            || d.emprunt
+            || crate::boot_id::current() != Some(c.boot)
+            || r.cible(cle, lot)? != c
+        {
+            return None;
+        }
+        verifier_pages(file.u.base, d, recu).ok()?;
+        file.u.verifier().ok()?;
+        r.garde(cle, lot, c.pci, vue.bar)?;
+        r.verifier_prise(cle, lot, vue)?;
+        r.verifier_programmation(cle, lot, vue, plan, b)?;
+        if mac == Mac::Alx {
+            r.observation_charge_disponible(c)?;
+        }
+        if let Some(port) = port {
+            port.pages_anneaux(cle, c.pci, vue.bar, |bus, va| r.page_active(bus, va))?;
+            port.detenu_au_repos()?;
+        }
+        let suivi = r.irq();
+        let valide = if matches!(b, Plan | Prise) {
+            suivi.disponible_pour_prise()
+        } else {
+            suivi.ouvert() && suivi.nombre() == 0
+        };
+        (valide && r.bases(c)? == bases && borne(Phase::Programmation(b))).then_some(())
+    }
+
+    fn valider_plan<K: Eq, A: ProgrammationAnneaux<K>>(
         recu: &Recu,
         u: &mut Unite,
         k: usize,
@@ -1312,8 +1402,6 @@ pub(in crate::hardware) mod reservation {
         demande: &Programme<K, A>,
         borne: &mut dyn FnMut(Phase) -> bool,
     ) -> Option<()> {
-        use BorneProgrammation::*;
-        use acquits::File;
         let c = vue.cible;
         (demande.origine == c).then_some(())?;
         let mac = profil(c.pci.0, c.pci.1)?;
@@ -1333,79 +1421,269 @@ pub(in crate::hardware) mod reservation {
             k,
             token: recu.token,
         };
-        let mut controle = |b, port: Option<&Port<'_, K>>| {
-            borne(Phase::Programmation(b)).then_some(())?;
-            let d = &file.u.domaines[k];
-            let v = file.vue()?;
-            if !v.present
-                || v.cible != c
-                || v.alias != [c.sid]
-                || v.destination != Some(vue.destination)
-                || d.destination_privee != Some(vue.destination)
-                || d.moteurs
-                || d.emprunt
-                || crate::boot_id::current() != Some(c.boot)
-                || r.cible(cle, lot)? != c
-            {
-                return None;
-            }
-            verifier_pages(file.u.base, d, recu).ok()?;
-            file.u.verifier().ok()?;
-            r.garde(cle, lot, c.pci, vue.bar)?;
-            r.verifier_prise(cle, lot, vue)?;
-            r.verifier_programmation(cle, lot, vue, &plan, b)?;
-            if mac == Mac::Alx {
-                r.observation_charge_disponible(c)?;
-            }
-            if let Some(port) = port {
-                port.pages_anneaux(cle, c.pci, vue.bar, |bus, va| r.page_active(bus, va))?;
-                port.detenu_au_repos()?;
-            }
-            let suivi = r.irq();
-            let valide = if matches!(b, Plan | Prise) {
-                suivi.disponible_pour_prise()
-            } else {
-                suivi.ouvert() && suivi.nombre() == 0
-            };
-            (valide && r.bases(c)? == bases && borne(Phase::Programmation(b))).then_some(())
+        verifier_programme(
+            recu,
+            &file,
+            cle,
+            r,
+            lot,
+            vue,
+            &plan,
+            bases,
+            BorneProgrammation::Plan,
+            None,
+            borne,
+        )
+    }
+
+    fn programmer_sur_port<K: Eq, A: ProgrammationAnneaux<K>>(
+        recu: &Recu,
+        u: &mut Unite,
+        k: usize,
+        cle: &K,
+        r: &A,
+        port: &mut Port<'_, K>,
+        lot: &A::Lot,
+        vue: &VuePubliee<'_>,
+        demande: &Programme<K, A>,
+        borne: &mut dyn FnMut(Phase) -> bool,
+    ) -> Option<()> {
+        use BorneProgrammation::*;
+        let c = vue.cible;
+        let mac = profil(c.pci.0, c.pci.1)?;
+        let famille = match mac {
+            Mac::Tgp => anneaux::Mac::Tgp,
+            Mac::Alx => anneaux::Mac::Alx,
         };
-        controle(Plan, None)?;
+        let plan = demande.mots;
+        let bases = bases_publiees(mac, vue.cartes)?;
+        let file = FileRetrait {
+            u,
+            k,
+            token: recu.token,
+        };
+        let mut controle = |b, port: Option<&Port<'_, K>>| {
+            verifier_programme(recu, &file, cle, r, lot, vue, &plan, bases, b, port, borne)
+        };
+        port.pages_anneaux(cle, c.pci, vue.bar, |bus, va| r.page_active(bus, va))?;
+        controle(Prise, None)?;
+        port.prendre_sous_garde(cle, &mut || controle(Prise, None))?;
+        r.irq().ouvrir_pour_prise().then_some(())?;
+        controle(Detention, Some(port))?;
+        let mut indice = 0u8;
+        let canal = CanalEpingle(r, c, bases);
+        anneaux::programmer(famille, c, vue.bar.1, &canal, plan, || {
+            indice = indice.checked_add(1)?;
+            controle(Acces(indice), Some(port))
+        })?;
+        controle(Fin, Some(port))?;
+        Some(())
+    }
+
+    fn retour<K: Eq, A: ProgrammationAnneaux<K>>(
+        recu: &Recu,
+        u: &mut Unite,
+        k: usize,
+        cle: &K,
+        r: &A,
+        lot: &A::Lot,
+        vue: &VuePubliee<'_>,
+        demande: &Programme<K, A>,
+        borne: &mut dyn FnMut(Phase) -> bool,
+    ) -> Option<()> {
+        let c = vue.cible;
+        let bases = bases_publiees(profil(c.pci.0, c.pci.1)?, vue.cartes)?;
+        verifier_programme(
+            recu,
+            &FileRetrait {
+                u,
+                k,
+                token: recu.token,
+            },
+            cle,
+            r,
+            lot,
+            vue,
+            &demande.mots,
+            bases,
+            BorneProgrammation::Retour,
+            None,
+            borne,
+        )
+    }
+
+    fn programmer_lot<K: Eq, A: ProgrammationAnneaux<K>>(
+        recu: &Recu,
+        u: &mut Unite,
+        k: usize,
+        cle: &K,
+        r: &mut A,
+        lot: &A::Lot,
+        _alias: A::Alias,
+        vue: &VuePubliee<'_>,
+        demande: &Programme<K, A>,
+        borne: &mut dyn FnMut(Phase) -> bool,
+    ) -> Option<Issue> {
+        valider_plan(recu, u, k, cle, r, lot, vue, demande, borne)?;
         let mut termine = false;
         r.avec_port(|port| {
-            port.pages_anneaux(cle, c.pci, vue.bar, |bus, va| r.page_active(bus, va))?;
-            controle(Prise, None)?;
-            port.prendre_sous_garde(cle, &mut || controle(Prise, None))?;
-            r.irq().ouvrir_pour_prise().then_some(())?;
-            controle(Detention, Some(port))?;
-            let mut indice = 0u8;
-            let canal = CanalEpingle(r, c, bases);
-            anneaux::programmer(famille, c, vue.bar.1, &canal, plan, || {
-                indice = indice.checked_add(1)?;
-                controle(Acces(indice), Some(port))
-            })?;
-            controle(Fin, Some(port))?;
+            programmer_sur_port(recu, u, k, cle, r, port, lot, vue, demande, borne)?;
             termine = true;
             Some(())
         })?;
         termine.then_some(())?;
-        controle(Retour, None)
+        retour(recu, u, k, cle, r, lot, vue, demande, borne)?;
+        Some(Issue::Programme)
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum BorneRetrait {
-        Entree,
-        Revocation,
-        Masque,
-        Drainage,
-        PurgeAvant,
-        Iec,
-        PurgeApres,
-        DmaAvant,
-        DmaApres,
-        Sources,
-        Prets,
-        Rendre,
+    fn programmer_et_retirer<'p, K: Eq, A: FinProgrammee<'p, K>>(
+        recu: &Recu,
+        u: &mut Unite,
+        k: usize,
+        cle: &K,
+        r: &mut A,
+        lot: &A::Lot,
+        alias: A::Alias,
+        vue: &VuePubliee<'_>,
+        demande: &Programme<K, A>,
+        borne: &mut dyn FnMut(Phase) -> bool,
+    ) -> Option<Issue> {
+        use super::super::port_oem::retrait;
+        use BorneRetrait::*;
+        use acquits::File;
+        valider_plan(recu, u, k, cle, r, lot, vue, demande, borne)?;
+        let c = vue.cible;
+        let mut port = r.extraire_port()?;
+        let resultat = (|| {
+            programmer_sur_port(recu, u, k, cle, r, &mut port, lot, vue, demande, borne)?;
+            retour(recu, u, k, cle, r, lot, vue, demande, borne)?;
+            let file = FileRetrait {
+                u,
+                k,
+                token: recu.token,
+            };
+            let v = file.vue()?;
+            let route = (vue.destination, v.sequence);
+            let chemin = ProgrammeSousGarde {
+                file,
+                recu,
+                controle: |r: &A, b| {
+                    borne(Phase::Retrait(b)).then_some(())?;
+                    verifier_fin(cle, r, lot, vue, &demande.mots, b)?;
+                    borne(Phase::Retrait(b)).then_some(())
+                },
+            };
+            retrait::terminer(
+                &mut port,
+                cle,
+                r,
+                lot,
+                c,
+                alias,
+                Some(route),
+                false,
+                chemin,
+                // Aucun moteur à refermer. Vérifier la cible et le gel
+                // avant le premier ordre de la séquence de repos.
+                |_, regie, cle, lot, cible| {
+                    let suivi = regie.irq();
+                    (regie.cible(cle, lot)? == cible
+                        && !suivi.ouvert()
+                        && !suivi.incident()
+                        && suivi.nombre() == 0)
+                        .then_some(())
+                },
+            )?;
+            Some(())
+        })();
+        r.ranger_port(port)?;
+        resultat?;
+        verifier_fin(cle, r, lot, vue, &demande.mots, Rendre)?;
+        let file = FileRetrait {
+            u,
+            k,
+            token: recu.token,
+        };
+        let v = file.vue()?;
+        let d = &file.u.domaines[k];
+        (v.cible == c
+            && v.alias == [c.sid]
+            && !v.present
+            && v.destination.is_none()
+            && !d.moteurs
+            && d.destination_privee == Some(vue.destination)
+            && !r.irq().ouvert()
+            && !r.irq().incident()
+            && r.irq().nombre() == 0)
+            .then_some(())?;
+        verifier_pages(file.u.base, d, recu).ok()?;
+        file.u.verifier().ok()?;
+        // Même index et vecteur réservés jusqu'ici. Le contrôle final
+        // sérialise la décision avec la fermeture. Aucun rappel ensuite.
+        borne(Phase::Retrait(Rendre)).then_some(Issue::Rendu)
     }
+
+    fn verifier_fin<'p, K, A: FinProgrammee<'p, K>>(
+        cle: &K,
+        r: &A,
+        lot: &A::Lot,
+        vue: &VuePubliee<'_>,
+        plan: &PlanAnneaux,
+        b: BorneRetrait,
+    ) -> Option<()> {
+        let c = vue.cible;
+        r.verifier_retrait_non_arme(
+            cle,
+            lot,
+            vue.canal,
+            c,
+            vue.destination,
+            vue.cartes,
+            vue.bar,
+            b,
+        )?;
+        r.verifier_fin_programmee(cle, lot, vue, plan, b)?;
+        r.garde(cle, lot, c.pci, vue.bar)?;
+        (r.cible(cle, lot)? == c
+            && crate::boot_id::current() == Some(c.boot)
+            && !r.irq().incident()
+            && r.irq().nombre() == 0)
+            .then_some(())
+    }
+
+    struct ProgrammeSousGarde<'a, F> {
+        file: FileRetrait<'a>,
+        recu: &'a Recu,
+        controle: F,
+    }
+    impl<K, R: Autorite<K>, F: FnMut(&R, BorneRetrait) -> Option<()>>
+        super::super::port_oem::retrait::Chemin<K, R> for ProgrammeSousGarde<'_, F>
+    {
+        fn file<'a>(&'a mut self, r: &'a mut R) -> impl acquits::File + 'a
+        where
+            K: 'a,
+        {
+            FileBornee {
+                file: &mut self.file,
+                avant_coupure: || (self.controle)(r, BorneRetrait::DmaAvant),
+            }
+        }
+        fn verifier(&mut self, r: &R, b: BorneRetrait) -> Option<()> {
+            (self.controle)(r, b)?;
+            let d = &self.file.u.domaines[self.file.k];
+            (!d.moteurs
+                && !d.emprunt
+                && d.quarantaine
+                && d.token == Some(self.recu.token)
+                && d.destination_privee == Some(self.recu.destination)
+                && d.irq == Some((usize::from(self.recu.cible.index), self.recu.cible.vecteur)))
+            .then_some(())?;
+            verifier_pages(self.file.u.base, d, self.recu).ok()?;
+            self.file.u.verifier().ok()
+        }
+    }
+
+    pub(crate) use super::super::port_oem::retrait::BorneRetrait;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Issue {
@@ -1555,7 +1833,7 @@ pub(in crate::hardware) mod reservation {
             }
             if let Cycle::Anneaux(demande) = cycle {
                 // Aucune reprise, même après une prise ou un dépôt partiel.
-                // La réservation reste bloquée en l'absence de retrait actif.
+                // Seule la variante supervisée peut conclure ici le retrait.
                 let Some(bar) = initial else {
                     return Issue::Conserve(Route);
                 };
@@ -1567,17 +1845,30 @@ pub(in crate::hardware) mod reservation {
                     bar,
                 };
                 let mut etape = Programmation(BorneProgrammation::Plan);
-                let resultat =
-                    (demande.executer)(self, u, k, cle, regie, lot, &vue, &demande, &mut |p| {
+                let resultat = (demande.executer)(
+                    self,
+                    u,
+                    k,
+                    cle,
+                    regie,
+                    lot,
+                    alias,
+                    &vue,
+                    &demande,
+                    &mut |p| {
                         etape = p;
                         borne(p)
-                    });
-                if resultat.is_none() {
-                    regie.irq().bloquer();
-                    regie.isoler(cle);
-                    return Issue::Conserve(etape);
-                }
-                return Issue::Programme;
+                    },
+                );
+                return match resultat {
+                    Some(Issue::Programme) => Issue::Programme,
+                    Some(Issue::Rendu) => self.rendre_apres_controle(u, k),
+                    _ => {
+                        regie.irq().bloquer();
+                        regie.isoler(cle);
+                        Issue::Conserve(etape)
+                    }
+                };
             }
             if let Cycle::Immediat = cycle {
                 let Some(bar) = initial else {
@@ -1603,7 +1894,7 @@ pub(in crate::hardware) mod reservation {
             self.file.vue()
         }
         fn enlever_route(&mut self) -> Option<()> {
-            None
+            self.file.enlever_route()
         }
         fn enlever_contextes(&mut self) -> Option<()> {
             (self.avant_coupure)()?;
@@ -1749,6 +2040,9 @@ pub(in crate::hardware) mod reservation {
                 r.isoler(cle);
                 return Issue::Conserve(Phase::Retrait(etape));
             }
+            self.rendre_apres_controle(u, k)
+        }
+        fn rendre_apres_controle(&self, u: &mut Unite, k: usize) -> Issue {
             let d = &mut u.domaines[k];
             liberer_pages(d);
             d.irq = None;

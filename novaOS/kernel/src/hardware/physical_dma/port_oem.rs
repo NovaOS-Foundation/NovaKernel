@@ -1062,6 +1062,7 @@ pub(crate) mod retrait {
                         a,
                         route_active.or(self.route_prise),
                         route_active.is_some(),
+                        Historique,
                         fermer,
                     )
                 })
@@ -1095,7 +1096,51 @@ pub(crate) mod retrait {
         (!r.irq().incident()).then_some(())
     }
 
-    fn terminer<K: Eq, R: Autorite<K>>(
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum BorneRetrait {
+        Entree,
+        Revocation,
+        Masque,
+        Arret(usize),
+        Repos,
+        Drainage,
+        PurgeAvant,
+        Iec,
+        PurgeApres,
+        DmaAvant,
+        DmaApres,
+        Sources,
+        Prets,
+        AvantRetour,
+        RetourPort,
+        Rendre,
+    }
+
+    // La voie historique emprunte la file à la régie. Sous UNITES, la voie
+    // programmée utilise exclusivement la file de l'unité déjà verrouillée.
+    pub(in super::super) trait Chemin<K, R: Autorite<K>> {
+        fn file<'a>(&'a mut self, r: &'a mut R) -> impl acquits::File + 'a
+        where
+            K: 'a;
+        fn verifier(&mut self, r: &R, b: BorneRetrait) -> Option<()>;
+    }
+
+    struct Historique;
+    impl<K, R: Autorite<K>> Chemin<K, R> for Historique {
+        fn file<'a>(&'a mut self, r: &'a mut R) -> impl acquits::File + 'a
+        where
+            K: 'a,
+        {
+            r.unite()
+        }
+        // Pas de droit de programmation sur ce chemin. Seules les obligations
+        // originelles de Retenue s'appliquent, sans acquittement additionnel.
+        fn verifier(&mut self, _: &R, _: BorneRetrait) -> Option<()> {
+            Some(())
+        }
+    }
+
+    pub(in super::super) fn terminer<K: Eq, R: Autorite<K>>(
         p: &mut Port<'_, K>,
         cle: &K,
         r: &mut R,
@@ -1106,10 +1151,13 @@ pub(crate) mod retrait {
         // reste contraignante jusqu'au reçu de retrait de l'IRTE.
         route_attendue: Option<(u32, u32)>,
         actif: bool,
+        mut chemin: impl Chemin<K, R>,
         fermer: impl FnOnce(&Port<'_, K>, &mut R, &K, &R::Lot, acquits::Cible) -> Option<()>,
     ) -> Option<()> {
         borne(p, r, cle, lot, cible)?;
-        let debut = acquits::admise(&r.unite(), cible, alias.as_mut())?;
+        use BorneRetrait::*;
+        chemin.verifier(r, Entree)?;
+        let debut = acquits::admise(&chemin.file(r), cible, alias.as_mut())?;
         if let Some((destination, minimum)) = route_attendue {
             (debut.0 == destination && debut.1 >= minimum).then_some(())?;
         }
@@ -1118,8 +1166,10 @@ pub(crate) mod retrait {
         }
         r.revoquer(cle)?;
         borne(p, r, cle, lot, cible)?;
+        chemin.verifier(r, Revocation)?;
         r.masquer_irq(cle)?;
         r.irq().geler().then_some(())?;
+        chemin.verifier(r, Masque)?;
         fermer(p, r, cle, lot, cible)?;
         // La première opération Arreter exige de nouveau la détention
         // fermée, y compris BME éteint et le titre de la MAC.
@@ -1129,6 +1179,7 @@ pub(crate) mod retrait {
         };
         for i in 0..nombre {
             borne(p, r, cle, lot, cible)?;
+            chemin.verifier(r, Arret(i))?;
             p.appliquer(cle, Ordre::Arreter(i), None)?;
             borne(p, r, cle, lot, cible)?;
             r.apres_ordre(cle, i)?;
@@ -1141,6 +1192,7 @@ pub(crate) mod retrait {
         } else {
             None
         };
+        chemin.verifier(r, Repos)?;
         r.drainer(cle)?;
         borne(p, r, cle, lot, cible)?;
         if let Some(avant) = repos {
@@ -1148,25 +1200,30 @@ pub(crate) mod retrait {
             (r.repos_actif(cle)?.conforme(p.mac)? == avant).then_some(())?;
             borne(p, r, cle, lot, cible)?;
         }
+        chemin.verifier(r, Drainage)?;
         r.purger_irq(cle)?;
         borne(p, r, cle, lot, cible)?;
+        chemin.verifier(r, PurgeAvant)?;
         let avant = if route_attendue.is_some() {
-            let v = acquits::admise(&r.unite(), cible, alias.as_mut())?;
+            let v = acquits::admise(&chemin.file(r), cible, alias.as_mut())?;
             (v.0 == debut.0 && v.1 >= debut.1).then_some(())?;
             Some(v)
         } else {
             None
         };
-        let irq = acquits::retirer_irq(&mut r.unite(), cible, alias)?;
+        let irq = acquits::retirer_irq(&mut chemin.file(r), cible, alias)?;
         if let Some(v) = avant {
             irq.suit(v).then_some(())?
         }
         borne(p, r, cle, lot, cible)?;
+        chemin.verifier(r, Iec)?;
         // La purge antérieure ne couvre pas la fenêtre de retrait de l'IRTE.
         r.purger_irq(cle)?;
         borne(p, r, cle, lot, cible)?;
-        let fin = acquits::retirer_dma(&mut r.unite(), cible, irq)?;
+        chemin.verifier(r, PurgeApres)?;
+        let fin = acquits::retirer_dma(&mut chemin.file(r), cible, irq)?;
         borne(p, r, cle, lot, cible)?;
+        chemin.verifier(r, DmaApres)?;
         let avant = r.corroborer(cle)?;
         let files = if actif {
             Some(r.files(cle, cible)?.pour(&cible)?)
@@ -1186,24 +1243,28 @@ pub(crate) mod retrait {
             p.repos()?;
             (r.repos_actif(cle)?.conforme(p.mac)? == debut).then_some(())?;
         }
+        chemin.verifier(r, Sources)?;
         r.irq().sceller().then_some(())?;
         borne(p, r, cle, lot, cible)?;
         r.confirme_scellement(cle, &avant)?;
         borne(p, r, cle, lot, cible)?;
         (r.corroborer(cle)? == avant).then_some(())?;
         borne(p, r, cle, lot, cible)?;
-        fin.verifier(&r.unite(), cible)?;
+        fin.verifier(&chemin.file(r), cible)?;
         verifier_files(r)?;
         r.solder_prets(cle, &avant, &fin)?;
+        chemin.verifier(r, Prets)?;
         verifier_files(r)?;
         borne(p, r, cle, lot, cible)?;
-        fin.verifier(&r.unite(), cible)?;
+        fin.verifier(&chemin.file(r), cible)?;
+        chemin.verifier(r, AvantRetour)?;
         p.appliquer(cle, Ordre::Rendre, Some([acquis, p.initial]))?;
         borne(p, r, cle, lot, cible)?;
         r.confirme_scellement(cle, &avant)?;
-        fin.verifier(&r.unite(), cible)?;
+        fin.verifier(&chemin.file(r), cible)?;
         verifier_files(r)?;
-        borne(p, r, cle, lot, cible)
+        borne(p, r, cle, lot, cible)?;
+        chemin.verifier(r, RetourPort)
     }
 }
 
