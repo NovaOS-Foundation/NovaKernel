@@ -959,6 +959,10 @@ pub(crate) mod ethernet {
         for g in 14..=19 {
             reseau(g % 2 == 0, g);
         }
+        #[cfg(all(feature = "ethernet-net3-ram", not(feature = "ethernet-net4-ram")))]
+        for g in 14..=21 {
+            reseau(g % 2 == 0, g)
+        }
         #[cfg(feature = "ethernet-net3-ram")]
         with(|s| {
             let attendus: &[u64] = if cfg!(feature = "ethernet-net4-ram") {
@@ -966,32 +970,37 @@ pub(crate) mod ethernet {
             } else {
                 &[12, 13]
             };
-            assert_eq!(s.ipc.restes.iter().flatten().count(), attendus.len());
+            assert_eq!(s.ipc.restes.iter().flatten().count(), 4);
+            #[cfg(not(feature = "ethernet-net4-ram"))]
+            for (i, b) in s.ipc.restes[2..].iter().enumerate() {
+                let b = b.as_ref().unwrap();
+                assert!(b.mort && b.phase == Phase::Incertain && b.generation == 20 + i as u64)
+            }
             for (b, &g) in s.ipc.restes.iter_mut().flatten().zip(attendus) {
                 assert!(b.mort && b.phase == Phase::Incertain && b.generation == g);
-                assert!(b.suivi.as_ref().unwrap().fin(true));
+                assert!(b.suivi.as_ref().unwrap().fin(true, false));
                 verifier_retenu(b);
             }
             if cfg!(feature = "ethernet-net4-ram") {
                 hal::log(format_args!("NET4 fin retenus=4 anciens=7 libres=1"));
             } else {
-                hal::log(format_args!("NET3 fin retenus=2 anciens=7"));
+                hal::log(format_args!("NET3 fin retenus=4 anciens=7"));
             }
             assert_eq!(s.ipc.retenus.iter().flatten().count(), 7);
         });
         #[cfg(feature = "ethernet-net4-ram")]
         {
-            for g in 20..=34 {
+            for g in 20..=46 {
                 reseau(g % 2 == 0 && g != 34, g)
             }
             with(|s| {
-                assert_eq!(s.ipc.echecs.iter().flatten().count(), 15);
-                assert_eq!(admission(&s.ipc, 35), Err(REFUSED));
+                assert_eq!(s.ipc.echecs.iter().flatten().count(), 27);
+                assert_eq!(admission(&s.ipc, 47), Err(REFUSED));
                 for b in s.ipc.restes.iter().flatten() {
                     verifier_retenu(b)
                 }
                 hal::log(format_args!(
-                    "ANX terminal reserves=15 voisins=4 plein=refuse"
+                    "ANX terminal reserves=27 voisins=4 plein=refuse"
                 ));
             });
         }
@@ -1009,10 +1018,423 @@ pub(crate) mod ethernet {
         use crate::hardware::physical_dma::files::anneaux::*;
         use core::cell::{Cell, RefCell};
 
-        // Profil RAM sérialisé : seule la case du rang engagé est matérialisée
-        // par sens. Les IOVA sont des clés du modèle, jamais des pointeurs.
-        // L'identité inclut le cadre privé contrôlé à l'admission et le canal.
+        // Une réservation possède le cadre, indépendamment de la traduction du
+        // modèle. Seul le noyau peut obtenir un alias CPU. Le sens DMA est vu
+        // depuis la carte. Les pages sont ordonnées par rôle, jamais par PFN.
+        const PAGE: usize = 4096;
+        pub(super) const MAX: usize = 259; // 3 files au plus + 2 * 256 demi-pages
+        type Traduction = (u64, usize, u8, u64); // IOVA, alias privé, droits, génération
+        pub(super) struct Carte {
+            cadre: KernelFrame,
+            traduction: Option<Traduction>,
+        }
+        type Pages = alloc::vec::Vec<Carte>;
+        pub(super) fn nombre(intel: bool) -> usize {
+            MAX - usize::from(intel)
+        }
+        fn largeur(intel: bool, i: usize) -> Option<usize> {
+            match (intel, i) {
+                (false, 1) => Some(8),
+                (_, 0 | 1) | (false, 2) => Some(16),
+                _ => None,
+            }
+        }
+        fn geometrie(intel: bool, i: usize) -> Option<(u64, u8)> {
+            let n = nombre(intel) - 256;
+            if i < n {
+                return Some((
+                    4096 * (1 + i as u64),
+                    if intel {
+                        3
+                    } else if i == 2 {
+                        2
+                    } else {
+                        1
+                    },
+                ));
+            }
+            let j = i.checked_sub(n)?;
+            (j < 256).then_some((
+                if j < 128 { 0x100000 } else { 0x200000 } + 4096 * (j % 128) as u64,
+                if j < 128 { 1 } else { 2 },
+            ))
+        }
+        impl Carte {
+            fn exacte(&self, o: Origine, i: usize) -> Option<Traduction> {
+                let (a, d) = geometrie(o.3, i)?;
+                Some((a, self.cadre.alias(), d, o.0))
+            }
+            // Alias obtenu exclusivement du KernelFrame possédé. Jamais de
+            // déréférencement de l'adresse fournie par le pilote ou par la carte.
+            fn lire(&self) -> &[u8; PAGE] {
+                unsafe { &*(self.cadre.alias() as *const [u8; PAGE]) }
+            }
+            fn ecrire(&mut self) -> &mut [u8; PAGE] {
+                unsafe { &mut *(self.cadre.alias() as *mut [u8; PAGE]) }
+            }
+            fn vierge(&self) -> bool {
+                self.lire().chunks_exact(64).all(|x| x == [0; 64])
+            }
+        }
+        pub(super) fn registre() -> Pages {
+            let mut p = Pages::new();
+            p.try_reserve_exact(MAX).expect("registre avant exposition");
+            assert_eq!(p.capacity(), MAX);
+            p
+        }
+        pub(super) fn reserver(
+            p: &mut Pages,
+            m: &mut crate::memory::Memory,
+            o: Origine,
+            limite: usize,
+        ) -> crate::memory::Result<()> {
+            use crate::memory::Error::Exhausted;
+            assert!(p.is_empty() && p.capacity() == MAX);
+            let avant = m.free_pages();
+            for i in 0..nombre(o.3) {
+                let prise = if i == limite {
+                    Err(Exhausted)
+                } else {
+                    m.take_kernel_frame()
+                };
+                let cadre = match prise {
+                    Ok(c) => c,
+                    Err(e) => {
+                        // Aucun dépôt, aucune carte publiée. Retour de ce seul préfixe.
+                        let n = p.len();
+                        for c in p.drain(..) {
+                            m.release_kernel_frame(c.cadre)
+                        }
+                        assert_eq!(avant, m.free_pages());
+                        hal::log(format_args!(
+                            "PAG manque g={} acquis={n} rendus={n} exposes=0",
+                            o.0
+                        ));
+                        return Err(e);
+                    }
+                };
+                let mut c = Carte {
+                    cadre,
+                    traduction: None,
+                };
+                let a = c.cadre.alias();
+                assert!(
+                    a != o.2
+                        && a % PAGE == 0
+                        && a.checked_add(PAGE).is_some()
+                        && !p.iter().any(|q| q.cadre.alias() == a)
+                );
+                c.ecrire().fill(0);
+                c.traduction = c.exacte(o, i);
+                p.push(c)
+            }
+            assert_eq!(avant, m.free_pages() + p.len() as u64);
+            // Relever les plages contiguës, y compris les ruptures et le sens.
+            let mut i = 0;
+            while i < p.len() {
+                let a = p[i].cadre.alias();
+                let delta = if p
+                    .get(i + 1)
+                    .is_some_and(|q| a.checked_sub(PAGE) == Some(q.cadre.alias()))
+                {
+                    -4096isize
+                } else {
+                    4096
+                };
+                let mut j = i + 1;
+                while j < p.len()
+                    && p[j - 1].cadre.alias().checked_add_signed(delta) == Some(p[j].cadre.alias())
+                {
+                    j += 1
+                }
+                hal::log(format_args!(
+                    "PAG cadres g={} i={i} n={} alias={a:x} pas={delta}",
+                    o.0,
+                    j - i
+                ));
+                i = j;
+            }
+            hal::log(format_args!(
+                "PAG reserve g={} intel={} canal={} prive={:x} cartes={} cpu=noyau",
+                o.0,
+                o.3,
+                o.1,
+                o.2,
+                p.len()
+            ));
+            Ok(())
+        }
+        pub(super) fn distinct(p: &Pages, c: &KernelFrame) -> bool {
+            p.iter().all(|q| q.cadre.alias() != c.alias())
+        }
+        pub(super) fn cadres(p: &Pages) -> impl Iterator<Item = &KernelFrame> {
+            p.iter().map(|q| &q.cadre)
+        }
+        impl Banque {
+            fn carte(&self, o: Origine, i: usize, d: u8) -> Option<&Carte> {
+                self.tient(o)?;
+                let c = self.pages.get(i)?;
+                // Une requête périmée a déjà été écartée. La disparition ou
+                // l'altération d'une traduction courante est irréversible.
+                let attendu = c.exacte(o, i)?;
+                if c.traduction != Some(attendu) {
+                    self.garde.set(false);
+                    return None;
+                }
+                (attendu.2 & d == d && d != 0).then_some(c)
+            }
+            // Vérifier la fin exclusive et chaque page traversée, y compris la
+            // dernière partielle. Un changement de rôle ne prolonge jamais une zone.
+            fn plage(
+                &self,
+                o: Origine,
+                zone: usize,
+                a: u64,
+                n: usize,
+                align: u64,
+                d: u8,
+            ) -> Option<(usize, usize)> {
+                if n == 0 || !align.is_power_of_two() || a % align != 0 {
+                    return None;
+                }
+                let fin = a.checked_add(u64::try_from(n).ok()?)?;
+                let (i, len) = match zone {
+                    0..=2 => (zone, 256usize.checked_mul(largeur(o.3, zone)?)?),
+                    3 | 4 => (nombre(o.3) - 256 + (zone - 3) * 128, 256 * 2048),
+                    _ => return None,
+                };
+                let base = geometrie(o.3, i)?.0;
+                if fin > base.checked_add(len as u64)? {
+                    return None;
+                }
+                let off = usize::try_from(a.checked_sub(base)?).ok()?;
+                let end = off.checked_add(n)?;
+                for j in off / PAGE..=(end - 1) / PAGE {
+                    let c = self.carte(o, i.checked_add(j)?, d)?;
+                    if c.traduction?.0 != base.checked_add((j * PAGE) as u64)? {
+                        return None;
+                    }
+                }
+                Some((i + off / PAGE, off % PAGE))
+            }
+            fn complet(&self, o: Origine) -> Option<()> {
+                if self.pages.len() != nombre(o.3) {
+                    return None;
+                }
+                for i in 0..self.pages.len() - 256 {
+                    let (a, d) = geometrie(o.3, i)?;
+                    self.plage(o, i, a, 256 * largeur(o.3, i)?, 4096, d)?;
+                }
+                for (z, a, d) in [(3, 0x100000, 1), (4, 0x200000, 2)] {
+                    let debut = match (z, self.faute) {
+                        (4, 12) => a + 1,
+                        (4, 13) => u64::MAX - 2047,
+                        _ => a,
+                    };
+                    self.plage(o, z, debut, 256 * 2048, 2048, d)?;
+                }
+                Some(())
+            }
+            fn propre(&self, o: Origine) -> bool {
+                self.complet(o).is_some() && self.pages.iter().all(Carte::vierge)
+            }
+            fn tampon(
+                &self,
+                o: Origine,
+                tx: bool,
+                rang: u64,
+                desc: &[u8; 16],
+            ) -> Option<(usize, usize)> {
+                let k = if tx && !o.3 { 8 } else { 0 };
+                let a = u64::from_le_bytes(desc[k..k + 8].try_into().ok()?);
+                let base: u64 = if tx { 0x100000 } else { 0x200000 };
+                if a != base.checked_add((rang.checked_sub(1)? % 256) * 2048)? {
+                    return None;
+                }
+                self.plage(
+                    o,
+                    if tx { 3 } else { 4 },
+                    a,
+                    2048,
+                    2048,
+                    if tx { 1 } else { 2 },
+                )
+            }
+            // Le prêt est borné au rang engagé. Garder la référence de soumission
+            // quand le retour TGP remplace le descripteur dans le même emplacement.
+            fn pret(&self, o: Origine, tx: bool, rang: u64) -> Option<(usize, usize)> {
+                let (r, d) = self.offres[usize::from(!tx)]?;
+                if r != rang {
+                    return None;
+                }
+                self.tampon(o, tx, rang, &d)
+            }
+            fn case(&self, o: Origine, op: u8, r: u64) -> Option<(usize, usize, usize, u64)> {
+                self.routes(o)?;
+                let (i, d) = match op {
+                    21..=24 => (0, if o.3 && op >= 23 { 2 } else { 1 }),
+                    25 | 26 => (1, 1),
+                    27 | 28 => (if o.3 { 1 } else { 2 }, 2),
+                    _ => return None,
+                };
+                let w = largeur(o.3, i)?;
+                let bases = self.bases(o)?;
+                // routes a comparé les registres relus à ces bases du courtier.
+                let base = match i {
+                    0 => bases.tx,
+                    1 => bases.rx,
+                    _ => bases.retour?,
+                };
+                let a = base.checked_add((r.checked_sub(1)? % 256).checked_mul(w as u64)?)?;
+                let (j, k) = self.plage(o, i, a, w, w as u64, d)?;
+                (j == i && k.checked_add(w)? <= PAGE).then_some((i, k, w, a))
+            }
+            fn descripteur(&self, i: usize, k: usize, w: usize) -> Option<[u8; 16]> {
+                let mut d = [0; 16];
+                d[..w].copy_from_slice(self.pages.get(i)?.lire().get(k..k.checked_add(w)?)?);
+                Some(d)
+            }
+            fn consulter(&self, o: Origine, op: u8, r: u64) -> Option<[u8; 16]> {
+                let (i, k, w, _) = self.case(o, op, r)?;
+                self.pret(o, op <= 24, r)?;
+                if self.engages[i] != Some(r) {
+                    return None;
+                }
+                if i == 2 {
+                    let (_, j, l, _) = self.case(o, 26, r)?;
+                    if self.descripteur(1, j, l)? != self.offres[1]?.1 {
+                        return None;
+                    }
+                }
+                let d = self.descripteur(i, k, w)?;
+                if !o.3 && op == 24 {
+                    let (n, c) = self.consommateur?;
+                    return (n == r && d == self.offres[0]?.1).then_some(c);
+                }
+                Some(d)
+            }
+            fn mouvement(&mut self, o: Origine, op: u8, r: u64, d: [u8; 16]) -> Res<()> {
+                let (i, k, w, a) = self.case(o, op, r).ok_or(REFUSED)?;
+                // Le format IPC conserve 16 octets même pour un RFD de 8.
+                if r == 257 && matches!(op, 21 | 25) {
+                    assert!(
+                        self.consulter(o, if op == 21 { 24 } else { 28 }, 1)
+                            .is_none()
+                    )
+                }
+                if matches!(r, 1 | 255 | 256 | 257) {
+                    hal::log(format_args!(
+                        "ANX case g={} op={op} rang={r} adresse={a:x} d={d:02x?}",
+                        o.0
+                    ));
+                }
+                let tx = op <= 24;
+                let s = usize::from(!tx);
+                match op {
+                    21 | 25 => {
+                        if self.engages[i].is_some()
+                            || self.offres[s].is_some()
+                            || d[w..].iter().any(|x| *x != 0)
+                            || self.descripteur(i, k, w) != Some([0; 16])
+                        {
+                            return Err(REFUSED);
+                        }
+                        self.tampon(o, tx, r, &d).ok_or(REFUSED)?;
+                        self.offres[s] = Some((r, d));
+                    }
+                    23 | 27 => {
+                        let (_, origine) = self.offres[s].ok_or(REFUSED)?;
+                        if self.consulter(o, if tx { 22 } else { 26 }, r) != Some(origine) {
+                            return Err(REFUSED);
+                        }
+                        if i == 2
+                            && (self.engages[i].is_some()
+                                || self.descripteur(i, k, w) != Some([0; 16]))
+                        {
+                            return Err(REFUSED);
+                        }
+                        if !o.3 && tx {
+                            if self.consommateur.is_some() {
+                                return Err(REFUSED);
+                            }
+                            self.consommateur = Some((r, d));
+                            return Ok(());
+                        }
+                    }
+                    _ => {
+                        return if self.consulter(o, op, r) == Some(d) {
+                            Ok(())
+                        } else {
+                            Err(REFUSED)
+                        };
+                    }
+                }
+                if self.engages[i].is_none() {
+                    if self.passages[i].checked_add(1) != Some(r) {
+                        return Err(REFUSED);
+                    }
+                    self.passages[i] = r;
+                    self.engages[i] = Some(r);
+                }
+                self.pages[i].ecrire()[k..k + w].copy_from_slice(&d[..w]);
+                if r == 257 && matches!(op, 21 | 25) {
+                    let lecture = if op == 21 { 22 } else { 26 };
+                    assert!(self.consulter(o, lecture, 1).is_none());
+                    assert_eq!(self.consulter(o, lecture, r), Some(d));
+                    hal::log(format_args!(
+                        "PAG tour g={} op={op} ancien=1 refuse courant={r} largeur={w}",
+                        o.0
+                    ));
+                }
+                Ok(())
+            }
+            fn solder(
+                &mut self,
+                tx: bool,
+                r: u64,
+                attendu: [u8; 16],
+                noter: impl FnOnce() -> Res<()>,
+            ) -> Res<()> {
+                let o = self.origine;
+                if self.consulter(o, if tx { 24 } else { 28 }, r) != Some(attendu) {
+                    self.garde.set(false);
+                    return Err(REVOKED);
+                }
+                let (j, k) = self.pret(o, tx, r).ok_or(REFUSED)?;
+                // Tous les contrôles précèdent le crédit. Le domaine reste verrouillé.
+                let (i, p, w, _) = self.case(o, if tx { 22 } else { 26 }, r).ok_or(REFUSED)?;
+                let retour = if !tx && !o.3 {
+                    Some(self.case(o, 28, r).ok_or(REFUSED)?)
+                } else {
+                    None
+                };
+                noter()?;
+                self.pages[j].ecrire()[k..k + 2048].fill(0);
+                self.pages[i].ecrire()[p..p + w].fill(0);
+                self.engages[i] = None;
+                if let Some((i, p, w, _)) = retour {
+                    self.pages[i].ecrire()[p..p + w].fill(0);
+                    self.engages[i] = None;
+                }
+                if tx {
+                    self.consommateur = None
+                }
+                self.offres[usize::from(!tx)] = None;
+                Ok(())
+            }
+            fn vide(&self, o: Origine) -> bool {
+                self.arme
+                    && self.routes(o).is_some()
+                    && self.engages == [None; 3]
+                    && self.offres == [None; 2]
+                    && self.consommateur.is_none()
+                    && self.propre(o)
+            }
+        }
+
         struct Banque {
+            pages: Pages,
+            offres: [Option<(u64, [u8; 16])>; 2],
             origine: Origine,
             cartes: [Option<(u64, u8)>; 3],
             mots: RefCell<[Option<(u16, u32)>; 10]>,
@@ -1026,11 +1448,11 @@ pub(crate) mod ethernet {
             faute: u64,
             // Le retour TX ALX est un consommateur, sans écriture sur la soumission.
             consommateur: Option<(u64, [u8; 16])>,
-            cases: [Option<(u64, [u8; 16])>; 3],
+            engages: [Option<u64>; 3],
             passages: [u64; 3],
         }
         impl Banque {
-            fn neuve(o: Origine) -> Self {
+            fn neuve(o: Origine, pages: Pages) -> Self {
                 let d = if o.3 { 3 } else { 1 };
                 Self {
                     origine: o,
@@ -1049,7 +1471,9 @@ pub(crate) mod ethernet {
                     arme: false,
                     faute: 0,
                     consommateur: None,
-                    cases: [None; 3],
+                    engages: [None; 3],
+                    offres: [None; 2],
+                    pages,
                     passages: [0; 3],
                 }
             }
@@ -1092,129 +1516,6 @@ pub(crate) mod ethernet {
                         .then_some(())
                 }
             }
-            // Une page par anneau dans ce profil. Résoudre chaque case à partir
-            // du registre relu (ou de la charge ALX), sous le verrou du domaine.
-            fn resoudre(&self, o: Origine, op: u8, rang: u64) -> Option<(usize, u64)> {
-                self.routes(o)?;
-                let (attendu, droit) = match op {
-                    21..=24 => (0, if o.3 && op >= 23 { 2 } else { 1 }),
-                    25 | 26 => (1, 1),
-                    27 | 28 => (if o.3 { 1 } else { 2 }, 2),
-                    _ => return None,
-                };
-                let (lo, hi) = if o.3 {
-                    let r = if attendu == 0 { 0x3800 } else { 0x2800 };
-                    (self.lire(r)?, self.lire(r + 4)?)
-                } else {
-                    let a = self.charge.get()?;
-                    match attendu {
-                        0 => (a[1], a[0]),
-                        1 => (a[4], a[3]),
-                        _ => (a[7], a[3]),
-                    }
-                };
-                let base = u64::from(lo) | (u64::from(hi) << 32);
-                let adresse = base.checked_add(16 * (rang.checked_sub(1)? % 256))?;
-                let fin = adresse.checked_add(16)?;
-                let mut trouve = None;
-                for (i, c) in self.cartes.iter().enumerate() {
-                    if let Some((a, d)) = *c {
-                        if adresse >= a && fin <= a.checked_add(4096)? {
-                            if trouve.is_some() || d & droit == 0 || i != attendu {
-                                return None;
-                            }
-                            trouve = Some((i, adresse))
-                        }
-                    }
-                }
-                trouve
-            }
-            fn consulter(&self, o: Origine, op: u8, rang: u64) -> Option<[u8; 16]> {
-                let (i, _) = self.resoudre(o, op, rang)?;
-                let (r, d) = if !o.3 && op == 24 {
-                    self.consommateur?
-                } else {
-                    self.cases[i]?
-                };
-                (r == rang).then_some(d)
-            }
-            fn mouvement(&mut self, o: Origine, op: u8, rang: u64, d: [u8; 16]) -> Res<()> {
-                let (i, adresse) = self.resoudre(o, op, rang).ok_or(REFUSED)?;
-                if matches!(rang, 1 | 256 | 257) {
-                    hal::log(format_args!(
-                        "ANX case g={} op={op} rang={rang} adresse={adresse:x} d={d:02x?}",
-                        o.0
-                    ));
-                }
-                let slot = (rang, d);
-                match op {
-                    21 | 25 => {
-                        if self.cases[i].is_some() {
-                            return Err(REFUSED);
-                        }
-                        self.passages[i] = self.passages[i].checked_add(1).ok_or(REFUSED)?;
-                        self.cases[i] = Some(slot);
-                    }
-                    23 | 27 => {
-                        let source = if op == 23 { 0 } else { 1 };
-                        if self.cases[source].map(|s| s.0) != Some(rang) {
-                            return Err(REFUSED);
-                        }
-                        if i == 2 {
-                            if self.cases[2].is_some() {
-                                return Err(REFUSED);
-                            }
-                            self.passages[2] = self.passages[2].checked_add(1).ok_or(REFUSED)?;
-                        }
-                        if !o.3 && op == 23 {
-                            if self.consommateur.is_some() {
-                                return Err(REFUSED);
-                            }
-                            self.consommateur = Some(slot);
-                        } else {
-                            self.cases[i] = Some(slot)
-                        }
-                    }
-                    _ => {
-                        if self.consulter(o, op, rang) != Some(d) {
-                            return Err(REFUSED);
-                        }
-                    }
-                }
-                Ok(())
-            }
-            fn solder(&mut self, tx: bool, rang: u64, noter: impl FnOnce() -> Res<()>) -> Res<()> {
-                let plage = if tx {
-                    0..1
-                } else if self.origine.3 {
-                    1..2
-                } else {
-                    1..3
-                };
-                if plage
-                    .clone()
-                    .any(|i| self.cases[i].map(|x| x.0) != Some(rang))
-                {
-                    return Err(REFUSED);
-                }
-                if tx && !self.origine.3 && self.consommateur.map(|x| x.0) != Some(rang) {
-                    return Err(REFUSED);
-                }
-                noter()?;
-                if tx {
-                    self.consommateur = None
-                }
-                for i in plage {
-                    self.cases[i] = None
-                }
-                Ok(())
-            }
-            fn vide(&self, o: Origine) -> bool {
-                self.arme
-                    && self.routes(o).is_some()
-                    && self.cases == [None; 3]
-                    && self.consommateur.is_none()
-            }
         }
         impl CanalAnneaux<Origine> for Banque {
             fn bases(&self, o: Origine) -> Option<Bases> {
@@ -1222,6 +1523,8 @@ pub(crate) mod ethernet {
                 let d = if o.3 { 3 } else { 1 };
                 let page = |i: usize, d| {
                     let (a, s) = self.cartes[i]?;
+                    self.carte(o, i, d)
+                        .filter(|c| c.traduction.map(|x| x.0) == Some(a))?;
                     (s == d).then_some(a)
                 };
                 Some(Bases {
@@ -1328,9 +1631,13 @@ pub(crate) mod ethernet {
             pub(super) copie: alloc::vec::Vec<u8>,
         }
         impl Suivi {
-            pub(super) fn neuf(roles: [(Pid, u64, Reference); 3], origine: Origine) -> Self {
+            pub(super) fn neuf(
+                roles: [(Pid, u64, Reference); 3],
+                origine: Origine,
+                pages: Pages,
+            ) -> Self {
                 Self {
-                    banque: Banque::neuve(origine),
+                    banque: Banque::neuve(origine, pages),
                     files: Journal::neuf(origine),
                     roles,
                     #[cfg(feature = "ethernet-net4-ram")]
@@ -1437,9 +1744,9 @@ pub(crate) mod ethernet {
                         .rapprocher(&o, t, r, r)
                         .and_then(|b| b.pour(&o))
                         .is_some();
-                assert_eq!(v.cases[0].is_some(), tx);
-                assert_eq!(v.cases[1].is_some(), rx);
-                assert!(v.cases[2].is_none());
+                assert_eq!(v.engages[0].is_some(), tx);
+                assert_eq!(v.engages[1].is_some(), rx);
+                assert!(v.engages[2].is_none());
                 assert_eq!(
                     v.passages,
                     [
@@ -1464,7 +1771,10 @@ pub(crate) mod ethernet {
                 v.arme = false;
                 v.garde.set(false);
                 if libre {
-                    v.cartes = [None; 3]
+                    v.cartes = [None; 3];
+                    for c in &mut v.pages {
+                        c.traduction = None
+                    }
                 }
                 assert!(v.routes(o).is_none());
                 let n = v.cartes.iter().flatten().count();
@@ -1482,20 +1792,103 @@ pub(crate) mod ethernet {
                     "ANX scelle g={} actif=0 cartes={n}",
                     b.generation
                 ));
+                hal::log(format_args!(
+                    "PAG solde g={} cadres={} traductions={} rendre={libre}",
+                    o.0,
+                    v.pages.len(),
+                    v.pages.iter().filter(|c| c.traduction.is_some()).count()
+                ));
                 libre
             }
+            pub(super) fn restituer(&mut self, m: &mut crate::memory::Memory) {
+                let v = &mut self.banque;
+                assert!(
+                    !v.arme
+                        && !v.garde.get()
+                        && v.cartes == [None; 3]
+                        && v.pages.iter().all(|c| c.traduction.is_none() && c.vierge())
+                );
+                let n = v.pages.len();
+                let avant = m.free_pages();
+                for mut c in v.pages.drain(..) {
+                    c.ecrire().fill(0);
+                    m.release_kernel_frame(c.cadre)
+                }
+                assert_eq!(avant + n as u64, m.free_pages());
+                hal::log(format_args!("PAG rendu g={} n={n}", v.origine.0));
+            }
+            pub(super) fn hors_espace(
+                &self,
+                m: &crate::memory::Memory,
+                e: &crate::memory::user::UserSpace,
+            ) -> bool {
+                !self.banque.arme
+                    && !self.banque.garde.get()
+                    && e.sans_lot(m, cadres(&self.banque.pages))
+            }
+            pub(super) fn distinct(&self, p: &Pages, c: &KernelFrame) {
+                let v = &self.banque;
+                assert!(distinct(&v.pages, c));
+                for q in &v.pages {
+                    assert!(distinct(p, &q.cadre))
+                }
+            }
+            // Injections du banc sous le même verrou, sans modifier la réservation propriétaire.
+            pub(super) fn perturber(&mut self, g: u64) {
+                let v = &mut self.banque;
+                assert_eq!(v.origine.0, g);
+                let j = nombre(v.origine.3) - 1;
+                if cfg!(feature = "ethernet-net4-ram") {
+                    assert!(self.tx && self.pret && v.arme);
+                    let r = self.rx + 1;
+                    let (i, _) = v.pret(v.origine, false, r).unwrap();
+                    if g == 16 {
+                        v.pages[i].traduction = None
+                    } else {
+                        v.pages[i].traduction.as_mut().unwrap().1 = v.origine.2
+                    }
+                    assert!(v.consulter(v.origine, 26, r).is_none());
+                    assert!(!v.garde.get());
+                    hal::log(format_args!("PAG perte g={g} index={i} rx={r} refuse"));
+                } else {
+                    assert!(self.etat == Clos && v.vide(v.origine));
+                    // Une case jamais touchée change entre fermeture et scellement.
+                    v.pages[1].ecrire()[200 * largeur(v.origine.3, 1).unwrap()] = 1;
+                    assert!(!v.vide(v.origine));
+                    hal::log(format_args!(
+                        "PAG alteration g={g} rx=200 derniere_page={j}"
+                    ));
+                }
+            }
             #[cfg(feature = "ethernet-net4-ram")]
-            pub(super) fn injecter(&mut self, faute: u64) {
-                assert!((1..=8).contains(&faute) && self.banque.faute == 0);
+            pub(super) fn injecter(&mut self, faute: u64, voisin: usize) {
+                assert!((1..=14).contains(&faute) && self.banque.faute == 0);
                 self.banque.faute = faute;
+                let v = &mut self.banque;
+                let n = v.pages.len();
+                match faute {
+                    9 => v.pages[n - 64].traduction = None,
+                    10 => v.pages[n - 1].traduction = None,
+                    11 => v.pages[n - 1].traduction.as_mut().unwrap().2 = 1,
+                    14 => {
+                        assert!(
+                            voisin != v.origine.2
+                                && !v.pages.iter().any(|c| c.cadre.alias() == voisin)
+                        );
+                        v.pages[n - 1].traduction.as_mut().unwrap().1 = voisin;
+                        hal::log(format_args!(
+                            "PAG chevauchement g={} cible={voisin:x}",
+                            v.origine.0
+                        ));
+                    }
+                    _ => (),
+                }
             }
             pub(super) fn taille(&self) -> usize {
                 self.tx_len
             }
-            pub(super) fn fin(&self, incident: bool) -> bool {
-                self.coupe
-                    && self.bloque
-                    && self.reprise
+            pub(super) fn fin(&self, incident: bool, court: bool) -> bool {
+                (self.coupe, self.bloque, self.reprise) == (!court, !court, !court)
                     && self.refus
                     && self.fragment.is_none()
                     && if incident {
@@ -1587,6 +1980,8 @@ pub(crate) mod ethernet {
                     return Err(REFUSED);
                 }
                 let attendu = self.descripteur(origine.3, op, n);
+                let fin_tx = self.descripteur(origine.3, 24, self.rx_len);
+                let fin_rx = self.descripteur(origine.3, 28, self.rx_len);
                 // Toutes les lectures, y compris les fragments, proviennent de la
                 // case du bail. La forme attendue reste un contrôle indépendant.
                 let d = if lire {
@@ -1646,13 +2041,26 @@ pub(crate) mod ethernet {
                             return Err(REFUSED);
                         }
                         if complet {
+                            let (j, k) = self
+                                .banque
+                                .tampon(origine, true, self.serie, &d)
+                                .ok_or(REVOKED)?;
+                            let cible = &mut self.banque.pages[j].ecrire()[k..k + 2048];
+                            if cible.iter().any(|x| *x != 0) {
+                                return Err(REVOKED);
+                            }
+                            cible[..n].copy_from_slice(&page[..n]);
                             noter(Tx, Deposer, self.serie)?;
                             self.tx = true;
                             self.etat = Emis
                         }
                     }
                     (PAIR, 22, Emis) if n == self.tx_len => {
-                        buf.copy_from_slice(&page[i..fin]);
+                        let (j, k) = self.banque.pret(origine, true, self.serie).ok_or(REVOKED)?;
+                        buf.copy_from_slice(&self.banque.pages[j].lire()[k + i..k + fin]);
+                        if *buf != page[i..fin] {
+                            return Err(REVOKED);
+                        }
                         if complet {
                             self.etat = Lu
                         }
@@ -1665,12 +2073,20 @@ pub(crate) mod ethernet {
                     (PIL, 24, Consomme) if n == self.rx_len => self.etat = Retour,
                     (PIL, 32, Retour) if n == 0 && self.tx => {
                         self.banque
-                            .solder(true, self.serie, || noter(Tx, Solder, self.serie))?;
+                            .solder(true, self.serie, fin_tx, || noter(Tx, Solder, self.serie))?;
                         self.tx = false;
                         self.etat = if self.rx_len == 0 { Livre } else { Pret }
                     }
                     (PIL, 25, Pret | Lu) if n == 0 && !self.pret => {
-                        noter(Rx, Deposer, self.rx.checked_add(1).ok_or(REFUSED)?)?;
+                        let r = self.rx.checked_add(1).ok_or(REFUSED)?;
+                        let (j, k) = self.banque.tampon(origine, false, r, &d).ok_or(REVOKED)?;
+                        if self.banque.pages[j].lire()[k..k + 2048]
+                            .iter()
+                            .any(|x| *x != 0)
+                        {
+                            return Err(REVOKED);
+                        }
+                        noter(Rx, Deposer, r)?;
                         self.pret = true;
                     }
                     (PAIR, 26, Pret) if n == 0 && self.pret => self.etat = Rempli,
@@ -1678,13 +2094,25 @@ pub(crate) mod ethernet {
                         if complet {
                             noter(Rx, Completer, self.rx.checked_add(1).ok_or(REFUSED)?)?;
                         }
+                        let (j, k) = self
+                            .banque
+                            .pret(origine, false, self.rx.checked_add(1).ok_or(REVOKED)?)
+                            .ok_or(REVOKED)?;
+                        self.banque.pages[j].ecrire()[k + i..k + fin].copy_from_slice(buf);
                         page[2048 + i..2048 + fin].copy_from_slice(buf);
                         if complet {
                             self.etat = Livre
                         }
                     }
                     (PIL, 28, Livre) if n == self.rx_len && self.pret => {
-                        buf.copy_from_slice(&page[2048 + i..2048 + fin]);
+                        let (j, k) = self
+                            .banque
+                            .pret(origine, false, self.rx.checked_add(1).ok_or(REVOKED)?)
+                            .ok_or(REVOKED)?;
+                        buf.copy_from_slice(&self.banque.pages[j].lire()[k + i..k + fin]);
+                        if *buf != page[2048 + i..2048 + fin] {
+                            return Err(REVOKED);
+                        }
                         if complet {
                             self.etat = RetourRx
                         }
@@ -1692,7 +2120,7 @@ pub(crate) mod ethernet {
                     (PIL, 33, RetourRx) if n == 0 && self.pret => {
                         let rang = self.rx.checked_add(1).ok_or(REFUSED)?;
                         self.banque
-                            .solder(false, rang, || noter(Rx, Solder, rang))?;
+                            .solder(false, rang, fin_rx, || noter(Rx, Solder, rang))?;
                         self.pret = false;
                         self.etat = Livre
                     }
@@ -1756,7 +2184,7 @@ pub(crate) mod ethernet {
                 .position(|&(id, k, _)| id == p && k == key)
                 .ok_or(DENIED)?;
             if b.mort || matches!(b.phase, Phase::Ferme | Phase::Incertain) {
-                if role == PIL && b.generation >= 20 {
+                if cfg!(feature = "ethernet-net4-ram") && role == PIL && b.generation >= 20 {
                     hal::log(format_args!("ANX revoque g={}", b.generation));
                 }
                 return Err(REVOKED);
@@ -1839,15 +2267,30 @@ pub(crate) mod ethernet {
                     v.garde.set(false)
                 }
                 let masque = b.commande_ram;
-                let fait = programmer(mac, o, 0x8000, v, plan, || {
-                    (masque == 1024 && !v.arme).then_some(())?;
-                    v.tient(o)
-                })
-                .is_some();
+                let mut ancienne = o;
+                ancienne.0 -= 1;
+                assert!(v.plage(ancienne, 3, 0x100000, 2048, 2048, 1).is_none());
+                let complet = v.propre(o);
+                // Le dernier octet de la RFD est accessible, le suivant
+                // est du remplissage réservé et ne doit jamais être offert.
+                if complet && !o.3 {
+                    assert_eq!(v.plage(o, 1, 0x27f8, 8, 8, 1), Some((1, 2040)));
+                    assert!(v.plage(o, 1, 0x2800, 8, 8, 1).is_none());
+                    assert!(v.plage(o, 1, 0x27f8, 16, 8, 1).is_none());
+                }
+                hal::log(format_args!(
+                    "PAG controle g={g} complet={complet} ancienne=refusee"
+                ));
+                let fait = complet
+                    && programmer(mac, o, 0x8000, v, plan, || {
+                        (masque == 1024 && !v.arme).then_some(())?;
+                        v.tient(o)
+                    })
+                    .is_some();
                 if fait && v.faute == 7 {
                     v.cause.set(true)
                 }
-                let reponse = fait && v.routes(o).is_some() && v.faute != 6;
+                let reponse = fait && v.routes(o).is_some() && v.propre(o) && v.faute != 6;
                 hal::log(format_args!(
                     "ANX bilan g={g} e={} l={} charge={} programme={fait} reponse_possible={reponse}",
                     v.e.get(),
@@ -1873,7 +2316,15 @@ pub(crate) mod ethernet {
                 // Cadre entier privé et exclusif sous verrou du domaine, jamais projeté.
                 let page = unsafe { &mut *(b.cadre.alias() as *mut [u8; 4096]) };
                 let suivi = b.suivi.as_mut().unwrap();
-                suivi.traiter((g, b.cle, b.cadre.alias(), b.intel), role, &mut w, page)?;
+                if let Err(erreur) =
+                    suivi.traiter((g, b.cle, b.cadre.alias(), b.intel), role, &mut w, page)
+                {
+                    if erreur == REVOKED {
+                        suivi.banque.garde.set(false);
+                        b.phase = Phase::Incertain
+                    }
+                    return Err(erreur);
+                }
                 if suivi.tx {
                     page[1632..1640].copy_from_slice(&g.to_le_bytes());
                 }
@@ -1888,6 +2339,7 @@ pub(crate) mod ethernet {
             }
             if !heap::with_pages(|m| Ok(e.copy_to_user(m, addr, &w))).unwrap() {
                 b.phase = Phase::Incertain;
+                b.suivi.as_mut().unwrap().banque.garde.set(false);
                 return Err(BAD_ADDRESS);
             }
             Ok(128)
@@ -1905,7 +2357,7 @@ pub(crate) mod ethernet {
     }
     #[cfg(feature = "ethernet-net2-ram")]
     fn interruption(g: u64) -> bool {
-        matches!(g, 12 | 13 | 16 | 17)
+        matches!(g, 12 | 13) || (cfg!(feature = "ethernet-net4-ram") && matches!(g, 16 | 17))
     }
 
     // Le domaine sérialise la réservation. Un bail actif consomme toujours
@@ -1956,7 +2408,7 @@ pub(crate) mod ethernet {
         let mut ligne = alloc::string::String::with_capacity(2 * 1514);
         let avant = libres();
         #[cfg(feature = "ethernet-net4-ram")]
-        let (initial, pages, cout) = heap::bilan_bail::<Bail>();
+        let (initial, pages, cout) = heap::bilan_bail::<Bail, commun::Carte>(commun::MAX);
         #[cfg(feature = "ethernet-net4-ram")]
         let reserve = with(|s| {
             let d = &s.ipc;
@@ -1983,6 +2435,8 @@ pub(crate) mod ethernet {
             let [a, b, c] = enfants.each_ref().map(|e| e.0);
             with(|s| {
                 assert!(s.ipc.bail.is_none());
+                #[cfg(feature = "ethernet-net3-ram")]
+                let mut registre = commun::registre();
                 let mut canal = |source, dest| {
                     let k = s.ipc.create(source).unwrap();
                     let r = s.ipc.derive(source, k, dest, u64::from(RECEIVE)).unwrap();
@@ -2012,6 +2466,40 @@ pub(crate) mod ethernet {
                     let cadre = m.take_kernel_frame()?;
                     #[cfg(feature = "ethernet-net4-ram")]
                     let cadre = cadre_borne(&s.ipc, m)?;
+                    #[cfg(feature = "ethernet-net3-ram")]
+                    {
+                        let o = (g, roles[1].1, cadre.alias(), intel);
+                        if matches!(g, 10 | 11) {
+                            assert!(matches!(
+                                commun::reserver(&mut registre, m, o, 129),
+                                Err(crate::memory::Error::Exhausted)
+                            ));
+                        }
+                        if let Err(e) = commun::reserver(&mut registre, m, o, usize::MAX) {
+                            m.release_kernel_frame(cadre);
+                            return Err(e);
+                        }
+                        for ancien in s.ipc.retenus.iter().flatten() {
+                            assert!(commun::distinct(&registre, ancien))
+                        }
+                        let verifier = |ancien: &Bail| {
+                            assert!(commun::distinct(&registre, &ancien.cadre));
+                            for e in espaces {
+                                assert!(ancien.suivi.as_ref().unwrap().hors_espace(m, e))
+                            }
+                            ancien.suivi.as_ref().unwrap().distinct(&registre, &cadre)
+                        };
+                        for ancien in s.ipc.restes.iter().flatten() {
+                            verifier(ancien)
+                        }
+                        #[cfg(feature = "ethernet-net4-ram")]
+                        for ancien in s.ipc.echecs.iter().flatten() {
+                            verifier(ancien)
+                        }
+                        for e in espaces {
+                            assert!(e.sans_lot(m, commun::cadres(&registre)));
+                        }
+                    }
                     for (_i, (e, config)) in espaces
                         .into_iter()
                         .zip([
@@ -2027,7 +2515,9 @@ pub(crate) mod ethernet {
                             for autre in s.ipc.restes.iter().flatten() {
                                 assert_ne!(cadre.alias(), autre.cadre.alias());
                                 assert!(e.sans_cadre(m, &autre.cadre));
-                                verifier_retenu(autre)
+                                if interruption(autre.generation) {
+                                    verifier_retenu(autre)
+                                }
                             }
                             #[cfg(feature = "ethernet-net4-ram")]
                             for ancien in s.ipc.echecs.iter().flatten() {
@@ -2043,7 +2533,7 @@ pub(crate) mod ethernet {
                             e.write_data(
                                 m,
                                 8,
-                                if g >= 20 {
+                                if cfg!(feature = "ethernet-net4-ram") && g >= 20 {
                                     2
                                 } else {
                                     u64::from(interruption(g))
@@ -2083,6 +2573,7 @@ pub(crate) mod ethernet {
                             suivi: Some(commun::Suivi::neuf(
                                 roles,
                                 (g, roles[1].1, cadre.alias(), intel),
+                                registre,
                             )),
                             cadre,
                             phase: Phase::Libre,
@@ -2116,10 +2607,14 @@ pub(crate) mod ethernet {
                         .expect("copie avant premier prêt");
                     assert_eq!(admission(&s.ipc, g + 1), Err(REFUSED));
                     if g >= 20 {
-                        let faute = 1 + (g - 20) / 2;
+                        let faute = if g <= 34 {
+                            1 + (g - 20) / 2
+                        } else {
+                            9 + (g - 35) / 2
+                        };
                         let actif = s.ipc.bail.as_mut().unwrap();
                         let suivi = actif.suivi.as_mut().unwrap();
-                        suivi.injecter(faute);
+                        suivi.injecter(faute, s.ipc.restes[0].as_ref().unwrap().cadre.alias());
                         let page = unsafe { &mut *(actif.cadre.alias() as *mut [u8; 4096]) };
                         page[4095] = g as u8;
                         suivi.copie.extend_from_slice(page);
@@ -2179,12 +2674,15 @@ pub(crate) mod ethernet {
                     "ANX conserve g={g} slot={reserve} droits=0 voisin=ok ancien=refuse"
                 ));
             });
-            let (fin, reste, cout_fin) = heap::bilan_bail::<Bail>();
+            let (fin, reste, cout_fin) = heap::bilan_bail::<Bail, commun::Carte>(commun::MAX);
             assert_eq!(cout, cout_fin);
             assert_eq!(initial.free_pages, avant);
-            assert_eq!(fin.blocks, initial.blocks + 2);
+            assert_eq!(fin.blocks, initial.blocks + 3);
             assert_eq!(fin.occupied, initial.occupied + cout);
-            assert_eq!(avant + pages as u64, fin.free_pages + reste as u64 + 1);
+            assert_eq!(
+                avant + pages as u64,
+                fin.free_pages + reste as u64 + 1 + commun::nombre(intel) as u64
+            );
             hal::log(format_args!(
                 "ANX reserve g={g} pages={pages},{reste} libres={avant},{} blocs={},{} octets={},{} cout={cout}",
                 fin.free_pages, initial.blocks, fin.blocks, initial.occupied, fin.occupied
@@ -2245,7 +2743,9 @@ pub(crate) mod ethernet {
             }
             sleep(1);
         }
-        assert!(debut.is_none() && tours == 6);
+        let court =
+            cfg!(feature = "ethernet-net3-ram") && !cfg!(feature = "ethernet-net4-ram") && g >= 14;
+        assert!(debut.is_none() && tours == if court { 0 } else { 6 });
         let bilan = |p| [19, 20, 21, 22, 23].map(|i| word(p, i, None));
         let tests = [24, 25, 26, 27, 28, 29].map(|i| word(pilote, i, None));
         hal::log(format_args!(
@@ -2267,8 +2767,20 @@ pub(crate) mod ethernet {
             assert_eq!(
                 tests,
                 [
-                    410,
-                    404,
+                    if court {
+                        match g {
+                            14 | 15 => 0,
+                            18 | 19 => 3,
+                            _ => 1,
+                        }
+                    } else {
+                        410
+                    },
+                    if court {
+                        u64::from(!matches!(g, 14 | 15 | 18 | 19))
+                    } else {
+                        404
+                    },
                     if perdu { 1 } else { 0 },
                     u64::from(perdu),
                     u64::from(perdu),
@@ -2296,7 +2808,7 @@ pub(crate) mod ethernet {
                 let suivi = b.suivi.as_ref().unwrap();
                 #[cfg(feature = "ethernet-net4-ram")]
                 assert!(suivi.attente.is_none());
-                assert!(!b.mort && b.commande_ram == 1 << 10 && suivi.fin(perdu));
+                assert!(!b.mort && b.commande_ram == 1 << 10 && suivi.fin(perdu, court));
                 let v = suivi.verifier_files(b, perdu);
                 hal::log(format_args!(
                     "FILES7 avant g={g} tx={},{},{} rx={},{},{}",
@@ -2314,8 +2826,14 @@ pub(crate) mod ethernet {
                     verifier_retenu(b)
                 }
                 hal::log(format_args!(
-                    "NET3 courtier g={g} tx={tx} rx={rx} empreinte={h:016x} ancienne=refusee lien=coupe_refus_reprise en_vol={},{}",
-                    t as u8, r as u8
+                    "NET3 courtier g={g} tx={tx} rx={rx} empreinte={h:016x} ancienne=refusee lien={} en_vol={},{}",
+                    if court {
+                        "stable"
+                    } else {
+                        "coupe_refus_reprise"
+                    },
+                    t as u8,
+                    r as u8
                 ));
             });
         }
@@ -2373,6 +2891,16 @@ pub(crate) mod ethernet {
                 );
                 assert!(s.ipc.lookup(b.titulaire, b.cle, SEND).is_ok());
                 verifier_retenu(b);
+                if g >= 16 {
+                    s.ipc
+                        .bail
+                        .as_mut()
+                        .unwrap()
+                        .suivi
+                        .as_mut()
+                        .unwrap()
+                        .perturber(g)
+                }
                 stop_process(s, pilote.0, Outcome::Exit(125), hal::timer::counter());
             });
         }
@@ -2455,18 +2983,30 @@ pub(crate) mod ethernet {
                 v.rx.soldes,
                 interruption(g) as u8
             ));
+            let altere = court && g >= 20;
+            if altere {
+                b.suivi.as_mut().unwrap().perturber(g)
+            }
             let rendre = commun::Suivi::sceller(&mut b);
-            assert_eq!(rendre, !interruption(g));
+            assert_eq!(rendre, !(interruption(g) || altere));
             if !rendre {
-                verifier_retenu(&b);
+                b.phase = Phase::Incertain;
+                if !altere {
+                    verifier_retenu(&b)
+                }
                 #[cfg(not(feature = "ethernet-net4-ram"))]
-                let reserve = (g - 12) as usize;
+                let reserve = if altere {
+                    (g - 18) as usize
+                } else {
+                    (g - 12) as usize
+                };
                 let slot = &mut s.ipc.restes[reserve];
                 assert!(slot.is_none());
                 *slot = Some(alloc::boxed::Box::new(b));
             } else {
                 unsafe { (*(b.cadre.alias() as *mut [u8; 4096])).fill(0) }
                 heap::with_pages(|m| {
+                    b.suivi.as_mut().unwrap().restituer(m);
                     m.release_kernel_frame(b.cadre);
                     Ok(())
                 })
@@ -2497,12 +3037,12 @@ pub(crate) mod ethernet {
             }
             hal::log(format_args!(
                 "NET3 retrait g={g} portails=revoques cadre={}",
-                if interruption(g) { "retenu" } else { "rendu" }
+                if rendre { "rendu" } else { "retenu" }
             ));
         });
         #[cfg(feature = "ethernet-net4-ram")]
         {
-            let (fin, reste, cout_fin) = heap::bilan_bail::<Bail>();
+            let (fin, reste, cout_fin) = heap::bilan_bail::<Bail, commun::Carte>(commun::MAX);
             let gardes = usize::from(force);
             hal::log(format_args!(
                 "NET4 tas g={g} pages={pages},{reste} blocs={},{} octets={},{} cout={cout} libres={},{}",
@@ -2515,11 +3055,11 @@ pub(crate) mod ethernet {
             ));
             assert_eq!(initial.free_pages, avant);
             assert_eq!(cout, cout_fin);
-            assert_eq!(fin.blocks, initial.blocks + 2 * gardes);
+            assert_eq!(fin.blocks, initial.blocks + 3 * gardes);
             assert_eq!(fin.occupied, initial.occupied + cout * gardes);
             assert_eq!(
                 avant + pages as u64,
-                fin.free_pages + reste as u64 + gardes as u64
+                fin.free_pages + reste as u64 + gardes as u64 * (1 + commun::nombre(intel) as u64)
             );
         }
         hal::log(format_args!(

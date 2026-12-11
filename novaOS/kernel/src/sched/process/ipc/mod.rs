@@ -198,9 +198,9 @@ const _: () = assert!(
             <= 512 * 1024
 );
 // Deux sorties incertaines par carte et une place réservée pour le bail
-// actif. Le témoin antérieur conserve ses deux emplacements historiques.
+// actif. NET3 conserve aussi les deux altérations après fermeture.
 #[cfg(feature = "ethernet-net3-ram")]
-const RESTES: usize = if cfg!(feature = "ethernet-net4-ram") { 5 } else { 2 };
+const RESTES: usize = if cfg!(feature = "ethernet-net4-ram") { 5 } else { 4 };
 
 pub(crate) struct Domain {
     #[cfg(feature = "ethernet-bail-ram")]
@@ -212,9 +212,9 @@ pub(crate) struct Domain {
     #[cfg(feature = "ethernet-net4-ram")]
     derniere_admission: u64,
     // Après la séquence NET4 seulement. Une place terminale par injection
-    // (sept par famille et une charge ALX). Jamais prêtées au parcours normal.
+    // (treize par famille et une charge ALX). Jamais prêtées au parcours normal.
     #[cfg(feature = "ethernet-net4-ram")]
-    echecs: [Option<alloc::boxed::Box<thread_probe::ethernet::Bail>>; 15],
+    echecs: [Option<alloc::boxed::Box<thread_probe::ethernet::Bail>>; 27],
     ends: Endpoints,
     nodes: Nodes,
     locals: Locals,
@@ -243,7 +243,7 @@ impl Domain {
             #[cfg(feature = "ethernet-net4-ram")]
             derniere_admission: 0,
             #[cfg(feature = "ethernet-net4-ram")]
-            echecs: [const { None }; 15],
+            echecs: [const { None }; 27],
             ends: Pool::new(),
             nodes: Pool::new(),
             locals: Pool::new(),

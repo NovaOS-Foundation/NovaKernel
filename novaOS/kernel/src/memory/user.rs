@@ -174,6 +174,29 @@ impl UserSpace {
         self.audit_driver(m, &[cadre.physical; 24])
     }
 
+    // Même audit complet, par paquets de 24 cadres. Compléter le dernier
+    // paquet par répétition de son premier cadre, sans admettre un lot vide.
+    #[cfg(feature = "ethernet-net3-ram")]
+    pub(crate) fn sans_lot<'a>(
+        &self,
+        m: &Memory,
+        mut cadres: impl Iterator<Item = &'a KernelFrame>,
+    ) -> bool {
+        let mut vu = false;
+        while let Some(c) = cadres.next() {
+            vu = true;
+            let mut ids = [c.physical; 24];
+            for v in &mut ids[1..] {
+                let Some(c) = cadres.next() else { break };
+                *v = c.physical;
+            }
+            if !self.audit_driver(m, &ids) {
+                return false;
+            }
+        }
+        vu
+    }
+
     pub(crate) fn audit_driver(&self, m: &Memory, dma: &[u64; 24]) -> bool {
         self.tables.audit_driver(
             &m.frames,

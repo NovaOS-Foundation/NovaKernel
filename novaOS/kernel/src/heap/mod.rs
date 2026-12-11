@@ -321,12 +321,13 @@ pub(crate) fn audit(normalize: bool) -> Usage {
 }
 
 // Comptabilité du banc privé sans purger ni modifier le cache du tas.
-// Inclure les pages des métadonnées et le coût réel des deux allocations retenues.
+// Inclure les pages des métadonnées et le coût réel du bail, de sa copie et du registre retenus.
 #[cfg(feature = "ethernet-net4-ram")]
-pub(crate) fn bilan_bail<T>() -> (Usage, usize, usize) {
+pub(crate) fn bilan_bail<T, C>(n: usize) -> (Usage, usize, usize) {
     let u = audit(false);
     let pages = (u.committed + meta_bytes(u.committed)) / PAGE_BYTES;
-    let cout = block_size(core::alloc::Layout::new::<T>()).unwrap()
+    let cout = block_size(core::alloc::Layout::array::<C>(n).unwrap()).unwrap()
+        + block_size(core::alloc::Layout::new::<T>()).unwrap()
         + block_size(core::alloc::Layout::new::<[u8; 4096]>()).unwrap();
     (u, pages, cout)
 }
