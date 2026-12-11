@@ -1701,6 +1701,8 @@ pub(crate) mod ethernet {
             // L'autorité est celle du domaine sous verrou. Le producteur relit
             // la complétion déjà inscrite, y compris le consommateur ALX.
             fn verifier(d: &Domain, o: Origine, tx: bool, source: u64) -> Res<Self> {
+                #[cfg(feature = "ethernet-net4-ram")]
+                actif::verifier_actif(d, o).ok_or(REVOKED)?;
                 let b = d.bail.as_ref().ok_or(REVOKED)?;
                 let s = b.suivi.as_ref().ok_or(REVOKED)?;
                 let l = s.interruption;
@@ -1867,12 +1869,201 @@ pub(crate) mod ethernet {
             }
         }
 
+        // Droit propre au superviseur NET4. Le Vec ne change jamais de
+        // propriétaire ni de cases avant le rendu. On identifie son allocation
+        // vivante sans déréférencer son adresse ni dupliquer la table des PFN.
+        // Les traductions restent contrôlées page par page par Banque.
+        #[cfg(feature = "ethernet-net4-ram")]
+        mod actif {
+            use super::*;
+
+            #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+            enum Etat {
+                Reserve,
+                Publie,
+                Programme,
+                Arme,
+                Ferme,
+            }
+
+            // Ni clonable ni transmissible par PORTAL. L'accord est distinct
+            // du reçu et ne peut quitter le dépôt que pour être consommé.
+            struct Accord(Titulaire, Origine, usize);
+
+            pub(in super::super) struct Lot {
+                titre: Titulaire,
+                origine: Origine,
+                registre: usize,
+                accord: Cell<Option<Accord>>,
+                etat: Cell<Etat>,
+            }
+
+            impl Lot {
+                fn identique(&self, o: Origine, v: &Banque) -> bool {
+                    self.origine == o
+                        && v.origine == o
+                        && self.registre == v.pages.as_ptr() as usize
+                        && v.pages.len() == nombre(o.3)
+                }
+
+                pub(super) fn publier(&self, o: Origine, v: &Banque) -> Option<()> {
+                    (self.etat.get() == Etat::Reserve
+                        && self.identique(o, v)
+                        && !v.arme
+                        && v.e.get() == 0
+                        && v.propre(o))
+                    .then_some(())?;
+                    self.etat.set(Etat::Publie);
+                    Some(())
+                }
+
+                pub(super) fn programme(&self, o: Origine, v: &Banque) -> Option<()> {
+                    (self.etat.get() == Etat::Publie
+                        && self.identique(o, v)
+                        && v.e.get() == 10
+                        && !v.arme
+                        && v.propre(o))
+                    .then_some(())?;
+                    v.routes(o)?;
+                    self.etat.set(Etat::Programme);
+                    Some(())
+                }
+
+                pub(super) fn prive(&self, o: Origine, v: &Banque) -> bool {
+                    self.etat.get() == Etat::Reserve && self.identique(o, v)
+                }
+            }
+
+            impl Suivi {
+                // Appelé seulement à la création des trois enfants, sous la
+                // garde du domaine. Les profils inhibés n'ont aucun accord.
+                pub(in super::super) fn reserver_lot(
+                    &mut self,
+                    titre: Titulaire,
+                    tiers: Titulaire,
+                    o: Origine,
+                ) {
+                    let v = &self.banque;
+                    assert!(self.depot.is_none() && v.origine == o && v.propre(o));
+                    assert_eq!((titre.pid, o.1), (self.roles[PIL].0, self.roles[PIL].1));
+                    let registre = v.pages.as_ptr() as usize;
+                    let lot = Lot {
+                        titre,
+                        origine: o,
+                        registre,
+                        accord: Cell::new((o.0 >= 10).then_some(Accord(titre, o, registre))),
+                        etat: Cell::new(Etat::Reserve),
+                    };
+                    let depot = Depot::nouveau(titre, lot);
+                    assert!(depot.courant(tiers).is_none());
+                    self.depot = Some(depot);
+                    hal::log(format_args!(
+                        "LOT reserve g={} pid={} cle={} cadre={:x} registre={registre:x} pages={} intel={}",
+                        o.0,
+                        titre.pid.number,
+                        o.1,
+                        o.2,
+                        v.pages.len(),
+                        o.3
+                    ));
+                }
+
+                pub(super) fn courant(&self, t: Titulaire, o: Origine) -> Option<&Lot> {
+                    let lot = self.depot.as_ref()?.courant(t)?;
+                    (lot.titre == t && lot.identique(o, &self.banque)).then_some(lot)
+                }
+
+                pub(super) fn terminer_lot(&mut self, pid: Pid, o: Origine, candidat: bool) -> bool {
+                    let Some(d) = self.depot.as_mut() else {
+                        return false;
+                    };
+                    let Some((fin, lot)) = d.reprendre() else {
+                        return false;
+                    };
+                    let rendre = candidat
+                        && fin == FinPrivee::Sortie
+                        && lot.titre.pid == pid
+                        && self.roles[PIL].0 == pid
+                        && lot.identique(o, &self.banque)
+                        && lot.etat.get() == Etat::Ferme
+                        && lot.accord.take().is_none();
+                    hal::log(format_args!(
+                        "LOT fin g={} pid={} registre={:x} etat={:?} motif={fin:?} purge={} rendre={rendre}",
+                        o.0,
+                        pid.number,
+                        lot.registre,
+                        lot.etat.get(),
+                        self.interruption.purge
+                    ));
+                    if !rendre {
+                        d.conserver(lot);
+                    }
+                    assert!(d.reprendre().is_none());
+                    rendre
+                }
+
+                pub(super) fn fermer_lot(&self, t: Titulaire, o: Origine) -> Option<()> {
+                    let lot = self.courant(t, o)?;
+                    (lot.etat.get() == Etat::Arme).then_some(())?;
+                    lot.etat.set(Etat::Ferme);
+                    Some(())
+                }
+            }
+
+            // Aucun emprunt ne traverse RECEIVE. Reprendre le titre du pilote
+            // même quand le demandeur est la station ou le pair.
+            pub(super) fn titre(d: &Domain, o: Origine) -> Option<Titulaire> {
+                let b = d.bail.as_ref()?;
+                let s = b.suivi.as_ref()?;
+                (!b.mort
+                    && b.commande_ram == 1024
+                    && (b.titulaire, b.cle, b.noeud) == s.roles[PIL]
+                    && o == (b.generation, b.cle, b.cadre.alias(), b.intel))
+                    .then_some(())?;
+                d.titre_prive(b.titulaire, b.cle)
+            }
+
+            pub(super) fn verifier_actif(d: &Domain, o: Origine) -> Option<Titulaire> {
+                let t = titre(d, o)?;
+                let b = d.bail.as_ref()?;
+                let s = b.suivi.as_ref()?;
+                let lot = s.courant(t, o)?;
+                (lot.etat.get() == Etat::Arme && s.banque.arme && b.phase == Phase::Libre && b.etape == 2)
+                    .then_some(t)
+            }
+
+            // Appel unique après copie complète sous le verrou du domaine.
+            pub(super) fn armer(d: &mut Domain, o: Origine) -> Option<()> {
+                let t = titre(d, o)?;
+                let livraison = d.bail.as_ref()?.suivi.as_ref()?.interruption;
+                (livraison.bits(d, t.pid).ok()? == 0).then_some(())?;
+                let b = d.bail.as_mut()?;
+                let s = b.suivi.as_mut()?;
+                let lot = s.courant(t, o)?;
+                (b.phase == Phase::Incertain
+                    && b.etape == 1
+                    && lot.etat.get() == Etat::Programme
+                    && !s.banque.arme
+                    && s.banque.propre(o)
+                    && s.interruption.vide())
+                .then_some(())?;
+                s.banque.routes(o)?;
+                let Accord(titre, origine, registre) = lot.accord.take()?;
+                (titre == t && origine == o && registre == lot.registre).then_some(())?;
+                lot.etat.set(Etat::Arme);
+                s.banque.arme = true;
+                b.etape = 2;
+                b.phase = Phase::Libre;
+                Some(())
+            }
+        }
+
         pub(super) struct Suivi {
             pub(super) interruption: Livraison,
             #[cfg(feature = "ethernet-net4-ram")]
             pub(super) attente: Option<Point>,
             #[cfg(feature = "ethernet-net4-ram")]
-            pub(super) depot: Option<Depot<Origine>>,
+            pub(super) depot: Option<Depot<actif::Lot>>,
             banque: Banque,
             files: Journal<Origine>,
             pub(super) roles: [(Pid, u64, Reference); 3],
@@ -2012,6 +2203,10 @@ pub(crate) mod ethernet {
                         .rapprocher(&o, t, r, r)
                         .and_then(|b| b.pour(&o))
                         .is_some();
+                #[cfg(feature = "ethernet-net4-ram")]
+                let libre = suivi.terminer_lot(b.titulaire, o, libre);
+                #[cfg(feature = "ethernet-net4-ram")]
+                let v = &suivi.banque;
                 assert_eq!(v.engages[0].is_some(), tx);
                 assert_eq!(v.engages[1].is_some(), rx);
                 assert!(v.engages[2].is_none());
@@ -2160,20 +2355,21 @@ pub(crate) mod ethernet {
             pub(super) fn solder_prive(b: &mut Bail, motif: FinPrivee) -> bool {
                 let s = b.suivi.as_mut().unwrap();
                 let d = s.depot.as_mut().unwrap();
-                let (fin, o) = d.reprendre().unwrap();
+                let (fin, lot) = d.reprendre().unwrap();
+                let o = (b.generation, b.cle, b.cadre.alias(), b.intel);
                 assert_eq!(fin, motif);
                 assert!(d.reprendre().is_none());
                 let v = &mut s.banque;
                 let certain = b.mort && b.etape == 1 && b.commande_ram == 1024
                     && b.en_vol == 0 && b.prets == [None; 2]
-                    && o == (b.generation, b.cle, b.cadre.alias(), b.intel)
+                    && lot.prive(o, v) && b.generation < 10
                     && s.interruption.purge && s.interruption.vide()
                     && s.fragment.is_none() && !s.tx && !s.pret
                     && !v.arme && v.e.get() == 0 && v.mots.borrow().iter().all(Option::is_none)
                     && v.charge.get().is_none() && v.tient(o).is_some()
                     && v.propre(o) && v.engages == [None; 3] && v.offres == [None; 2];
                 if !certain {
-                    d.conserver(o);
+                    d.conserver(lot);
                     assert!(d.reprendre().is_none());
                     return false;
                 }
@@ -2516,9 +2712,9 @@ pub(crate) mod ethernet {
             if g < 10 && w[0] == 5 {
                 // Inhibition de laboratoire au dernier point avant tout dépôt.
                 // L'appelant provient du thread courant, jamais du plan reçu.
-                let d = b.suivi.as_ref().unwrap().depot.as_ref().unwrap();
                 let o = (g, key, b.cadre.alias(), b.intel);
-                let qualifie = d.courant(titre?).is_some_and(|r| *r == o);
+                let s = b.suivi.as_ref().unwrap();
+                let qualifie = s.courant(titre?, o).is_some_and(|lot| lot.prive(o, &s.banque));
                 let origine = u64::from_le_bytes(w[8..16].try_into().unwrap());
                 if !qualifie || origine != g {
                     hal::log(format_args!("TIT refus g={g} pid={} origine={origine}", p.number));
@@ -2561,11 +2757,10 @@ pub(crate) mod ethernet {
                 b.phase = Phase::Incertain;
                 let o = (g, key, b.cadre.alias(), b.intel);
                 #[cfg(feature = "ethernet-net4-ram")]
-                if let Some(d) = &b.suivi.as_ref().unwrap().depot {
-                    if d.courant(titre?) != Some(&o) {
-                        return Err(REVOKED);
-                    }
-                }
+                let lot = b.suivi.as_ref().unwrap().courant(titre?, o).ok_or(REVOKED)?;
+                #[cfg(feature = "ethernet-net4-ram")]
+                let v = &b.suivi.as_ref().unwrap().banque;
+                #[cfg(not(feature = "ethernet-net4-ram"))]
                 let v = &mut b.suivi.as_mut().unwrap().banque;
                 if w[1..8] != [0; 7] || w[96..] != [0; 32] || v.e.get() != 0 || v.arme {
                     return Err(REFUSED);
@@ -2606,6 +2801,12 @@ pub(crate) mod ethernet {
                 hal::log(format_args!(
                     "PAG controle g={g} complet={complet} ancienne=refusee"
                 ));
+                #[cfg(feature = "ethernet-net4-ram")]
+                let complet = complet && lot.publier(o, v).is_some();
+                #[cfg(feature = "ethernet-net4-ram")]
+                if complet {
+                    hal::log(format_args!("LOT publie g={g} pid={} pages={}", p.number, v.pages.len()));
+                }
                 let fait = complet
                     && programmer(mac, o, 0x8000, v, plan, || {
                         (masque == 1024 && !v.arme).then_some(())?;
@@ -2622,16 +2823,46 @@ pub(crate) mod ethernet {
                     v.l.get(),
                     v.lu.get()
                 ));
-                if !reponse {
+                // Le cas 6 refuse le retour PORTAL après copie effective.
+                #[cfg(feature = "ethernet-net4-ram")]
+                let recevable = fait && v.routes(o).is_some() && v.propre(o);
+                #[cfg(not(feature = "ethernet-net4-ram"))]
+                let recevable = reponse;
+                if !recevable {
                     return Err(REFUSED);
                 }
+                #[cfg(feature = "ethernet-net4-ram")]
+                lot.programme(o, v).ok_or(REFUSED)?;
                 if !heap::with_pages(|m| Ok(e.copy_to_user(m, addr, &w))).unwrap() {
                     return Err(BAD_ADDRESS);
                 }
-                v.routes(o).ok_or(REFUSED)?;
-                v.arme = true;
-                b.etape = 2;
-                b.phase = Phase::Libre;
+                #[cfg(feature = "ethernet-net4-ram")]
+                {
+                    hal::log(format_args!("LOT copie g={g} pid={} programme=1 octets=128", p.number));
+                    if v.faute == 6 {
+                        // La réponse n'est pas délivrée. Le superviseur retire
+                        // réellement le noeud entre la copie et la consommation.
+                        let n = s.ipc.lookup(p, key, SEND)?;
+                        s.ipc.close(n);
+                        assert!(actif::armer(&mut s.ipc, o).is_none());
+                        let b = s.ipc.bail.as_ref().unwrap();
+                        let u = b.suivi.as_ref().unwrap();
+                        assert!(s.ipc.titre_prive(p, key).is_none() && !u.banque.arme
+                            && u.depot.as_ref().unwrap().etat == EtatPrive::Attente(FinPrivee::Revocation));
+                        hal::log(format_args!("LOT revoke g={g} apres_copie=1 arme=0"));
+                        return Err(REFUSED);
+                    }
+                    actif::armer(&mut s.ipc, o).ok_or(REVOKED)?;
+                    assert!(actif::armer(&mut s.ipc, o).is_none());
+                    hal::log(format_args!("LOT arme g={g} pid={} seconde=refusee", p.number));
+                }
+                #[cfg(not(feature = "ethernet-net4-ram"))]
+                {
+                    v.routes(o).ok_or(REFUSED)?;
+                    v.arme = true;
+                    b.etape = 2;
+                    b.phase = Phase::Libre;
+                }
                 hal::log(format_args!("ANX actif g={g} pid={} copie=128", p.number));
                 return Ok(128);
             } else {
@@ -2641,6 +2872,11 @@ pub(crate) mod ethernet {
                 // Cadre entier privé et exclusif sous verrou du domaine, jamais projeté.
                 let origine = (g, b.cle, b.cadre.alias(), b.intel);
                 let pid = b.titulaire;
+                #[cfg(feature = "ethernet-net4-ram")]
+                let droit = actif::verifier_actif(&s.ipc, origine).ok_or(REVOKED)?;
+                #[cfg(feature = "ethernet-net4-ram")]
+                let suivi = s.ipc.bail.as_ref().unwrap().suivi.as_ref().unwrap();
+                #[cfg(not(feature = "ethernet-net4-ram"))]
                 let suivi = b.suivi.as_ref().unwrap();
                 let l = suivi.interruption;
                 let serie = suivi.serie;
@@ -2727,7 +2963,18 @@ pub(crate) mod ethernet {
                     b.phase = Phase::Incertain;
                     hal::log(format_args!("NET4 rupture g={g} tx=1 rx=1 scelle=1"));
                 }
+                #[cfg(feature = "ethernet-net4-ram")]
+                if w[0] == 25 && !suivi.tx && suivi.rx == 0 {
+                    let bilan = suivi.files.comptes();
+                    assert!(suivi.pret && bilan.tx.soldes == serie && bilan.rx.depots == 1
+                        && bilan.rx.soldes == 0 && bilan.rx.termines == 0
+                        && suivi.banque.pret(origine, false, 1).is_some()
+                        && suivi.banque.pret(origine, true, serie).is_none());
+                    hal::log(format_args!("LOT distinct g={g} tx_solde={serie} rx_du=1"));
+                }
                 if suivi.etat == Clos {
+                    #[cfg(feature = "ethernet-net4-ram")]
+                    suivi.fermer_lot(droit, origine).ok_or(REVOKED)?;
                     b.phase = Phase::Ferme
                 }
             }
@@ -3045,19 +3292,19 @@ pub(crate) mod ethernet {
                 .unwrap();
                 #[cfg(feature = "ethernet-net4-ram")]
                 {
-                    if g < 10 || matches!(g, 20 | 21) {
+                    {
                         let t = s.ipc.titre_prive(b, roles[1].1).unwrap();
                         let tiers = s.ipc.titre_prive(a, roles[0].1).unwrap();
                         let actif = s.ipc.bail.as_mut().unwrap();
                         let o = (g, actif.cle, actif.cadre.alias(), intel);
                         let suivi = actif.suivi.as_mut().unwrap();
-                        let d = Depot::nouveau(t, o);
-                        assert!(d.courant(tiers).is_none());
-                        assert!(suivi.depot.replace(d).is_none());
-                        hal::log(format_args!(
-                            "TIT reserve g={g} pid={},{},{} cle={} n={}",
-                            a.number, b.number, c.number, o.1, commun::nombre(intel)
-                        ));
+                        suivi.reserver_lot(t, tiers, o);
+                        if g < 10 || matches!(g, 20 | 21) {
+                            hal::log(format_args!(
+                                "TIT reserve g={g} pid={},{},{} cle={} n={}",
+                                a.number, b.number, c.number, o.1, commun::nombre(intel)
+                            ));
+                        }
                         if g < 10 { return; }
                     }
                     // L'allocateur global ne doit jamais être repris dans with_pages.
@@ -3188,14 +3435,13 @@ pub(crate) mod ethernet {
                     &*(b.cadre.alias() as *const [u8; 4096])
                 });
                 commun::Livraison::verifier_retrait(&s.ipc, &mut b);
+                assert!(!commun::Suivi::sceller(&mut b));
+                let d = b.suivi.as_mut().unwrap().depot.as_mut().unwrap();
+                assert!(d.etat == EtatPrive::Conserve && d.reprendre().is_none());
                 if matches!(g, 20 | 21) {
-                    assert!(!commun::Suivi::solder_prive(&mut b, FinPrivee::Sortie));
-                    let d = b.suivi.as_mut().unwrap().depot.as_mut().unwrap();
-                    assert!(d.etat == EtatPrive::Conserve && d.reprendre().is_none());
                     hal::log(format_args!("TIT solde g={g} garde=perdue rendus=0 retenus={}",
                         commun::nombre(intel) + 1));
                 }
-                assert!(!commun::Suivi::sceller(&mut b));
                 assert!(s.ipc.echecs[reserve].is_none());
                 s.ipc.echecs[reserve] = Some(alloc::boxed::Box::new(b));
                 assert_eq!(admission(&s.ipc, g), Err(REFUSED));
@@ -3449,6 +3695,15 @@ pub(crate) mod ethernet {
                         .unwrap()
                         .perturber(g);
                     commun::Livraison::doublon(&mut s.ipc, g, true)
+                }
+                if g >= 16 {
+                    let n = s.ipc.lookup(pilote_id, s.ipc.bail.as_ref().unwrap().cle, SEND).unwrap();
+                    s.ipc.close(n);
+                    let b = s.ipc.bail.as_ref().unwrap();
+                    let u = b.suivi.as_ref().unwrap();
+                    assert!(s.ipc.titre_prive(pilote_id, b.cle).is_none()
+                        && u.depot.as_ref().unwrap().etat == EtatPrive::Attente(FinPrivee::Revocation));
+                    hal::log(format_args!("LOT revoke g={g} encours=1,1 avant_mort=1"));
                 }
                 stop_process(s, pilote.0, Outcome::Exit(125), hal::timer::counter());
             });
