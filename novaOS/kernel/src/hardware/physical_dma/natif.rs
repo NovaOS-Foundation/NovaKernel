@@ -1548,22 +1548,34 @@ pub(in crate::hardware) unsafe fn prendre_et_rendre_oem_ferme(
     use super::port_oem::Port;
     let mut slot = UNITES.lock();
     let (u, k) = chercher(&mut slot, token.group)?;
-    let d = &u.domaines[k];
-    exige(
-        u.disponible.get()
-            && !d.quarantaine
-            && d.token == Some(token)
-            && !d.emprunt
-            && !d.moteurs
-            && !d.did_present
-            && d.feuilles.is_empty()
-            && d.pages.is_empty()
-            && d.route.is_none()
-            && d.irq.is_none()
-            && d.identites.len() == 1
-            && d.identites[0].rid == d.sid
-            && d.alias.as_slice() == [d.sid],
-    )?;
+    // Jamais de conversion d'une remise active en domaine fermé.
+    // Reprendre à chaque borne l'identité du registre, y compris le
+    // démarrage et le SID, sans lire les registres d'un autre titulaire.
+    let ferme = |u: &Unite| {
+        let d = &u.domaines[k];
+        exige(
+            u.disponible.get()
+                && u.boot == token.demarrage
+                && u.base == token.group.unit
+                && d.groupe == token.group
+                && d.titulaire == token.owner
+                && d.incarnation == token.incarnation
+                && d.epoque == token.epoch
+                && d.token == Some(token)
+                && !d.emprunt
+                && !d.moteurs
+                && !d.did_present
+                && d.feuilles.is_empty()
+                && d.pages.is_empty()
+                && d.route.is_none()
+                && d.irq.is_none()
+                && d.identites.len() == 1
+                && d.identites[0].rid == d.sid
+                && d.alias.as_slice() == [d.sid],
+        )
+    };
+    exige(!u.domaines[k].quarantaine)?;
+    ferme(u)?;
     u.domaines[k].quarantaine = true;
     u.verifier()?;
     let nic = &u.domaines[k].identites[0];
@@ -1602,6 +1614,7 @@ pub(in crate::hardware) unsafe fn prendre_et_rendre_oem_ferme(
     }
     .ok_or(Error::Quarantined)?;
     port.cycle_ferme(&token, || {
+        ferme(u).ok()?;
         u.verifier().ok()?;
         (verifier().ok()? == vue).then_some(())
     })

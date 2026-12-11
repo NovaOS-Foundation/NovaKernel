@@ -1292,7 +1292,22 @@ pub mod partage {
         }
         /// Veto aux bornes du bail, sous la même exclusion. Ne libère rien.
         pub fn verifier(&mut self, b: Bail, lot: &[Mapping]) -> Resultat<()> {
-            if b != self.bail || lot != self.lot || self.continuite().is_none() {
+            self.verifier_pour(Some(self.attendu.vue.lien), b, lot)
+        }
+        /// Le courtier indique l'origine qu'il conserve sous exclusion. Le
+        /// préfixe de démarrage du jeton seul ne lie ni carte ni voisins.
+        /// Aucun droit d'accès supplémentaire ne découle de ce recoupement.
+        pub fn verifier_pour(
+            &mut self,
+            lien: Option<Liaison>,
+            b: Bail,
+            lot: &[Mapping],
+        ) -> Resultat<()> {
+            if lien != Some(self.attendu.vue.lien)
+                || b != self.bail
+                || lot != self.lot
+                || self.continuite().is_none()
+            {
                 self.perdue.set(true);
                 self.isoler();
                 return Err(Refus::Continuite);
@@ -1341,6 +1356,14 @@ pub mod partage {
     impl<P: Surveillance> GardeRam<'_, P> {
         pub fn verifier(&mut self, b: Bail, lot: &[Mapping]) -> Resultat<()> {
             self.0.verifier(b, lot)
+        }
+        pub fn verifier_pour(
+            &mut self,
+            lien: Option<Liaison>,
+            b: Bail,
+            lot: &[Mapping],
+        ) -> Resultat<()> {
+            self.0.verifier_pour(lien, b, lot)
         }
     }
 
@@ -1648,7 +1671,11 @@ pub mod partage {
             }
             if !inv.inventaire_concorde(avant.vue)
                 || avant.vue.consommateurs.iter().any(|c| c.contrat == [0; 32])
-                || avant.vue.consommateurs.windows(2).any(|w| w[0].sid >= w[1].sid)
+                || avant
+                    .vue
+                    .consommateurs
+                    .windows(2)
+                    .any(|w| w[0].sid >= w[1].sid)
             {
                 return None;
             }
@@ -1820,7 +1847,9 @@ pub mod partage {
                     perdue: core::cell::Cell::new(false),
                     reserve: false,
                 };
-                if g.continuite().is_none() || !g.journal.borrow().starts_with(&preuve.journal.lignes) {
+                if g.continuite().is_none()
+                    || !g.journal.borrow().starts_with(&preuve.journal.lignes)
+                {
                     return Err(Issue::Quarantaine);
                 }
                 if self.remettre_ferme(&mut Controle(&mut g), attendu.vue) != Issue::GardeFermee {

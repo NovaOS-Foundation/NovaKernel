@@ -246,6 +246,20 @@ impl<'a, K: Eq> Port<'a, K> {
         self.detention()
     }
 
+    // Même transition pour le domaine à froid et la prise sous bail.
+    // Les vérifications encadrent la lecture initiale et précèdent l'ordre.
+    fn prendre_sous_garde(
+        &mut self,
+        cle: &K,
+        garde: &mut impl FnMut() -> Option<()>,
+    ) -> Option<([u32; 2], usize)> {
+        garde()?;
+        let (prise, n) = transition_initiale(self)?;
+        garde()?;
+        self.appliquer(cle, Ordre::Prendre, Some(prise))?;
+        Some((prise, n))
+    }
+
     /// Le courtier conserve le domaine en quarantaine jusqu'au succès complet.
     /// Sous son verrou, il revalide unité et traduction à chaque borne. Aucun
     /// accès compensatoire après un refus, même si le port a déjà été rendu.
@@ -255,10 +269,7 @@ impl<'a, K: Eq> Port<'a, K> {
         cle: &K,
         mut garde: impl FnMut() -> Option<()>,
     ) -> Option<()> {
-        garde()?;
-        let (prise, n) = transition_initiale(&self)?;
-        garde()?;
-        self.appliquer(cle, Ordre::Prendre, Some(prise))?;
+        let (prise, n) = self.prendre_sous_garde(cle, &mut garde)?;
         for i in 0..n {
             garde()?;
             self.appliquer(cle, Ordre::Arreter(i), None)?;
@@ -750,6 +761,7 @@ pub(crate) mod retrait {
         regie: R,
         lot: Option<R::Lot>,
         origine: Option<(acquits::Cible, R::Alias)>,
+        route_prise: Option<(u32, u32)>,
         bloque: bool,
     }
 
@@ -778,11 +790,78 @@ pub(crate) mod retrait {
                 .zip(regie.alias(&port.cle, &lot));
             Self {
                 origine,
+                route_prise: None,
                 port,
                 regie,
                 lot: Some(lot),
                 bloque: false,
             }
+        }
+
+        /// Prise sous le verrou du courtier, après réservation du lot et
+        /// installation vérifiée des traductions. Le port reste privé et
+        /// fermé jusqu'au dernier contrôle. Aucun titre issu du pilote.
+        ///
+        /// # Safety
+        /// Même exclusion et mêmes mappings que Port::lier. En particulier
+        /// une délégation de lecture passive ne convient jamais. L'autorité
+        /// conserve le lot hors de cet objet, y compris si la prise échoue.
+        pub(crate) unsafe fn prendre(
+            cle: K,
+            mut regie: R,
+            lot: R::Lot,
+            pci: (u32, u32),
+            bar: (u64, usize),
+            cfg: usize,
+            vue: usize,
+            titres: &'a [(u16, u32)],
+        ) -> Result<Self, Refus>
+        where
+            K: Copy,
+        {
+            const {
+                assert!(!core::mem::needs_drop::<R::Lot>());
+            }
+            let prise = (|| {
+                let c = regie.cible(&cle, &lot)?;
+                let mut alias = regie.alias(&cle, &lot)?;
+                let mut route = None;
+                let mut controle = || {
+                    if regie.irq().ouvert() || regie.irq().incident() || c.pci != pci {
+                        return None;
+                    }
+                    regie.garde(&cle, &lot, pci, bar)?;
+                    (regie.cible(&cle, &lot)? == c).then_some(())?;
+                    let v = acquits::admise(&regie.unite(), c, alias.as_mut())?;
+                    prolonger(&mut route, v)?;
+                    (!regie.irq().incident()).then_some(())
+                };
+                // Aucun déréférencement de cfg ou vue avant cette borne.
+                controle()?;
+                let mut port =
+                    unsafe { Port::lier(cle, cfg, vue, bar.1, bar.0, pci.0, pci.1, titres)? };
+                port.prendre_sous_garde(&cle, &mut controle)?;
+                controle()?;
+                regie.irq().ouvrir().then_some(())?;
+                Some((port, c, alias, route?))
+            })();
+            let Some((port, c, alias, route)) = prise else {
+                regie.irq().bloquer();
+                regie.isoler(&cle);
+                return Err(Refus::Quarantaine);
+            };
+            let mut r = Self {
+                origine: Some((c, alias)),
+                route_prise: Some(route),
+                port,
+                regie,
+                lot: Some(lot),
+                bloque: false,
+            };
+            if r.interdit(&cle) {
+                return Err(Refus::Quarantaine);
+            }
+            Ok(r)
         }
 
         /// Veto supplémentaire pour toute utilisation sous le même verrou.
@@ -798,7 +877,12 @@ pub(crate) mod retrait {
                 || !self.regie.irq().ouvert()
                 || self.origine.as_mut().is_none_or(|(c, a)| {
                     borne(&self.port, &self.regie, cle, lot, *c).is_none()
-                        || acquits::admise(&self.regie.unite(), *c, a.as_mut()).is_none()
+                        || acquits::admise(&self.regie.unite(), *c, a.as_mut())
+                            .and_then(|v| match self.route_prise {
+                                Some(_) => prolonger(&mut self.route_prise, v),
+                                None => Some(()),
+                            })
+                            .is_none()
                 })
             {
                 self.isoler();
@@ -870,6 +954,10 @@ pub(crate) mod retrait {
                 acquits::admise(&r.unite(), *c, a.as_mut())
             };
             let origine = controle(r, false)?;
+            // Une liaison historique déjà prise ne suffit pas à autoriser
+            // une activité. Conserver la destination observée dès la prise.
+            self.route_prise?;
+            prolonger(&mut self.route_prise, origine)?;
             let mut dernier = origine;
             let mut tente = false;
             let mut acquis = false;
@@ -903,6 +991,13 @@ pub(crate) mod retrait {
         }
 
         pub(crate) fn retirer(&mut self, cle: &K) -> Result<R::Lot, Refus> {
+            if self.route_prise.is_some()
+                && self.lot.is_some()
+                && *cle == self.port.cle
+                && self.interdit(cle)
+            {
+                return Err(Refus::Quarantaine);
+            }
             self.retirer_avec(cle, None, |_, _, _, _, _| Some(()))
         }
         fn retirer_avec(
@@ -941,6 +1036,14 @@ pub(crate) mod retrait {
             }
             self.lot.take().ok_or(Refus::Quarantaine)
         }
+    }
+
+    fn prolonger(route: &mut Option<(u32, u32)>, v: (u32, u32)) -> Option<()> {
+        if route.is_some_and(|(d, s)| d != v.0 || v.1 < s) {
+            return None;
+        }
+        *route = Some(v);
+        Some(())
     }
 
     fn borne<K, R: Autorite<K>>(
