@@ -23,6 +23,14 @@ impl Suivi {
     pub fn ouvert(&self) -> bool {
         self.0.load(Acquire) & !MASQUE == OUVERT
     }
+    // Une première prise requiert un suivi vierge. Un suivi gelé peut
+    // être fermé sans incident, un suivi scellé conserver un décompte.
+    pub(crate) fn disponible_pour_prise(&self) -> bool {
+        self.0.load(Acquire) == 0
+    }
+    pub(crate) fn ouvrir_pour_prise(&self) -> bool {
+        self.0.compare_exchange(0, OUVERT, AcqRel, Acquire).is_ok()
+    }
     pub fn bloquer(&self) {
         self.0.fetch_or(FAUTE, AcqRel);
     }
@@ -72,13 +80,22 @@ mod tests {
     #[test]
     fn retrait_et_alarme_persistante() {
         let s = Suivi::neuf();
+        assert!(s.disponible_pour_prise());
+        assert!(s.ouvrir_pour_prise());
+        assert!(!s.disponible_pour_prise());
+        assert!(s.geler());
+        assert!(!s.disponible_pour_prise());
+        assert!(!s.ouvrir_pour_prise());
+        assert!(s.sceller());
         assert!(!s.sceller());
         for _ in 0..2 {
             assert!(s.ouvrir());
             assert!(!s.ouvrir());
             s.signaler(true);
             assert!(s.geler());
-            assert!(s.sceller())
+            assert!(s.sceller());
+            assert!(!s.disponible_pour_prise());
+            assert!(!s.ouvrir_pour_prise());
         }
         assert_eq!(s.nombre(), 2);
         s.signaler(true);

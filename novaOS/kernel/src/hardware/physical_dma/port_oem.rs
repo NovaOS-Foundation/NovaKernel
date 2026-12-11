@@ -823,18 +823,19 @@ pub(crate) mod retrait {
                 assert!(!core::mem::needs_drop::<R::Lot>());
             }
             let prise = (|| {
+                regie.irq().disponible_pour_prise().then_some(())?;
                 let c = regie.cible(&cle, &lot)?;
                 let mut alias = regie.alias(&cle, &lot)?;
                 let mut route = None;
                 let mut controle = || {
-                    if regie.irq().ouvert() || regie.irq().incident() || c.pci != pci {
+                    if !regie.irq().disponible_pour_prise() || c.pci != pci {
                         return None;
                     }
                     regie.garde(&cle, &lot, pci, bar)?;
                     (regie.cible(&cle, &lot)? == c).then_some(())?;
                     let v = acquits::admise(&regie.unite(), c, alias.as_mut())?;
                     prolonger(&mut route, v)?;
-                    (!regie.irq().incident()).then_some(())
+                    regie.irq().disponible_pour_prise().then_some(())
                 };
                 // Aucun déréférencement de cfg ou vue avant cette borne.
                 controle()?;
@@ -842,7 +843,7 @@ pub(crate) mod retrait {
                     unsafe { Port::lier(cle, cfg, vue, bar.1, bar.0, pci.0, pci.1, titres)? };
                 port.prendre_sous_garde(&cle, &mut controle)?;
                 controle()?;
-                regie.irq().ouvrir().then_some(())?;
+                regie.irq().ouvrir_pour_prise().then_some(())?;
                 Some((port, c, alias, route?))
             })();
             let Some((port, c, alias, route)) = prise else {
