@@ -566,6 +566,16 @@ pub mod partage {
         pub piece: [u8; 32],
     }
 
+    // Une Observation peut provenir directement de Surveillance, sans passer
+    // par Chronique. Les quatre sources exigent des pièces propres à la borne.
+    fn pieces_fraiches(prefixe: &[Intervalle], pieces: &[[u8; 32]; 4]) -> bool {
+        pieces.iter().enumerate().all(|(i, piece)| {
+            *piece != [0; 32]
+                && !pieces[..i].contains(piece)
+                && !prefixe.iter().any(|x| x.pieces.contains(piece))
+        })
+    }
+
     pub struct Chronique {
         lien: Liaison,
         garde: [u8; 32],
@@ -610,14 +620,15 @@ pub mod partage {
             {
                 return None;
             }
-            for (i, m) in mesures.iter().enumerate() {
+            let pieces = mesures.map(|m| m.piece);
+            if !pieces_fraiches(&self.lignes, &pieces) {
+                return None;
+            }
+            for m in &mesures {
                 if m.debut != debut
                     || m.fin != fin
                     || m.generation != self.lien.generation
                     || m.incidents != 0
-                    || m.piece == [0; 32]
-                    || mesures[..i].iter().any(|a| a.piece == m.piece)
-                    || self.lignes.iter().any(|x| x.pieces.contains(&m.piece))
                 {
                     return None;
                 }
@@ -661,7 +672,7 @@ pub mod partage {
                 debut,
                 fin,
                 phase,
-                pieces: mesures.map(|m| m.piece),
+                pieces,
                 carte,
                 lien: self.lien,
                 garde: self.garde,
@@ -1247,11 +1258,13 @@ pub mod partage {
             let mut fin = j.last().map_or(0, |x| x.fin);
             let mut phase = j.last().map(|x| x.phase);
             use Passage::*;
-            for x in &o.intervalles[j.len()..] {
+            for (i, x) in o.intervalles.iter().enumerate().skip(j.len()) {
+                let prefixe = &o.intervalles[..i];
                 if x.debut != fin
                     || x.fin <= fin
                     || x.lien != l
-                    || x.pieces.contains(&[0; 32])
+                    || !pieces_fraiches(prefixe, &x.pieces)
+                    || (x.phase == SortieEfi && prefixe.last()?.carte != x.carte)
                     || x.garde != self.attendu.garde
                     || x.carte == [0; 32]
                     || !matches!(

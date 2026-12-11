@@ -442,7 +442,12 @@ mod partage {
                     carte: l.carte_finale,
                     lien: l,
                     garde: voisin.garde,
-                    pieces: [[8; 32]; 4],
+                    pieces: core::array::from_fn(|source| {
+                        let mut piece = [0; 32];
+                        piece[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+                        piece[8] = source as u8;
+                        piece
+                    }),
                 })
                 .collect(),
             sid: c.iter().map(|c| c.sid).collect(),
@@ -686,6 +691,39 @@ mod partage {
             }),
             Err(Refus::Permission)
         );
+        // Une reprise peut changer la carte. La sortie doit sceller la dernière,
+        // sans emprunter deux fois la même pièce, même sur une autre source.
+        {
+            let mut a = neuf();
+            a.j[0].carte = [9; 32];
+            let mut g = inv
+                .reprendre_protegee(&mut a, voisin, b, &lot, &ponts, false)
+                .unwrap();
+            g.verifier(b, &lot).unwrap();
+        }
+        for faute in 0..5 {
+            let mut a = neuf();
+            match faute {
+                0 => a.j[1].pieces[3] = a.j[1].pieces[0],
+                1 => a.j[4].pieces[2] = a.j[0].pieces[1],
+                2 => a.j[1].carte = [9; 32],
+                3 => a.j[5].pieces[0] = a.j[4].pieces[3],
+                _ => a.j[6].pieces[3] = a.j[0].pieces[0],
+            }
+            let issue = inv
+                .reprendre_protegee(&mut a, voisin, b, &lot, &ponts, false)
+                .err();
+            // La sixième tranche est lue juste avant la réservation, la
+            // septième juste après. Aucun accès ne doit suivre le doute.
+            let reserve = faute == 4;
+            let attendu = if reserve {
+                Issue::Quarantaine
+            } else {
+                Issue::Refus
+            };
+            assert_eq!(issue, Some(attendu), "journal incohérent {faute}");
+            assert_eq!((a.reserve, a.isole, a.etapes), (reserve, reserve, 0));
+        }
         for faute in 0..16 {
             let mut a = neuf();
             match faute {
