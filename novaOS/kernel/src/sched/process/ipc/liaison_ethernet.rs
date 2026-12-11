@@ -268,7 +268,25 @@ pub(in crate::sched::process) mod avis {
         }
     }
 
-    pub(in crate::sched::process) fn armer(
+    pub(in crate::sched::process) fn commande(p: Pid, cle: u64, wire: &mut [u8]) -> Res<()> {
+        let op = *wire.first().ok_or(BAD_ARGUMENT)?;
+        with(|s| avant(&mut s.ipc, p, cle, op))?;
+        dma::commande_ethernet(p.number, cle, wire).map_err(|e| match e {
+            dma::Error::Denied => DENIED,
+            _ => REFUSED,
+        })?;
+        match op {
+            2 => {
+                let route = dma::source_ethernet(p.number, cle).ok_or(REVOKED)?;
+                with(|s| armer(s, p, cle, route))
+            }
+            // Seule la réussite du contrôle de descripteur solde l'opération.
+            3 => with(|s| solde(&mut s.ipc, p, cle)),
+            _ => Ok(()),
+        }
+    }
+
+    fn armer(
         s: &mut Core,
         p: Pid,
         cle: u64,
@@ -299,7 +317,7 @@ pub(in crate::sched::process) mod avis {
         relever(s, src.generation)
     }
 
-    pub(in crate::sched::process) fn avant(d: &mut Domain, p: Pid, cle: u64, op: u8) -> Res<()> {
+    fn avant(d: &mut Domain, p: Pid, cle: u64, op: u8) -> Res<()> {
         let a = d.avis.ok_or(REVOKED)?;
         let g = a.source.generation;
         if !a.inscrit(p, cle, g) {
@@ -334,7 +352,7 @@ pub(in crate::sched::process) mod avis {
         }
     }
 
-    pub(in crate::sched::process) fn solde(d: &mut Domain, p: Pid, cle: u64) -> Res<()> {
+    fn solde(d: &mut Domain, p: Pid, cle: u64) -> Res<()> {
         let a = d.avis.ok_or(REVOKED)?;
         let g = a.source.generation;
         if !a.inscrit(p, cle, g) || a.etat(d)? != 0 || a.annonce.is_none() || a.base.is_none() {
