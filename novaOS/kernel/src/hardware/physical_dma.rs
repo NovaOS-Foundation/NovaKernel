@@ -35,6 +35,277 @@ pub(crate) mod lecture;
 #[path = "physical_dma/tables.rs"]
 pub(crate) mod tables;
 
+// Remise fermée : même texte dans la projection hôte et dans la cible A8.
+// Aucune construction de provenance dans les produits Live.
+#[cfg(all(
+    target_os = "none",
+    target_arch = "x86_64",
+    feature = "live-admission-a8"
+))]
+#[allow(dead_code)]
+pub(in crate::hardware) mod continuite {
+    use super::{Token, natif::reservation as r};
+    use crate::memory::firmware::mmio::mac_passif::{
+        RemiseMac,
+        delegation::{Enfant, Epoque},
+    };
+    use core::cell::Cell;
+    use novaos_vtd_multi::{Inventaire, Mapping, PontIsole, remise_plateforme::partage as p};
+    use p::cooperation as c;
+
+    type Controle<T> = core::result::Result<T, &'static str>;
+
+    // Entrées de l'émetteur de provenance indépendant. Une égalité, notamment
+    // celle du préfixe imposé par partage, ne constitue pas cette pièce.
+    pub(super) struct Designation<'a> {
+        pub epoque: Epoque,
+        pub carte: &'a [u8],
+        pub pas: usize,
+        pub enfant: Enfant,
+        pub agents: c::Cible,
+        pub patrimoine: p::Patrimoine<'a>,
+        pub bail: p::Bail,
+        pub lot: &'a [Mapping],
+        pub destination: u32,
+        pub canal: u64,
+    }
+
+    // Le dépositaire conserve l'exclusion de l'origine à la sortie du rappel
+    // et mémorise toute interruption, même si les valeurs sont rétablies.
+    pub(super) struct Periode {
+        perdue: Cell<bool>,
+        emise: Cell<bool>,
+    }
+    impl Periode {
+        pub(super) fn rompre(&self) {
+            self.perdue.set(true);
+        }
+    }
+    pub(super) struct Piece<'a> {
+        designation: Designation<'a>,
+        periode: &'a Periode,
+    }
+    #[cfg(all(test, not(target_os = "none")))]
+    impl Periode {
+        pub(super) fn laboratoire() -> Self {
+            Self {
+                perdue: Cell::new(false),
+                emise: Cell::new(false),
+            }
+        }
+        pub(super) fn simuler<'a>(&'a self, designation: Designation<'a>) -> Option<Piece<'a>> {
+            (!self.emise.replace(true) && !self.perdue.get()).then_some(Piece {
+                designation,
+                periode: self,
+            })
+        }
+    }
+
+    // Aucun résultat transportable vers publier, installer, ouvrir ou armer.
+    pub(super) struct Suivi<'a, S: c::Destinataire> {
+        piece: Piece<'a>,
+        garde: p::GardeRam<'a, S>,
+        recu: &'a r::Recu,
+        token: Token,
+    }
+
+    pub(super) fn recevoir<'a, S: c::Destinataire>(
+        origine: &mut Option<Piece<'a>>,
+        inv: &Inventaire<'_>,
+        preuve: c::Remise<'_>,
+        sorties: &[(u64, [u8; 32], bool)],
+        notifications: usize,
+        source: &'a mut S,
+        patrimoine: p::Patrimoine<'a>,
+        ponts: &[PontIsole],
+        x2: bool,
+        token: Token,
+        recu: &'a r::Recu,
+    ) -> Controle<Suivi<'a, S>> {
+        // Retrait du guichet même sur refus. Pas de nouvelle tentative avec
+        // une autre clé, carte, incarnation ou réservation.
+        let piece = origine.take().ok_or("provenance absente ou consommee")?;
+        let d = &piece.designation;
+        let l = patrimoine.vue.lien;
+        let e = d.epoque;
+        let b = d.bail;
+        let (cible, destination, lot) = recu.vue(token).map_err(|_| "reservation fermee")?;
+        if piece.periode.perdue.get()
+            || d.patrimoine != patrimoine
+            || e.boot != l.boot
+            || e.generation != l.generation
+            || e.producteur == [0; 32]
+            || e.generation == 0
+            || d.carte.is_empty()
+            || d.pas < 40
+            || d.carte.len() % d.pas != 0
+            || sorties.last().copied()
+                != Some((
+                    u64::try_from(e.cle_efi).map_err(|_| "cle EFI")?,
+                    l.carte_finale,
+                    true,
+                ))
+        {
+            return Err("origine, periode ou sortie EFI");
+        }
+        let (segment, bus, devfn) = d.enfant.adresse;
+        if d.canal == 0
+            || d.destination != destination
+            || d.lot != lot
+            || crate::boot_id::current() != Some(b.demarrage)
+            || b.demarrage != cible.boot
+            || b.incarnation != cible.incarnation
+            || b.titulaire != cible.titulaire
+            || b.epoque != cible.epoque
+            || b.epoque != e.generation
+            || b.source.segment != segment
+            || b.source.rid != u16::from_be_bytes([bus, devfn])
+            || (segment, b.source.rid, l.unite) != (cible.segment, cible.sid, cible.unite)
+            || b.pci != (d.enfant.ident, d.enfant.classe)
+            || b.pci != cible.pci
+            || (b.bar.debut, b.bar.octets) != d.enfant.bar
+            || b.service != cible.service
+            || b.did != cible.did
+            || b.index != cible.index
+            || b.vecteur != cible.vecteur
+        {
+            return Err("enfant, titulaire ou ressources");
+        }
+        let preuve = preuve
+            .recouper_sorties(sorties, notifications)
+            .ok_or("journal EFI")?;
+        let garde = inv
+            .reprendre_cooperative_ram(preuve, d.agents, source, patrimoine, b, lot, ponts, x2)
+            .map_err(|_| "cooperation sans continuite")?;
+        if piece.periode.perdue.get() {
+            return Err("periode rompue");
+        }
+        Ok(Suivi {
+            piece,
+            garde,
+            recu,
+            token,
+        })
+    }
+
+    // Le seul accès au rapprochement final passe par la désignation du
+    // gestionnaire, puis par le Gel couvrant effectivement le même enfant.
+    pub(super) struct Confronte<'a, S: c::Destinataire>(Suivi<'a, S>);
+
+    impl<'a, S: c::Destinataire> Suivi<'a, S> {
+        pub(super) fn confronter(
+            mut self,
+            etat: &crate::memory::firmware::mmio::mac_passif::delegation::Etat<'_>,
+        ) -> Controle<Confronte<'a, S>> {
+            let d = &self.piece.designation;
+            if self.piece.periode.perdue.get()
+                || etat.epoque != d.epoque
+                || etat.enfant != d.enfant
+                || etat.carte != d.carte
+                || etat.pas != d.pas
+            {
+                return Err("designation du gestionnaire");
+            }
+            let (_, _, pages) = self
+                .recu
+                .vue(self.token)
+                .map_err(|_| "reservation perdue")?;
+            self.garde
+                .verifier_pour(Some(d.patrimoine.vue.lien), d.bail, pages)
+                .map_err(|_| "historique avant transfert")?;
+            if self.piece.periode.perdue.get() {
+                return Err("periode rompue");
+            }
+            Ok(Confronte(self))
+        }
+    }
+
+    impl<S: c::Destinataire> Confronte<'_, S> {
+        // Appelé sous le Gel exclusif, après retrait des fenêtres CPU.
+        // Aucune allocation du moniteur ni relecture du gestionnaire sous UNITES.
+        pub(super) fn controler<K, A: r::Publication<K>>(
+            self,
+            mac: &RemiseMac<'_>,
+            canal: u64,
+            cle: &K,
+            regie: &mut A,
+            lot: &mut A::Lot,
+        ) -> Controle<()> {
+            let Suivi {
+                piece,
+                mut garde,
+                recu,
+                token,
+            } = self.0;
+            let d = &piece.designation;
+            let e = mac.enfant();
+            let lien = d.patrimoine.vue.lien;
+            if piece.periode.perdue.get()
+                || d.canal != canal
+                || d.epoque != mac.epoque()
+                || d.enfant != e
+                || lien.unite != mac.unite()
+            {
+                return Err("transfert et domaine discordants");
+            }
+            mac.verifier_carte(d.carte, d.pas)?;
+            let (_, _, pages) = recu.vue(token).map_err(|_| "lot perime")?;
+            garde
+                .verifier_pour(Some(lien), d.bail, pages)
+                .map_err(|_| "historique interrompu")?;
+            mac.verifier()?;
+            let remise = r::RemiseFermee {
+                boot: d.bail.demarrage,
+                unite: mac.unite(),
+                adresse: e.adresse,
+                pci: (e.ident, e.classe),
+                bar: e.bar,
+            };
+            let cap = mac.capacites;
+            if cap.gsts != lien.gsts
+                || cap.fsts != 0
+                || !cap.racine
+                || cap.mode_racine != 0
+                || cap.file != Some(true)
+                || cap.interruptions != Some(true)
+            {
+                return Err("etat DRHD discordant");
+            }
+            let periode = piece.periode;
+            let bail = d.bail;
+            // La dernière comparaison sous UNITES consomme la pièce. Aucun
+            // rappel du producteur, changement d'objet ou second titre possible.
+            r::verifier_remise_fermee(
+                token,
+                recu,
+                &remise,
+                canal,
+                cle,
+                regie,
+                lot,
+                move |unite, commande| {
+                    let piece = piece;
+                    commande & 0x407 == 0x402
+                        && (unite.version, unite.cap, unite.ecap)
+                            == (cap.version, cap.cap, cap.ecap)
+                        && !piece.periode.perdue.get()
+                        && crate::boot_id::current() == Some(piece.designation.bail.demarrage)
+                },
+            )
+            .map_err(|_| "veto du domaine ferme")?;
+            garde
+                .verifier_pour(Some(lien), bail, pages)
+                .map_err(|_| "historique au retour")?;
+            mac.verifier()?;
+            if periode.perdue.get() {
+                return Err("periode rompue au retour");
+            }
+            Ok(())
+        }
+    }
+}
+// Fin de la remise fermée.
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Group {
     pub unit: u64,

@@ -4024,6 +4024,67 @@ pub(in crate::hardware) mod reservation {
             self.publier_controle(canal, cle, regie, lot, cycle, borne, None)
         }
 
+        // Même précondition de registre pour le constat de remise et la
+        // publication. Aucun contexte ou IRTE du lot n'est encore présent.
+        fn domaine_ferme<'s>(
+            &self,
+            slot: &'s mut [Unite],
+            token: Token,
+        ) -> Result<(&'s mut Unite, usize)> {
+            let index = usize::from(self.cible.index);
+            let mut vecteurs = slot
+                .iter()
+                .flat_map(|u| &u.domaines)
+                .filter(|d| d.irq.is_some_and(|(_, v)| v == VECTEUR));
+            let seul = vecteurs.next().is_some() && vecteurs.next().is_none();
+            let (u, k) = chercher(slot, token.group)?;
+            verifier_sous_verrou(u, k, token, self)?;
+            if !seul
+                || index >= 256
+                || !destination_valide(u, self.destination)
+                || u.domaines
+                    .iter()
+                    .enumerate()
+                    .any(|(i, d)| i != k && d.irq.is_some_and(|(j, _)| j == index))
+            {
+                u.domaines[k].quarantaine = true;
+                return Err(Error::Quarantined);
+            }
+            Ok((u, k))
+        }
+
+        fn verifier_accord<K, A: Publication<K>>(
+            &self,
+            canal: u64,
+            cle: &K,
+            regie: &A,
+            lot: &A::Lot,
+            phase: Phase,
+            initial: &mut Option<(u64, usize)>,
+        ) -> Option<(u64, usize)> {
+            let c = self.cible;
+            let bar = regie.verifier_publication(
+                cle,
+                lot,
+                canal,
+                c,
+                self.destination,
+                &self.lot,
+                phase,
+            )?;
+            if bar.0 == 0
+                || bar.1 == 0
+                || bar.0.checked_add(u64::try_from(bar.1).ok()?).is_none()
+                || *initial.get_or_insert(bar) != bar
+                || regie.cible(cle, lot)? != c
+                || !regie.irq().disponible_pour_prise()
+            {
+                return None;
+            }
+            regie.garde(cle, lot, c.pci, bar)?;
+            Some(bar)
+        }
+
         fn publier_controle<K, A: Publication<K>>(
             &mut self,
             canal: u64,
@@ -4047,50 +4108,12 @@ pub(in crate::hardware) mod reservation {
             }
             let mut slot = UNITES.lock();
             let c = self.cible;
-            let index = usize::from(c.index);
-            let mut vecteurs = slot
-                .iter()
-                .flat_map(|u| &u.domaines)
-                .filter(|d| d.irq.is_some_and(|(_, v)| v == VECTEUR));
-            let seul = vecteurs.next().is_some() && vecteurs.next().is_none();
-            let Ok((u, k)) = chercher(&mut slot, self.token.group) else {
+            let Ok((u, k)) = self.domaine_ferme(&mut slot, self.token) else {
                 return Issue::Conserve(Avant);
             };
-            if verifier_sous_verrou(u, k, self.token, self).is_err() {
-                return Issue::Conserve(Avant);
-            }
-            if !seul
-                || index >= 256
-                || !destination_valide(u, self.destination)
-                || u.domaines
-                    .iter()
-                    .enumerate()
-                    .any(|(i, d)| i != k && d.irq.is_some_and(|(j, _)| j == index))
-            {
-                u.domaines[k].quarantaine = true;
-                return Issue::Conserve(Avant);
-            }
             let mut initial = None;
             let mut accord = |phase| {
-                let bar = regie.verifier_publication(
-                    cle,
-                    lot,
-                    canal,
-                    c,
-                    self.destination,
-                    &self.lot,
-                    phase,
-                )?;
-                if bar.0 == 0
-                    || bar.1 == 0
-                    || bar.0.checked_add(u64::try_from(bar.1).ok()?).is_none()
-                    || *initial.get_or_insert(bar) != bar
-                    || regie.cible(cle, lot)? != c
-                    || !regie.irq().disponible_pour_prise()
-                {
-                    return None;
-                }
-                regie.garde(cle, lot, c.pci, bar)?;
+                let bar = self.verifier_accord(canal, cle, regie, lot, phase, &mut initial)?;
                 if let Some(verifier) = &mut continuite {
                     let vue = VuePubliee {
                         canal,
@@ -4640,6 +4663,122 @@ pub(in crate::hardware) mod reservation {
             )?;
         }
         Ok(())
+    }
+
+    /// Projection de l'enfant PI/GCD retenu dans le gel du gestionnaire.
+    /// Le superviseur vérifie séparément, sous le même emprunt, la liaison
+    /// de ce démarrage court à l'époque EFI complète et sa continuité.
+    /// Ce constat ne porte aucun droit et ne se substitue pas à la régie.
+    pub(in crate::hardware) struct RemiseFermee {
+        pub boot: [u8; 16],
+        pub unite: u64,
+        pub adresse: (u16, u8, u8),
+        pub pci: (u32, u32),
+        pub bar: (u64, u64),
+    }
+
+    impl RemiseFermee {
+        fn rapprocher(&self, cible: acquits::Cible) -> Option<(u64, usize)> {
+            let (segment, bus, devfn) = self.adresse;
+            let (base, taille) = self.bar;
+            let mac = profil(self.pci.0, self.pci.1)?;
+            let n = usize::try_from(taille).ok()?;
+            let fin = base.checked_add(taille)?;
+            (self.boot == cible.boot
+                && self.unite == cible.unite
+                && self.unite != 0
+                && self.unite % PAGE as u64 == 0
+                && segment == cible.segment
+                && u16::from_be_bytes([bus, devfn]) == cible.sid
+                && self.pci == cible.pci
+                && base != 0
+                && n.is_power_of_two()
+                && n >= mac.minimum()
+                && base % taille == 0
+                && !(base..fin).contains(&self.unite))
+            .then_some((base, n))
+        }
+    }
+
+    /// Contrôle d'éligibilité uniquement, avant tout effet. Le superviseur
+    /// conserve le titulaire et le gel pendant l'appel et son contrôle de
+    /// sortie. Aucune attestation réutilisable ne sort de ce contrôle.
+    /// La publication éventuelle repasse par toutes ses propres bornes.
+    pub(in crate::hardware) fn verifier_remise_fermee<K, A: Publication<K>>(
+        token: Token,
+        recu: &Recu,
+        remise: &RemiseFermee,
+        canal: u64,
+        cle: &K,
+        regie: &mut A,
+        lot: &mut A::Lot,
+        conclure: impl FnOnce(ProfilUnite, u16) -> bool,
+    ) -> Result<()> {
+        exige(token == recu.token && recu.detention.is_none())?;
+        let bar = remise.rapprocher(recu.cible).ok_or(Error::Denied)?;
+        // Comme à la publication, acquérir la vue d'alias avant UNITES
+        // (allocation possible) et la conserver jusqu'à la sortie.
+        let alias = regie.alias(cle, lot).ok_or(Error::Denied)?;
+        exige(alias.as_ref() == [recu.cible.sid])?;
+        let mut slot = UNITES.lock();
+        let (u, k) = recu.domaine_ferme(&mut slot, token)?;
+        recu.verifier_accord(canal, cle, regie, lot, Phase::Avant, &mut Some(bar))
+            .ok_or(Error::Denied)?;
+        verifier_sous_verrou(u, k, token, recu)?;
+        // Dernier veto sur l'état épinglé, sous UNITES. Aucune allocation,
+        // reprise de verrou, réentrée, attente IPC ou délégation.
+        let accord = conclure(u.profil, u.domaines[k].identites[0].commande);
+        drop(slot);
+        exige(accord)
+    }
+
+    #[test]
+    fn remise_fermee_fonction_et_etendue_exactes() {
+        for pci in [(0x15fc8086, 0x02000020), (0xe0a11969, 0x02000010)] {
+            let cible = acquits::Cible {
+                boot: [17; 16],
+                titulaire: 9,
+                incarnation: 2,
+                epoque: 3,
+                unite: 0x1000,
+                segment: 7,
+                sid: 0xab05,
+                pci,
+                did: 1,
+                index: 6,
+                vecteur: VECTEUR,
+                service: [0; 4],
+            };
+            let mut r = RemiseFermee {
+                boot: cible.boot,
+                unite: cible.unite,
+                adresse: (7, 0xab, 5),
+                pci,
+                bar: (0x80000000, 0x20000),
+            };
+            assert_eq!(r.rapprocher(cible), Some((0x80000000, 0x20000)));
+            for adresse in [(8, 0xab, 5), (7, 0xba, 5), (7, 0xab, 4)] {
+                r.adresse = adresse;
+                assert_eq!(r.rapprocher(cible), None);
+            }
+            r.adresse = (7, 0xab, 5);
+            for bar in [
+                (0, 0x20000),
+                (0x80000000, 0),
+                (0x80000000, 0x1000),
+                (0x80000000, 0x30000),
+                (0x80001000, 0x20000),
+                (u64::MAX - 0x1ffff, 0x20000),
+            ] {
+                r.bar = bar;
+                assert_eq!(r.rapprocher(cible), None);
+            }
+            r.bar = (0x80000000, 0x20000);
+            r.unite = 0x80001000;
+            let mut meme_unite = cible;
+            meme_unite.unite = r.unite;
+            assert_eq!(r.rapprocher(meme_unite), None);
+        }
     }
 
     pub(in crate::hardware) fn verifier(token: Token, r: &Recu) -> Result<()> {
