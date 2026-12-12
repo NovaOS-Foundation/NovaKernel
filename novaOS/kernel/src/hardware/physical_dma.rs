@@ -100,6 +100,8 @@ pub(in crate::hardware) mod continuite {
     pub(super) struct Piece<'a> {
         designation: Designation<'a>,
         periode: &'a Periode,
+        #[cfg(feature = "ethernet-oem-amont-ram")]
+        amont: &'a crate::amont::Lien,
     }
     #[cfg(any(all(test, not(target_os = "none")), feature = "ethernet-oem-ferme-ram"))]
     impl Periode {
@@ -109,10 +111,17 @@ pub(in crate::hardware) mod continuite {
                 emise: Cell::new(false),
             }
         }
-        pub(super) fn simuler<'a>(&'a self, designation: Designation<'a>) -> Option<Piece<'a>> {
+        pub(super) fn simuler<'a>(
+            &'a self,
+            designation: Designation<'a>,
+            #[cfg(feature = "ethernet-oem-amont-ram")]
+            amont: &'a crate::amont::Lien,
+        ) -> Option<Piece<'a>> {
             (!self.emise.replace(true) && !self.perdue.get()).then_some(Piece {
                 designation,
                 periode: self,
+                #[cfg(feature = "ethernet-oem-amont-ram")]
+                amont,
             })
         }
     }
@@ -301,6 +310,16 @@ pub(in crate::hardware) mod continuite {
                 lot,
                 move |unite, commande| {
                     let piece = piece;
+                    #[cfg(feature = "ethernet-oem-amont-ram")]
+                    {
+                        let d = &piece.designation;
+                        if !piece.amont.consommer(
+                            d.bail.demarrage, d.epoque.boot, d.bail.pci,
+                            d.patrimoine.vue.lien.unite, d.bail.titulaire, d.canal,
+                        ) {
+                            return false;
+                        }
+                    }
                     commande & 0x407 == 0x402
                         && (unite.version, unite.cap, unite.ecap)
                             == (cap.version, cap.cap, cap.ecap)

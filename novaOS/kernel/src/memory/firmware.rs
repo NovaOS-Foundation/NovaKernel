@@ -263,3 +263,212 @@ pub(crate) fn files_voisin() -> Result<usize> {
         Ok(debut as usize)
     })
 }
+
+// Remise du seul banc EFI réseau. Les pages de retrait, de stockage et
+// d'éducation ne fournissent ni la pièce ni son témoin de sortie.
+#[cfg(all(target_arch = "x86_64", feature = "ethernet-oem-amont-ram"))]
+pub(crate) mod remise_oem {
+    use super::{EntryType, Error, PAGE, PHYS_MASK, SCRATCH, paging};
+    use crate::liaison::{BASE, Demande, Import, TAILLE};
+    use alloc::vec::Vec;
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    // Après la fenêtre du banc PCIe 2 (0x0600_0000..0x0604_0000).
+    const PAGES: [u64; 2] = [BASE, BASE + PAGE];
+    const FIN: u64 = BASE + 2 * PAGE;
+    const _: () = assert!(
+        TAILLE as u64 == PAGE && BASE % PAGE == 0 && BASE >= 0x0604_0000 && FIN <= PHYS_MASK + PAGE
+    );
+    static TENTEE: AtomicBool = AtomicBool::new(false);
+
+    // Contrôle plus strict que le lecteur ACPI général. Une seule entrée
+    // couvrante par page, même si les descriptions concurrentes sont NVS.
+    fn unique(regions: impl Iterator<Item = (u64, u64, bool)>) -> bool {
+        let mut vues = [false; 2];
+        for (adresse, octets, nvs) in regions {
+            let Some(fin) = adresse.checked_add(octets) else {
+                return false;
+            };
+            for (page, vue) in PAGES.into_iter().zip(&mut vues) {
+                if octets != 0 && adresse < page + PAGE && page < fin {
+                    if *vue || !nvs || adresse > page || fin < page + PAGE || fin > PHYS_MASK + PAGE
+                    {
+                        return false;
+                    }
+                    *vue = true;
+                }
+            }
+        }
+        vues == [true, true]
+    }
+
+    fn disponible() -> bool {
+        if crate::smp::index() != 0 || crate::smp::ONLINE.load(Ordering::Acquire) != 1 {
+            return false;
+        }
+        crate::heap::with_pages(|m| {
+            let vide = |va| matches!(m.space.descriptor(&m.frames, va), Err(Error::Missing));
+            if !m.frames.map.is_empty()
+                || m.frames.reclaimed != 0
+                || (m.image.physical < FIN && BASE < m.image.pa(m.image.end))
+                || !vide(SCRATCH)
+                || !unique(
+                    m.frames
+                        .regions()
+                        .map(|e| (e.base, e.length, e.entry_type == EntryType::ACPI_NVS)),
+                )
+            {
+                return Err(Error::Reserved);
+            }
+            for page in PAGES {
+                let va = m
+                    .frames
+                    .info
+                    .offset
+                    .checked_add(page)
+                    .ok_or(Error::Geometry)?;
+                if !paging::kernel_address(va) || !vide(va) {
+                    return Err(Error::Reserved);
+                }
+            }
+            Ok(())
+        })
+        .is_ok()
+    }
+
+    // Aucun emprunt de NVS n'est remis au consommateur. Les deux copies
+    // ne prouvent pas l'absence d'une mutation intermédiaire non observable.
+    fn capturer(
+        prise: &AtomicBool,
+        verifier: impl Fn() -> bool,
+        mut lire: impl FnMut(u64, &mut [u8]) -> bool,
+    ) -> Result<Vec<u8>, &'static str> {
+        if prise.swap(true, Ordering::AcqRel) {
+            return Err("import NVS consomme");
+        }
+        if !verifier() {
+            return Err("emplacement NVS");
+        }
+        // Deux pages conservées et une relecture sur le tas privé du BSP.
+        let mut v = Vec::new();
+        v.try_reserve_exact(3 * TAILLE).map_err(|_| "memoire NVS")?;
+        v.resize(3 * TAILLE, 0);
+        let (brut, copie) = v.split_at_mut(2 * TAILLE);
+        for (adresse, page) in PAGES.into_iter().zip(brut.chunks_exact_mut(TAILLE)) {
+            if !lire(adresse, page) {
+                return Err("lecture NVS");
+            }
+        }
+        for (adresse, page) in PAGES.into_iter().zip(brut.chunks_exact(TAILLE)) {
+            if !lire(adresse, copie) {
+                return Err("relecture NVS");
+            }
+            if copie != page {
+                return Err("instabilite NVS");
+            }
+        }
+        if !verifier() {
+            return Err("emplacement NVS");
+        }
+        v.truncate(2 * TAILLE);
+        Ok(v)
+    }
+
+    pub(crate) fn importer(attendu: &Demande) -> Result<Import, &'static str> {
+        let pages = capturer(&TENTEE, disponible, |adresse, out| {
+            super::copy_firmware(adresse, out, |k| k == EntryType::ACPI_NVS)
+        })?;
+        let (piece, temoin) = pages.split_at(TAILLE);
+        crate::liaison::verifier(
+            attendu,
+            piece.try_into().map_err(|_| "pages NVS")?,
+            temoin.try_into().map_err(|_| "pages NVS")?,
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn couverture_unique_des_deux_pages_avant_lecture() {
+            let piece = (BASE, PAGE, true);
+            let temoin = (BASE + PAGE, PAGE, true);
+            let paires = (BASE, 2 * PAGE, true);
+            assert!(unique([piece, temoin].into_iter()));
+            assert!(unique([temoin, piece].into_iter()));
+            assert!(unique(
+                [(BASE - 1, 1, false), paires, (FIN, 1, false)].into_iter()
+            ));
+            for mauvaise in [
+                (0x0600_0000, 2 * PAGE, true),
+                (BASE, 2 * PAGE - 1, true),
+                (BASE + 1, 2 * PAGE - 1, true),
+                (BASE, 2 * PAGE, false),
+                (BASE, PHYS_MASK + 2 * PAGE - BASE, true),
+                piece,
+                temoin,
+            ] {
+                assert!(!unique([mauvaise].into_iter()));
+            }
+            for mauvaise in [
+                piece,
+                temoin,
+                (BASE - 1, 2, false),
+                (FIN - 1, 1, true),
+                (u64::MAX, 1, true),
+            ] {
+                assert!(!unique([paires, mauvaise].into_iter()));
+                assert!(!unique([mauvaise, paires].into_iter()));
+            }
+        }
+
+        #[test]
+        fn une_tentative_meme_sur_refus() {
+            for cas in 0..=8 {
+                let prise = AtomicBool::new(false);
+                let mut n = 0;
+                let visites = core::cell::Cell::new(0);
+                let resultat = capturer(
+                    &prise,
+                    || {
+                        visites.set(visites.get() + 1);
+                        cas != 1 && !(cas == 8 && visites.get() == 2)
+                    },
+                    |adresse, page| {
+                        assert_eq!(adresse, PAGES[n % 2]);
+                        assert_eq!(page.len(), TAILLE);
+                        page.fill(1 + (n % 2) as u8);
+                        n += 1;
+                        if (cas == 6 && n == 3) || (cas == 7 && n == 4) {
+                            page[TAILLE - 1] ^= 1;
+                        }
+                        cas != n + 1
+                    },
+                );
+                let (lectures, cause) = match cas {
+                    0 => (4, None),
+                    1 => (0, Some("emplacement NVS")),
+                    2 | 3 => (cas - 1, Some("lecture NVS")),
+                    4 | 5 => (cas - 1, Some("relecture NVS")),
+                    6 | 7 => (cas - 3, Some("instabilite NVS")),
+                    8 => (4, Some("emplacement NVS")),
+                    _ => unreachable!(),
+                };
+                assert_eq!(n, lectures);
+                if let Some(erreur) = cause {
+                    assert_eq!(resultat.unwrap_err(), erreur);
+                } else {
+                    let brut = resultat.unwrap();
+                    assert_eq!(brut.len(), 2 * TAILLE);
+                    assert!(brut[..TAILLE].iter().all(|b| *b == 1));
+                    assert!(brut[TAILLE..].iter().all(|b| *b == 2));
+                }
+                assert_eq!(
+                    capturer(&prise, || panic!(), |_, _| panic!()).unwrap_err(),
+                    "import NVS consomme"
+                );
+            }
+        }
+    }
+}

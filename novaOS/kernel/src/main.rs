@@ -12,6 +12,12 @@ mod instance_abi;
 mod arch;
 mod boot;
 mod boot_id;
+#[cfg(feature = "ethernet-oem-amont-ram")]
+#[path = "../../tests/efi_cooperation/liaison.rs"]
+mod liaison;
+#[cfg(feature = "ethernet-oem-amont-ram")]
+#[path = "../../tests/vtd_natif/amont_bsp.rs"]
+mod amont;
 #[cfg(all(target_arch = "x86_64", feature = "live-admission-a8"))]
 mod admission_a8;
 #[cfg(feature = "ethernet-oem-ferme-ram")]
@@ -135,6 +141,8 @@ fn main_thread() {
     live_video::jalon(live_video::ORDONNANCEUR);
     smp_stage!(Bsp);
     boot_id::init();
+    #[cfg(feature = "ethernet-oem-amont-ram")]
+    let passage = amont::initialiser(boot::scenario()).expect("entrée de laboratoire amont");
     // Le diagnostic capture les tables tant que le chargeur les possède, sur le BSP seul.
     #[cfg(all(target_arch = "x86_64", feature = "net-q35-lab"))]
     if matches!(boot::scenario(), b"net-q35-relais" | b"net-q35-retrait") || (cfg!(feature="net-ethernet-lab") && boot::scenario()==b"net-q35-ethernet") {
@@ -326,7 +334,13 @@ fn main_thread() {
     }
     #[cfg(feature = "ethernet-oem-ferme-ram")]
     if let Some(cas) = scenario.strip_prefix(b"ethernet-oem-ram-") {
-        sched::process::ipc::thread_probe::ethernet::ferme::executer(cas);
+        #[cfg(feature = "ethernet-oem-amont-ram")]
+        let cas = cas.split(|&x| x == b':').next().unwrap();
+        sched::process::ipc::thread_probe::ethernet::ferme::executer(
+            cas,
+            #[cfg(feature = "ethernet-oem-amont-ram")]
+            passage,
+        );
         hal::cpu::halt()
     }
     #[cfg(all(feature = "ethernet-oem-ram", not(any(feature="voisin-oem-q35", feature="ethernet-oem-ferme-ram"))))]
