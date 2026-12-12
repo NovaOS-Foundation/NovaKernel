@@ -984,6 +984,7 @@ pub(crate) mod ethernet {
                 b"perte-alx" => (true, 1),
                 b"wait" => (false, 2),
                 b"revocation" => (true, 3),
+                b"bmsr-final-tgp" | b"bmsr-final-alx" => (cas.ends_with(b"alx"), 23),
                 b"incomplet-tgp" | b"incomplet-alx" => (cas.ends_with(b"alx"), 14),
                 b"cent-tgp" | b"cent-alx" => (cas.ends_with(b"alx"), 15),
                 b"proposition-tgp" | b"proposition-alx" => (cas.ends_with(b"alx"), 16),
@@ -1173,7 +1174,7 @@ pub(crate) mod ethernet {
                     4 | 9 => [2; 6],
                     5 => [257; 6],
                     6 => [513; 6],
-                    3 | 14..=22 => [0; 6],
+                    3 | 14..=23 => [0; 6],
                     _ => [1; 6],
                 }
             );
