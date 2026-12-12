@@ -2324,6 +2324,8 @@ pub(in crate::hardware) mod reservation {
 
     #[derive(Clone, Copy)]
     enum Operation<'a> {
+        #[cfg(feature = "ethernet-oem-ram")]
+        Lien(invite::CommandeLien<'a>),
         Active(DemandeActive<'a>),
         Identifier,
         Controle,

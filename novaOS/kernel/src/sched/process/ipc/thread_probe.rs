@@ -984,6 +984,15 @@ pub(crate) mod ethernet {
                 b"perte-alx" => (true, 1),
                 b"wait" => (false, 2),
                 b"revocation" => (true, 3),
+                b"incomplet-tgp" | b"incomplet-alx" => (cas.ends_with(b"alx"), 14),
+                b"cent-tgp" | b"cent-alx" => (cas.ends_with(b"alx"), 15),
+                b"proposition-tgp" | b"proposition-alx" => (cas.ends_with(b"alx"), 16),
+                b"relecture-tgp" | b"relecture-alx" => (cas.ends_with(b"alx"), 17),
+                b"copie-tgp" | b"copie-alx" => (cas.ends_with(b"alx"), 18),
+                b"retour-tgp" | b"retour-alx" => (cas.ends_with(b"alx"), 19),
+                b"resolution-tgp" | b"resolution-alx" => (cas.ends_with(b"alx"), 20),
+                b"coupure-tgp" | b"coupure-alx" => (cas.ends_with(b"alx"), 21),
+                b"fermeture-tgp" | b"fermeture-alx" => (cas.ends_with(b"alx"), 22),
                 b"trames-tgp" | b"trames-alx" => (cas.ends_with(b"alx"), 10),
                 b"capacite-tgp" | b"capacite-alx" => (cas.ends_with(b"alx"), 11),
                 b"longueur-tgp" | b"longueur-alx" => (cas.ends_with(b"alx"), 12),
@@ -1036,7 +1045,7 @@ pub(crate) mod ethernet {
                 enfant: enfant.clone(),
                 trace: trace.clone(),
                 identite: id,
-                avant_armement: mode == 3,
+                avant_armement: matches!(mode, 3 | 22),
                 mode,
                 alx,
                 canal: cle,
@@ -1154,7 +1163,7 @@ pub(crate) mod ethernet {
                 issue,
                 Outcome::Exit(if matches!(mode, 1 | 7 | 13) { 125 } else { 0 })
             );
-            assert_eq!(trace.prises(), u64::from(mode != 3));
+            assert_eq!(trace.prises(), u64::from(mode != 3 && mode < 14));
             assert_eq!(
                 trace.comptes(),
                 match mode {
@@ -1164,7 +1173,7 @@ pub(crate) mod ethernet {
                     4 | 9 => [2; 6],
                     5 => [257; 6],
                     6 => [513; 6],
-                    3 => [0; 6],
+                    3 | 14..=22 => [0; 6],
                     _ => [1; 6],
                 }
             );
@@ -1204,7 +1213,7 @@ pub(crate) mod ethernet {
             adresse: u64,
             taille: u64,
         ) -> Res<u64> {
-            use ram::ActionRam::{Armer, Avis as Signaler, Deposer, Fermer, Observer, Solder};
+            use ram::ActionRam::{Avis as Signaler, Deposer, Fermer, Observer, Solder};
             let taille = usize::try_from(taille).map_err(|_| BAD_ARGUMENT)?;
             if !(128..=128 + ram::MAX_OCTETS).contains(&taille) || adresse % 8 != 0 {
                 return Err(BAD_ARGUMENT);
@@ -1247,7 +1256,7 @@ pub(crate) mod ethernet {
                     let extra = match (w[0], w[1]) {
                         (1, 0) if (14..=ram::MAX_OCTETS).contains(&utile) && capacite == 0 => utile,
                         (3, 0 | 1) if utile == 0 && (1..=ram::MAX_OCTETS).contains(&capacite) => capacite,
-                        (1, 1) | (2 | 4 | 5 | 8, _) if utile == 0 && capacite == 0 => 0,
+                        (1, 1) | (2 | 4 | 5 | 6 | 8, _) if utile == 0 && capacite == 0 => 0,
                         _ => return Err(BAD_ARGUMENT),
                     };
                     if taille != 128 + extra || (w[0] == 1 && w[48..112] != [0; 64]) {
@@ -1294,7 +1303,23 @@ pub(crate) mod ethernet {
                             u32::from_le_bytes(w[a + 3..a + 7].try_into().unwrap()),
                         )
                     });
-                    appliquer_ram(&ep.enfant, cle, Some(m), None, false, &mut w, &mut [])
+                    let issue = appliquer_ram(&ep.enfant, cle, Some(m), None, false, &mut w, &mut []);
+                    if issue != Verdict::Programme { return Err(REFUSED); }
+                    let sortie = core::cell::Cell::new(None);
+                    let lecture = lier_ram(&ep.enfant, cle, ram::CommandeLien::Observer(&sortie));
+                    let (epoque,id,image) = sortie.get().filter(|_| lecture == Verdict::Maintenu).ok_or(REFUSED)?;
+                    w[32..112].fill(0);
+                    w[32..40].copy_from_slice(&epoque.to_le_bytes());
+                    w[40..44].copy_from_slice(&id.to_le_bytes());
+                    for (dst,mot) in w[44..96].chunks_exact_mut(4).zip(image) {
+                        dst.copy_from_slice(&mot.to_le_bytes());
+                    }
+                    issue
+                }
+                6 if !rx && w[2..8] == [0;6] && rang == 0 && w[42] <= 1 && w[43..112] == [0;69] => {
+                    let proposition = ram::CommandeLien::Preparer {epoque:mot(32),
+                        mbits:u16::from_le_bytes([w[40],w[41]]), duplex:w[42]==1};
+                    lier_ram(&ep.enfant, cle, proposition)
                 }
                 1 | 2 | 3 | 4 | 8 => {
                     if (op == 8 && (rx || rang != 0 || w[2] != 0))
@@ -1348,7 +1373,7 @@ pub(crate) mod ethernet {
                 _ => return Err(BAD_ARGUMENT),
             };
             let comptes = ep.trace.comptes();
-            if !notifications || remarquable(rang) || op == 8 || op == 5 {
+            if !notifications || remarquable(rang) || matches!(op, 5 | 6 | 8) {
                 hal::log(format_args!(
                     "OEM portal pid={} op={op} rx={rx} issue={recu:?} comptes={comptes:?}",
                     p.number
@@ -1356,7 +1381,7 @@ pub(crate) mod ethernet {
             }
             if !matches!(
                 (op, recu),
-                (5, Verdict::Programme) | (1..=4, Verdict::Maintenu) | (8, Verdict::Rendu)
+                (5, Verdict::Programme) | (1..=4 | 6, Verdict::Maintenu) | (8, Verdict::Rendu)
             ) {
                 if notifications && op == 2 && recu == Verdict::Refus {
                     with(|s| {
@@ -1400,6 +1425,9 @@ pub(crate) mod ethernet {
                     return false;
                 };
                 heap::with_pages(|m| {
+                    // Échec imposé au point de copie. Aucun octet de réponse
+                    // remis et aucune consommation de l'autorisation.
+                    if op == 6 && ep.mode == 18 { return Ok(false); }
                     Ok(livres <= taille - 128 && e.writable(m, adresse, taille)
                         && e.copy_to_user(m, adresse, &w)
                         && (livres == 0 || e.copy_to_user(m, corps, &retour[..livres])))
@@ -1407,6 +1435,7 @@ pub(crate) mod ethernet {
                 .unwrap_or(false)
             });
             if !copie {
+                if op == 6 { hal::log(format_args!("LIEN copie refusee pid={}",p.number)); }
                 with(|s| s.ipc.clore_prive(SignalPrive::Fermeture(titre)));
                 return Err(BAD_ADDRESS);
             }
@@ -1460,6 +1489,9 @@ pub(crate) mod ethernet {
             }
             if op == 5 {
                 hal::log(format_args!("OEM copie pid={} programmation=128", p.number));
+            }
+            if op == 6 {
+                hal::log(format_args!("LIEN copie configuration pid={} octets=128",p.number));
                 if ep.avant_armement {
                     with(|s| {
                         if let Ok(n) = s.ipc.lookup(p, cle, SEND) {
@@ -1467,7 +1499,7 @@ pub(crate) mod ethernet {
                         }
                     });
                 }
-                let issue = appliquer_ram(&ep.enfant, cle, None, Some(Armer), false, &mut w, &mut []);
+                let issue = lier_ram(&ep.enfant, cle, ram::CommandeLien::ApresCopie);
                 hal::log(format_args!(
                     "OEM armement pid={} issue={issue:?} prises={}",
                     p.number,

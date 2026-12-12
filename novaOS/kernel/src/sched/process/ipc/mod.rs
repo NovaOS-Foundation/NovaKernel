@@ -365,6 +365,11 @@ pub(super) mod depot_prive {
             && s.processes.get(t.pid).space.is_some()
     }
     #[cfg(feature = "ethernet-oem-ram")]
+    pub(super) fn lier_ram(enfant: &Child, cle: u64,
+        commande: crate::hardware::physical_dma::natif::invite::CommandeLien<'_>) -> Issue {
+        conduire_oem(enfant, cle, Mode::Reprise, |r, borne| r.lien_ram(cle, commande, borne))
+    }
+    #[cfg(feature = "ethernet-oem-ram")]
     pub(super) fn appliquer_ram(
         enfant: &Child,
         canal: u64,
