@@ -794,8 +794,11 @@ pub(crate) mod ethernet {
         // L'épingle n'est ni un reçu de domaine ni une seconde table de droits.
         use crate::hardware::physical_dma::natif::{Issue as Verdict, invite as ram};
         use alloc::sync::Arc;
-        pub(crate) struct Lancement(Pid, u64, bool, bool, u64, ram::InjectionAlx);
+        pub(crate) struct Lancement(Pid, u64, bool, bool, u64, ram::InjectionAlx,
+            #[cfg(not(feature="voisin-oem-q35"))] Option<(u64, [u64; 4])>);
         impl Lancement {
+            #[cfg(not(feature="voisin-oem-q35"))]
+            pub(crate) fn precedent(&self) -> Option<(u64, [u64; 4])> { self.6 }
             pub(crate) fn mode(&self) -> u64 { self.4 }
             pub(crate) fn injection(&self) -> ram::InjectionAlx { self.5 }
             pub(crate) fn donnees(&self) -> (u64, u64, bool, bool) {
@@ -977,15 +980,28 @@ pub(crate) mod ethernet {
                 .as_ref()
                 .is_some_and(|e| heap::with_pages(|m| Ok(e.read_data(m, 19))).ok() == Some(1))
         }
+        // Des identifiants périmés pour les refus. Aucun emprunt à Core.
+        struct Ancien {
+            canal: u64,
+            identite: [u64; 4],
+            livraison: LivraisonOem,
+        }
+
         #[cfg(not(feature="voisin-oem-q35"))]
-        pub(crate) fn campagne_oem(cas: &[u8]) { campagne_interne(cas) }
+        pub(crate) fn campagne_oem(cas: &[u8]) {
+            if let Some(ancien) = campagne_interne(cas, None) {
+                assert!(campagne_interne(cas, Some(ancien)).is_none());
+            }
+        }
 
         #[cfg(feature="voisin-oem-q35")]
         pub(crate) fn campagne_voisin(cas: &[u8], stockage: &mut crate::hardware::relais::hybride::Session) {
-            campagne_interne(cas, stockage)
+            assert!(campagne_interne(cas, None, stockage).is_none());
         }
 
-        fn campagne_interne(cas: &[u8], #[cfg(feature="voisin-oem-q35")] stockage: &mut crate::hardware::relais::hybride::Session) {
+        fn campagne_interne(cas: &[u8], ancien: Option<Ancien>,
+            #[cfg(feature="voisin-oem-q35")] stockage: &mut crate::hardware::relais::hybride::Session,
+        ) -> Option<Ancien> {
             let (alx, mode) = match cas {
                 b"tgp" => (false, 0),
                 b"alx" => (true, 0),
@@ -993,6 +1009,14 @@ pub(crate) mod ethernet {
                 b"perte-alx" => (true, 1),
                 b"wait" => (false, 2),
                 b"revocation" => (true, 3),
+                #[cfg(not(feature="voisin-oem-q35"))]
+                b"perte-active-tgp" | b"perte-active-alx" => (cas.ends_with(b"alx"), if ancien.is_some() { 27 } else { 24 }),
+                #[cfg(not(feature="voisin-oem-q35"))]
+                b"perte-due-tgp" | b"perte-due-alx" => (cas.ends_with(b"alx"), 25),
+                #[cfg(not(feature="voisin-oem-q35"))]
+                b"perte-breve-tgp" | b"perte-breve-alx" => (cas.ends_with(b"alx"), 26),
+                #[cfg(not(feature="voisin-oem-q35"))]
+                b"suivi-incomplet-tgp" | b"suivi-incomplet-alx" => (cas.ends_with(b"alx"), 28),
                 b"bmsr-final-tgp" | b"bmsr-final-alx" => (cas.ends_with(b"alx"), 23),
                 b"incomplet-tgp" | b"incomplet-alx" => (cas.ends_with(b"alx"), 14),
                 b"cent-tgp" | b"cent-alx" => (cas.ends_with(b"alx"), 15),
@@ -1037,7 +1061,9 @@ pub(crate) mod ethernet {
                 _ => ram::InjectionAlx::Aucune,
             };
             let residu_rx = injection == ram::InjectionAlx::AutreRx;
-            let lancement = Lancement(pid, cle, alx, matches!(mode, 2 | 9), mode, injection);
+            let lancement = Lancement(pid, cle, alx, matches!(mode, 2 | 9), mode, injection,
+                #[cfg(not(feature="voisin-oem-q35"))]
+                ancien.as_ref().map(|x| (x.livraison.titre.pid.number, x.identite)));
             hal::log(format_args!(
                 "OEM debut famille={} cas={mode} pid={} canal={cle} droits=SEND",
                 if alx { "ALX" } else { "TGP" },
@@ -1076,6 +1102,7 @@ pub(crate) mod ethernet {
             // Le tiers connaît le numéro de canal mais n'a ni la racine SEND ni
             // le PID du titulaire. Son ELF exécute vraiment PORTAL en Ring 3.
             let mut ancienne_reception = None;
+            let mut livraison_initiale = None;
             if mode >= 4 {
                 let rx = with(|s| {
                     let d = &mut s.ipc;
@@ -1098,10 +1125,39 @@ pub(crate) mod ethernet {
                         reveils: 0,
                         empreintes: [0xcbf29ce484222325;2],
                     });
+                    livraison_initiale = d.livraison_oem;
                     ancienne_reception = Some((rx,n.id,n.endpoint));
                     rx
                 });
                 word(pid, 9, Some(rx));
+            }
+            #[cfg(not(feature="voisin-oem-q35"))]
+            if mode >= 24 {
+                assert!(ram::reprise_interdite(pid.number, id, alx));
+                hal::log(format_args!("LIEN reprise prematuree refusee pid={}", pid.number));
+            }
+            if let Some(precedent) = ancien {
+                let l = precedent.livraison;
+                let nouveau = livraison_initiale.unwrap();
+                assert!(l.titre.pid.number != pid.number && cle != precedent.canal
+                    && nouveau.portail != l.portail && nouveau.cle != l.cle
+                    && nouveau.racine != l.racine && nouveau.endpoint != l.endpoint
+                    && id[2..] == precedent.identite[2..]
+                    && l.incarnation.checked_add(1) == Some(id[0])
+                    && l.epoque.checked_add(1) == Some(id[1]));
+                with(|s| {
+                    let ep = s.ipc.epingle_oem.as_ref().unwrap().clone();
+                    let avis = Avis { rx: true, rang: 1, cause: bit(alx, true) };
+                    assert_eq!(livrer(s, &ep, l.titre, avis, false), Err(REVOKED));
+                    assert_eq!(s.ipc.ends.get(nouveau.endpoint.slot()).bits, 0);
+                });
+                word(pid, 10, Some(precedent.canal));
+                word(pid, 11, Some(l.cle));
+                word(pid, 12, Some(l.incarnation));
+                word(pid, 13, Some(l.epoque));
+                hal::log(format_args!(
+                    "LIEN succession ancien={} pid={} inc={} epoque={} avis_perime=refuse reception=vide",
+                    l.titre.pid.number, pid.number, id[0], id[1]));
             }
             let tiers = launch(99, cle);
             let tiers_pid = tiers.0.number;
@@ -1143,6 +1199,34 @@ pub(crate) mod ethernet {
                     assert!(ticks() < limite, "délai OEM");
                     #[cfg(feature="voisin-oem-q35")]
                     stockage.progresser(&trace.veto, trace.prises()==1);
+                    #[cfg(not(feature="voisin-oem-q35"))]
+                    if mode == 25 {
+                        // La sonde se fait en contexte de thread, hors de Core.
+                        // La fermeture revalide le même Child et le même RECEIVE.
+                        let bloque = with(|s| {
+                            let l = s.ipc.livraison_oem?;
+                            let (a, Etape::Differee) = l.attente? else { return None };
+                            a.rx.then_some((l, destinataire_bloque(s, l)?))
+                        });
+                        if let Some((l, fil)) = bloque {
+                            hal::log(format_args!("LIEN attente pid={} fil={fil} rx=true", pid.number));
+                            let verdict = lier_ram(&enfant, cle, ram::CommandeLien::Attente);
+                            assert!(matches!(verdict, Verdict::Conserve(_)));
+                            with(|s| {
+                                let d = s.ipc.livraison_oem.unwrap();
+                                assert!(d.titre == l.titre && d.endpoint == l.endpoint
+                                    && d.attente == l.attente && d.incarnation == id[0] && d.epoque == id[1]
+                                    && s.ipc.titre_prive(pid, cle) == Some(l.titre)
+                                    && destinataire_bloque(s, d) == Some(fil));
+                                let n = s.ipc.lookup(pid, cle, SEND).unwrap();
+                                s.ipc.close(n);
+                                assert!(s.ipc.livraison_oem.is_none());
+                                s.flush_ipc();
+                                assert!(s.thread(fil).state == crate::sched::State::Ready);
+                            });
+                            hal::log(format_args!("LIEN annulation pid={} fil={fil} pret=true issue={verdict:?}",pid.number));
+                        }
+                    }
                     with(|s| {
                         let Some(l) = s.ipc.livraison_oem else { return };
                         let Some((a, phase)) = l.attente else { return };
@@ -1189,14 +1273,14 @@ pub(crate) mod ethernet {
                 issue,
                 Outcome::Exit(if residu_rx || veto_final { REFUSED } else if matches!(mode, 1 | 7 | 13) { 125 } else { 0 })
             );
-            assert_eq!(trace.prises(), u64::from(mode != 3 && mode < 14));
+            assert_eq!(trace.prises(), u64::from(!matches!(mode, 3 | 14..=23)));
             assert_eq!(
                 trace.comptes(),
                 match mode {
-                    1 | 7 | 8 | 12 | 13 => [1, 1, 1, 1, 0, 0],
+                    1 | 7 | 8 | 12 | 13 | 25 => [1, 1, 1, 1, 0, 0],
                     11 => [1, 1, 1, 1, 1, 0],
                     10 if residu_rx => [1, 0, 0, 0, 0, 0],
-                    10 => [2; 6],
+                    10 | 27 => [2; 6],
                     4 | 9 => [2; 6],
                     5 => [257; 6],
                     6 => [513; 6],
@@ -1204,7 +1288,7 @@ pub(crate) mod ethernet {
                     _ => [1; 6],
                 }
             );
-            let rendu = matches!(mode, 0 | 4..=6 | 10) && !residu_rx && !veto_final;
+            let rendu = matches!(mode, 0 | 4..=6 | 10 | 24 | 26 | 27) && !residu_rx && !veto_final;
             if rendu {
                 assert!(with(|s| s.ipc.oem.is_none()));
             } else {
@@ -1232,7 +1316,24 @@ pub(crate) mod ethernet {
                 hal::log(format_args!("OEM IPC tiers apres purge pid={} ancien={} racine_meme_case={} endpoint_meme_case={} reception=vide",nouveau.number,pid.number,racine_reutilisee,endpoint_reutilise));
             }
             ram::bilan(&lancement, rendu).expect("solde du registre OEM");
+            #[cfg(not(feature="voisin-oem-q35"))]
+            if mode >= 24 && mode != 24 {
+                assert!(ram::reprise_interdite(pid.number, id, alx));
+                hal::log(format_args!("LIEN nouvelle attribution refusee pid={}",pid.number));
+            }
             hal::log(format_args!("OEM fin cas={mode}"));
+            if mode == 24 {
+                let l = livraison_initiale.unwrap();
+                with(|s| {
+                    let d = &s.ipc;
+                    assert!(d.oem.is_none() && d.livraison_oem.is_none() && d.epingle_oem.is_none()
+                        && d.node(l.racine).is_none() && d.node(l.portail).is_none()
+                        && !d.ends.ids().any(|i| d.ends.get(i).owner == pid.number)
+                        && !d.waits.ids().any(|i| d.waits.get(i).pid == pid));
+                });
+                return Some(Ancien { canal: cle, identite: id, livraison: l });
+            }
+            None
         }
 
         pub(in crate::sched::process) fn portail_oem(
