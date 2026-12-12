@@ -1473,8 +1473,12 @@ pub(crate) mod retrait {
         chemin.verifier(r, Repos)?;
         r.drainer(cle)?;
         borne(p, r, cle, lot, cible)?;
+        // La régie ne remplace pas l'observation du Port pris. Même sans
+        // trafic, refuser une perte de SWFLAG, du masque INTx ou du repos
+        // avant de poursuivre le retrait de la route et des traductions.
+        p.detention()?;
+        p.repos()?;
         if let Some(avant) = repos {
-            p.repos()?;
             (r.repos_actif(cle)?.conforme(p.mac)? == avant).then_some(())?;
             borne(p, r, cle, lot, cible)?;
         }
@@ -1517,8 +1521,11 @@ pub(crate) mod retrait {
         borne(p, r, cle, lot, cible)?;
         r.fermer_sources(cle)?;
         borne(p, r, cle, lot, cible)?;
+        // Dernière observation locale après fermeture des sources, avant
+        // scellement. Le retour du Port interdit ensuite toute reprise.
+        p.detention()?;
+        p.repos()?;
         if let Some(debut) = repos {
-            p.repos()?;
             (r.repos_actif(cle)?.conforme(p.mac)? == debut).then_some(())?;
         }
         chemin.verifier(r, Sources)?;
