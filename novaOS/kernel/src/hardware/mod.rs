@@ -204,6 +204,11 @@ pub(crate) mod relais {
         c
     }
 
+    #[cfg(feature = "voisin-oem-q35")]
+    pub(crate) mod hybride {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/efi_cooperation/hybride.rs"));
+    }
+
     #[derive(Debug, PartialEq)]
     enum Fin {
         Lu,
@@ -218,6 +223,8 @@ pub(crate) mod relais {
         p: usize,
         c: usize,
         n: u32,
+        #[cfg(feature = "voisin-oem-q35")]
+        lecture: Option<hybride::Lecture>,
     }
     impl Bail {
         fn essayer(
@@ -252,7 +259,8 @@ pub(crate) mod relais {
             let sq = self.p + 8192 * q;
             let cq = sq + 4096 + 16 * i;
             let data = 0x5000 + 512 * suivant;
-            assert!(i < 2 && (!admin || NV));
+            assert!(i < if !admin && cfg!(feature = "voisin-oem-q35") { 3 } else { 2 });
+            assert!(!admin || NV);
             if NV {
                 let (op, ns, prp, a, b) = match (admin, i) {
                     (true, 0) => (5, 0, 0x4000, 0x70001, 3),
@@ -286,6 +294,8 @@ pub(crate) mod relais {
                 "SUITE EMET admin={} i={} lba={}",
                 admin as u8, i, lba
             ));
+            #[cfg(feature = "voisin-oem-q35")]
+            let soumission = (!admin).then(|| hybride::soumission(self.p, sq, i));
             assert!(!ARMEE.swap(true, SeqCst));
             if NV {
                 set(0x1000 + 8 * q, suivant)
@@ -360,6 +370,11 @@ pub(crate) mod relais {
                     }
                 }
             }
+            #[cfg(feature = "voisin-oem-q35")]
+            if let Some(commande) = soumission {
+                self.lecture = Some(commande.completion(self.p, i, cq, etat));
+                log(format_args!("HYB completion i={i} lba={lba} iova={data:x} cid_ou_slot={} etat={etat:x} irq={} octets_verifies=512", if NV {cid} else {0}, self.n));
+            }
             Fin::Lu
         }
 
@@ -384,7 +399,8 @@ pub(crate) mod relais {
             for i in (0..if NV { 16384 } else { 12288 }).step_by(4) {
                 w(self.p + i, 0)
             }
-            for i in (512..1536).step_by(4) {
+            let fin_donnees = if cfg!(feature = "voisin-oem-q35") { 2048 } else { 1536 };
+            for i in (512..fin_donnees).step_by(4) {
                 w(self.p + 16384 + i, 0xa5a5a5a5)
             }
             fence(SeqCst);
@@ -454,6 +470,8 @@ pub(crate) mod relais {
             p: memory::firmware::files_voisin().unwrap(),
             c,
             n: 0,
+            #[cfg(feature = "voisin-oem-q35")]
+            lecture: None,
         };
         // Profil terminal mono-BSP, porte IDT 227 dédiée. Ne jamais rendre
         // les pages, même après un second arrêt confirmé des moteurs.

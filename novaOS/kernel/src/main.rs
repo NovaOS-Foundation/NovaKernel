@@ -304,7 +304,7 @@ fn main_thread() {
     if scenario == b"smp-fp" {
         sched::process::fp_test();
     }
-    #[cfg(feature = "ethernet-oem-ram")]
+    #[cfg(all(feature = "ethernet-oem-ram", not(feature="voisin-oem-q35")))]
     if let Some(cas) = scenario.strip_prefix(b"ethernet-oem-ram-") {
         sched::process::ipc::thread_probe::ethernet::campagne_oem(cas);
         hal::cpu::halt()
@@ -797,7 +797,14 @@ mod retrait_efi {
         ));
         #[cfg(feature = "suite-pcie")]
         if ok {
+            #[cfg(not(feature = "voisin-oem-q35"))]
             crate::hardware::relais::executer(unite);
+            #[cfg(feature = "voisin-oem-q35")]
+            {
+                crate::boot_id::init();
+                crate::smp::launch();
+                crate::hardware::relais::hybride::executer(unite, r[27]);
+            }
         }
         // Sûreté : sortie isa-debug-exit du banc uniquement. Même le chemin
         // fermé garde les deux pages. Aucun appel de service UEFI après relais.

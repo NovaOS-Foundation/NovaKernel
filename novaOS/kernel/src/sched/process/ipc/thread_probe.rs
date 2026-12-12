@@ -977,7 +977,15 @@ pub(crate) mod ethernet {
                 .as_ref()
                 .is_some_and(|e| heap::with_pages(|m| Ok(e.read_data(m, 19))).ok() == Some(1))
         }
-        pub(crate) fn campagne_oem(cas: &[u8]) {
+        #[cfg(not(feature="voisin-oem-q35"))]
+        pub(crate) fn campagne_oem(cas: &[u8]) { campagne_interne(cas) }
+
+        #[cfg(feature="voisin-oem-q35")]
+        pub(crate) fn campagne_voisin(cas: &[u8], stockage: &mut crate::hardware::relais::hybride::Session) {
+            campagne_interne(cas, stockage)
+        }
+
+        fn campagne_interne(cas: &[u8], #[cfg(feature="voisin-oem-q35")] stockage: &mut crate::hardware::relais::hybride::Session) {
             let (alx, mode) = match cas {
                 b"tgp" => (false, 0),
                 b"alx" => (true, 0),
@@ -1038,6 +1046,8 @@ pub(crate) mod ethernet {
             let preparation = ram::preparer(&lancement).expect("origine RAM Q35");
             let trace = preparation.trace;
             let id = preparation.identite;
+            #[cfg(feature="voisin-oem-q35")]
+            stockage.reference(&trace.veto).expect("référence autonome avant publication");
             if let Err(mut recu) = confier_oem(&enfant, cle, preparation.recu) {
                 // Aucune publication. Un échec du contrôle d'annulation reste fatal
                 // au banc et n'autorise jamais la poursuite avec un autre propriétaire.
@@ -1131,6 +1141,8 @@ pub(crate) mod ethernet {
                 let limite = ticks() + 480 * u64::from(HZ);
                 while enfant.try_result().is_none() {
                     assert!(ticks() < limite, "délai OEM");
+                    #[cfg(feature="voisin-oem-q35")]
+                    stockage.progresser(&trace.veto, trace.prises()==1);
                     with(|s| {
                         let Some(l) = s.ipc.livraison_oem else { return };
                         let Some((a, phase)) = l.attente else { return };
@@ -1169,9 +1181,13 @@ pub(crate) mod ethernet {
                 trace.comptes(),
                 trace.prises()
             ));
+            #[cfg(feature="voisin-oem-q35")]
+            let veto_final = stockage.refus_attendu();
+            #[cfg(not(feature="voisin-oem-q35"))]
+            let veto_final = false;
             assert_eq!(
                 issue,
-                Outcome::Exit(if residu_rx { REFUSED } else if matches!(mode, 1 | 7 | 13) { 125 } else { 0 })
+                Outcome::Exit(if residu_rx || veto_final { REFUSED } else if matches!(mode, 1 | 7 | 13) { 125 } else { 0 })
             );
             assert_eq!(trace.prises(), u64::from(mode != 3 && mode < 14));
             assert_eq!(
@@ -1188,7 +1204,7 @@ pub(crate) mod ethernet {
                     _ => [1; 6],
                 }
             );
-            let rendu = matches!(mode, 0 | 4..=6 | 10) && !residu_rx;
+            let rendu = matches!(mode, 0 | 4..=6 | 10) && !residu_rx && !veto_final;
             if rendu {
                 assert!(with(|s| s.ipc.oem.is_none()));
             } else {
@@ -1294,6 +1310,8 @@ pub(crate) mod ethernet {
             if w[1] > 1 || (ep.mode < 10 && w[4..8] != [0; 4]) || w[112..] != [0; 16] {
                 return Err(BAD_ARGUMENT);
             }
+            #[cfg(feature="voisin-oem-q35")]
+            if !(1..=2).contains(&ep.trace.veto.phase()) { return Err(REVOKED) }
             let rang = mot(24);
             let a = Avis {
                 rx,
@@ -1364,6 +1382,18 @@ pub(crate) mod ethernet {
                             }
                             Ok(())
                         })?;
+                    }
+                    #[cfg(feature="voisin-oem-q35")]
+                    if op == 8 {
+                        // La copie de la demande et le titre sont contrôlés, aucune garde Core/UNITES
+                        // détenue. Fermer ici toute nouvelle entrée avant la troisième soumission.
+                        let limite = ticks()+10*u64::from(HZ);
+                        while ep.trace.veto.phase()==1 && ticks()<limite { sleep(1); }
+                        if !ep.trace.veto.ouvrir_retrait() { return Err(REVOKED) }
+                        hal::log(format_args!("HYB debut_retrait pid={} incarnation={}",p.number, ep.identite[0]));
+                        while ep.trace.veto.phase()==3 && ticks()<limite { sleep(1); }
+                        // appliquer_ram revalide l'épingle et le titre. En cas de veto, le
+                        // terminateur rencontre le refus sous UNITES avant sa décision de rendre.
                     }
                     let g = match op {
                         1 => Deposer {
@@ -1528,7 +1558,11 @@ pub(crate) mod ethernet {
     #[cfg(feature = "ethernet-oem-ram")]
     pub(in crate::sched::process::ipc) use oem::{Epingle, LivraisonOem, fermer_livraison};
     #[cfg(feature = "ethernet-oem-ram")]
-    pub(crate) use oem::{Lancement, campagne_oem};
+    pub(crate) use oem::Lancement;
+    #[cfg(all(feature="ethernet-oem-ram",not(feature="voisin-oem-q35")))]
+    pub(crate) use oem::campagne_oem;
+    #[cfg(feature="voisin-oem-q35")]
+    pub(crate) use oem::campagne_voisin;
 
     pub(crate) fn campagne() {
         // Les sept cas négatifs du plan gardent chacun leur cadre jusqu'à

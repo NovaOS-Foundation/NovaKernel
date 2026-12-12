@@ -14,9 +14,15 @@ fn main() {
     if env::var_os("CARGO_FEATURE_ETHERNET_OEM_RAM").is_some() {
         // Profil autonome mono-BSP, séparé de toute entrée Live, VT-d ou diagnostic.
         assert_eq!(env::var("TARGET").unwrap(), "x86_64-unknown-none", "OEM RAM réservé à Q35");
+        let hybride = env::var_os("CARGO_FEATURE_VOISIN_OEM_Q35").is_some();
+        if hybride {
+            assert_ne!(env::var_os("CARGO_FEATURE_VOISIN_NVME").is_some(),
+                       env::var_os("CARGO_FEATURE_VOISIN_AHCI").is_some(), "un seul voisin Q35");
+            println!("cargo::rerun-if-changed=../tests/efi_cooperation/hybride.rs");
+        }
         for (nom, _) in env::vars_os() {
             if let Some(f) = nom.to_str().and_then(|n| n.strip_prefix("CARGO_FEATURE_")) {
-                assert!(matches!(f, "ETHERNET_OEM_RAM" | "ETHERNET_BAIL_RAM" | "THREAD_PROBE" | "USER_FPU"),
+                assert!(matches!(f, "ETHERNET_OEM_RAM" | "ETHERNET_BAIL_RAM" | "THREAD_PROBE" | "USER_FPU") || (hybride && matches!(f, "VOISIN_OEM_Q35" | "SUITE_PCIE" | "VOISIN_PCIE" | "GARDE_EFI_VTD" | "RETRAIT_EFI_RAM" | "VOISIN_NVME" | "VOISIN_AHCI")),
                         "OEM RAM incompatible avec {}", f);
             }
         }

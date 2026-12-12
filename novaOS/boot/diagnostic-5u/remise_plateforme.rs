@@ -543,6 +543,16 @@ pub mod partage {
             pub statut: u16, // statut normalisé par le producteur indépendant
             pub donnees: [u8; 512],
         }
+        impl Lecture {
+            /// Rapproche une commande attribuée, son retour, son intervalle et le bloc complet.
+            /// La désignation du voisin, la provenance et la couverture restent à la charge de l'appelant.
+            pub fn conforme(&self, commande: Commande, lba: u64, fin: u64, attendu: &[u8; 512]) -> bool {
+                self.commande == commande && self.retour == commande && self.lba == lba
+                    && self.opcode == match commande { Commande::Nvme { .. } => 2, Commande::Ahci { .. } => 0x25 }
+                    && self.nombre_blocs == 1 && self.statut == 0
+                    && self.soumise < self.terminee && self.terminee <= fin && &self.donnees == attendu
+            }
+        }
         pub struct Observation {
             pub origine: Liaison,
             pub bail: Bail,
@@ -624,19 +634,7 @@ pub mod partage {
                     && e == r.compteurs[1]
                     && f == r.compteurs[2]
                     && n > r.compteurs[0]
-                    && q.commande == r.commande
-                    && q.retour == q.commande
-                    && q.lba == r.lba
-                    && q.opcode
-                        == match q.commande {
-                            Commande::Nvme { .. } => 0x02,
-                            Commande::Ahci { .. } => 0x25,
-                        }
-                    && q.nombre_blocs == 1
-                    && q.statut == 0
-                    && q.soumise < q.terminee
-                    && q.terminee <= o.fin
-                    && &q.donnees == r.donnees)
+                    && q.conforme(r.commande, r.lba, o.fin, r.donnees))
                     .then_some(())?;
                 if let Some((fin, ancien, soumise, terminee)) = self.derniere.get() {
                     (o.fin > fin
