@@ -11,6 +11,16 @@ use std::{
 };
 
 fn main() {
+    if env::var_os("CARGO_FEATURE_ETHERNET_VITESSES_RAM").is_some() {
+        for (nom, _) in env::vars_os() {
+            if let Some(f) = nom.to_str().and_then(|n| n.strip_prefix("CARGO_FEATURE_")) {
+                assert!(matches!(f, "ETHERNET_VITESSES_RAM" | "ETHERNET_NET4_RAM"
+                    | "ETHERNET_NET3_RAM" | "ETHERNET_NET2_RAM" | "ETHERNET_BAIL_RAM"
+                    | "THREAD_PROBE" | "USER_FPU"), "Vitesses RAM incompatibles avec {}", f);
+            }
+        }
+        println!("cargo::rerun-if-changed=../tests/vtd_natif/vitesses.rs");
+    }
     if env::var_os("CARGO_FEATURE_ETHERNET_OEM_RAM").is_some() {
         // Profil autonome mono-BSP, séparé de toute entrée Live, VT-d ou diagnostic.
         assert_eq!(env::var("TARGET").unwrap(), "x86_64-unknown-none", "OEM RAM réservé à Q35");

@@ -1,6 +1,9 @@
 //! Contrôleur du seul ELF admis par le profil thread-probe. L'application
 //! effectue elle-même les appels natifs et les vérifications dans CPL3/EL0.
 use super::*;
+#[cfg(feature = "ethernet-vitesses-ram")]
+#[path = "../../../../../tests/vtd_natif/vitesses.rs"]
+mod vitesses;
 
 fn launch(mode: u64, argument: u64) -> Child {
     let mut data = [0u8; 16];
@@ -1461,7 +1464,7 @@ pub(crate) mod ethernet {
                 }
                 6 if !rx && w[2..8] == [0;6] && rang == 0 && w[42] <= 1 && w[43..112] == [0;69] => {
                     let proposition = ram::CommandeLien::Preparer {epoque:mot(32),
-                        mbits:u16::from_le_bytes([w[40],w[41]]), duplex:w[42]==1};
+                        mbits:u64::from(u16::from_le_bytes([w[40],w[41]])), duplex:w[42]==1};
                     lier_ram(&ep.enfant, cle, proposition)
                 }
                 1 | 2 | 3 | 4 | 8 => {
@@ -2787,6 +2790,8 @@ pub(crate) mod ethernet {
                 origine: Origine,
                 registre: usize,
                 accord: Cell<Option<Accord>>,
+                #[cfg(feature = "ethernet-vitesses-ram")]
+                pub(super) vitesse: vitesses::Dialogue,
                 etat: Cell<Etat>,
             }
 
@@ -2807,6 +2812,11 @@ pub(crate) mod ethernet {
                     .then_some(())?;
                     self.etat.set(Etat::Publie);
                     Some(())
+                }
+
+                #[cfg(feature = "ethernet-vitesses-ram")]
+                pub(super) fn etape_vitesse(&self, arme: bool) -> bool {
+                    self.etat.get() == if arme { Etat::Arme } else { Etat::Programme }
                 }
 
                 pub(super) fn programme(&self, o: Origine, v: &Banque) -> Option<()> {
@@ -2844,6 +2854,8 @@ pub(crate) mod ethernet {
                         origine: o,
                         registre,
                         accord: Cell::new((o.0 >= 10).then_some(Accord(titre, o, registre))),
+                        #[cfg(feature = "ethernet-vitesses-ram")]
+                        vitesse: vitesses::Dialogue::neuf(),
                         etat: Cell::new(Etat::Reserve),
                     };
                     let depot = Depot::nouveau(titre, lot);
@@ -2920,6 +2932,8 @@ pub(crate) mod ethernet {
                 let b = d.bail.as_ref()?;
                 let s = b.suivi.as_ref()?;
                 let lot = s.courant(t, o)?;
+                #[cfg(feature = "ethernet-vitesses-ram")]
+                lot.vitesse.actif().then_some(())?;
                 (lot.etat.get() == Etat::Arme && s.banque.arme && b.phase == Phase::Libre && b.etape == 2)
                     .then_some(t)
             }
@@ -2933,13 +2947,15 @@ pub(crate) mod ethernet {
                 let s = b.suivi.as_mut()?;
                 let lot = s.courant(t, o)?;
                 (b.phase == Phase::Incertain
-                    && b.etape == 1
+                    && b.etape == if cfg!(feature = "ethernet-vitesses-ram") { 3 } else { 1 }
                     && lot.etat.get() == Etat::Programme
                     && !s.banque.arme
                     && s.banque.propre(o)
                     && s.interruption.vide())
                 .then_some(())?;
                 s.banque.routes(o)?;
+                #[cfg(feature = "ethernet-vitesses-ram")]
+                lot.vitesse.pret().then_some(())?;
                 let Accord(titre, origine, registre) = lot.accord.take()?;
                 (titre == t && origine == o && registre == lot.registre).then_some(())?;
                 lot.etat.set(Etat::Arme);
@@ -3275,7 +3291,8 @@ pub(crate) mod ethernet {
                 self.tx_len
             }
             pub(super) fn fin(&self, incident: bool, court: bool) -> bool {
-                (self.coupe, self.bloque, self.reprise) == (!court, !court, !court)
+                let pause = !court && !cfg!(feature = "ethernet-vitesses-ram");
+                (self.coupe, self.bloque, self.reprise) == (pause, pause, pause)
                     && self.refus
                     && self.fragment.is_none()
                     && if incident {
@@ -3414,10 +3431,12 @@ pub(crate) mod ethernet {
                         self.lien = false;
                         self.copie.extend_from_slice(page);
                     }
+                    #[cfg(not(feature = "ethernet-vitesses-ram"))]
                     (PAIR, 30, Propose) if n == 0 && self.lien && !self.coupe => {
                         self.lien = false;
                         self.coupe = true;
                     }
+                    #[cfg(not(feature = "ethernet-vitesses-ram"))]
                     (PAIR, 31, Propose) if n == 0 && !self.lien && self.bloque => {
                         self.lien = true;
                         self.reprise = true;
@@ -3619,6 +3638,12 @@ pub(crate) mod ethernet {
                 return Err(REFUSED);
             }
             if w[8..16] != g.to_le_bytes() {
+                #[cfg(feature = "ethernet-vitesses-ram")]
+                if role == PIL && w[0] == 6 && b.etape == 3 && w[8..16] == (g - 1).to_le_bytes() {
+                    let o = (g, key, b.cadre.alias(), b.intel);
+                    b.suivi.as_ref().unwrap().courant(titre?, o).ok_or(REVOKED)?.vitesse.ancien();
+                    return Err(REFUSED);
+                }
                 if role == PIL && w[0] == 5 {
                     let v = &b.suivi.as_ref().unwrap().banque;
                     let ancienne = u64::from_le_bytes(w[8..16].try_into().unwrap());
@@ -3635,6 +3660,76 @@ pub(crate) mod ethernet {
             }
             if b.commande_ram & (1 << 10) == 0 {
                 return Err(REFUSED);
+            }
+            #[cfg(feature = "ethernet-vitesses-ram")]
+            if (6..=9).contains(&w[0]) {
+                // Appels synchrones sous la même garde Core que les autres
+                // fragments NET4. Le SEND et son propriétaire ont été relus.
+                let o = (g, key, b.cadre.alias(), b.intel);
+                let u = b.suivi.as_ref().unwrap();
+                let l = u.courant(titre?, o).ok_or(REVOKED)?;
+                let op = w[0];
+                if role != PIL || b.titulaire != p || b.cle != key || b.noeud != noeud.id
+                    || b.phase != Phase::Libre || !(10..=19).contains(&g)
+                    || b.etape != (if op == 9 { 2 } else { 3 })
+                    || !l.etape_vitesse(op == 9) || u.banque.arme != (op == 9)
+                    || !u.banque.propre(o) || u.banque.routes(o).is_none()
+                    || w[1..8] != [0; 7] || w[25..] != [0; 103] {
+                    return Err(REFUSED);
+                }
+                let port = if b.intel { 1 } else { 2 };
+                let pid = p.number;
+                let d = &l.vitesse;
+                let mut reglage = None;
+                match op {
+                    6 => {
+                        let (capacites, support, pair, observe, duplex) =
+                            d.offre(g, &mut w).ok_or(REFUSED)?;
+                        hal::log(format_args!(
+                            "VIT offre g={g} pid={pid} port={port} capacites={capacites} support={support} pair={pair} observe={observe} duplex={}",
+                            u8::from(duplex)
+                        ));
+                    }
+                    7 => d.proposer(&mut w).ok_or(REFUSED)?,
+                    8 => {
+                        reglage = Some(d.confirmer(&w).ok_or(REFUSED)?);
+                        // Une copie échouée ferme la voie avant la consommation.
+                        b.phase = Phase::Incertain;
+                    }
+                    9 => {
+                        let (mbits, duplex) = d.pilote(&w).ok_or(REFUSED)?;
+                        hal::log(format_args!(
+                            "VIT pilote g={g} pid={pid} mbits={mbits} duplex={}", u8::from(duplex)
+                        ));
+                    }
+                    _ => return Err(REFUSED),
+                }
+                if !heap::with_pages(|m| Ok(e.copy_to_user(m, addr, &w))).unwrap() {
+                    b.phase = Phase::Incertain;
+                    u.banque.garde.set(false);
+                    return Err(BAD_ADDRESS);
+                }
+                if let Some((mbits, duplex, relu)) = reglage {
+                    let [ancien, discordant, sans_commun, relecture] = d.refus().map(u8::from);
+                    hal::log(format_args!(
+                        "VIT refus g={g} pid={pid} ancien={ancien} discordant={discordant} sans_commun={sans_commun} relecture={relecture} arme={}",
+                        u8::from(u.banque.arme)
+                    ));
+                    hal::log(format_args!(
+                        "VIT regle g={g} pid={pid} mbits={mbits} duplex={} relu={relu} copie=128",
+                        u8::from(duplex)
+                    ));
+                    // Relire le titre, le dépôt et la configuration après copie.
+                    actif::armer(&mut s.ipc, o).ok_or(REVOKED)?;
+                    assert!(actif::armer(&mut s.ipc, o).is_none());
+                    hal::log(format_args!("LOT arme g={g} pid={pid} seconde=refusee"));
+                    hal::log(format_args!(
+                        "VIT actif g={g} pid={pid} port={port} mbits={mbits} duplex={} seconde=refusee",
+                        u8::from(duplex)
+                    ));
+                    hal::log(format_args!("ANX actif g={g} pid={pid} copie=128"));
+                }
+                return Ok(128);
             }
             if w[0] == 5 {
                 if role != PIL {
@@ -3744,9 +3839,21 @@ pub(crate) mod ethernet {
                         hal::log(format_args!("LOT revoke g={g} apres_copie=1 arme=0"));
                         return Err(REFUSED);
                     }
-                    actif::armer(&mut s.ipc, o).ok_or(REVOKED)?;
-                    assert!(actif::armer(&mut s.ipc, o).is_none());
-                    hal::log(format_args!("LOT arme g={g} pid={} seconde=refusee", p.number));
+                    #[cfg(feature = "ethernet-vitesses-ram")]
+                    {
+                        if !(10..=19).contains(&g) {
+                            return Err(REFUSED);
+                        }
+                        b.etape = 3;
+                        b.phase = Phase::Libre;
+                        return Ok(128);
+                    }
+                    #[cfg(not(feature = "ethernet-vitesses-ram"))]
+                    {
+                        actif::armer(&mut s.ipc, o).ok_or(REVOKED)?;
+                        assert!(actif::armer(&mut s.ipc, o).is_none());
+                        hal::log(format_args!("LOT arme g={g} pid={} seconde=refusee", p.number));
+                    }
                 }
                 #[cfg(not(feature = "ethernet-net4-ram"))]
                 {
@@ -3755,8 +3862,11 @@ pub(crate) mod ethernet {
                     b.etape = 2;
                     b.phase = Phase::Libre;
                 }
-                hal::log(format_args!("ANX actif g={g} pid={} copie=128", p.number));
-                return Ok(128);
+                #[cfg(not(feature = "ethernet-vitesses-ram"))]
+                {
+                    hal::log(format_args!("ANX actif g={g} pid={} copie=128", p.number));
+                    return Ok(128);
+                }
             } else {
                 if b.etape != 2 {
                     return Err(REFUSED);
@@ -4513,7 +4623,9 @@ pub(crate) mod ethernet {
                 }
                 hal::log(format_args!(
                     "NET3 courtier g={g} tx={tx} rx={rx} empreinte={h:016x} ancienne=refusee lien={} en_vol={},{}",
-                    if court {
+                    if cfg!(feature = "ethernet-vitesses-ram") {
+                        "auto"
+                    } else if court {
                         "stable"
                     } else {
                         "coupe_refus_reprise"
