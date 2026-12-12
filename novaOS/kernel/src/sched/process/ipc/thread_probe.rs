@@ -829,6 +829,8 @@ pub(crate) mod ethernet {
         }
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Etape {
+            #[cfg(oem_autonome_ram)]
+            Source, // Prêt présent, aucune trame et aucun avis à ce stade.
             Verification,
             Differee,
             Envoyee,
@@ -895,7 +897,8 @@ pub(crate) mod ethernet {
         // Deux espaces de processus et deux racines IPC unidirectionnelles.
         // Le client reçoit les deux dérivations. Aucun titre PORTAL ou IRQ.
         #[cfg(feature="ethernet-oem-novanet-ram")]
-        fn installer_client(p: Pid, cle: u64, id: [u64;4], alx: bool, mode: u64) -> Child {
+        fn installer_client(p: Pid, cle: u64, id: [u64;4], alx: bool, mode: u64,
+                            #[cfg(oem_autonome_ram)] scenario: u64) -> Child {
             let _g = Guard::new();
             let enfant = create_image(spawn::thread_witness(), &[], None, None).unwrap();
             let c = enfant.0;
@@ -920,6 +923,8 @@ pub(crate) mod ethernet {
             for (pid, tx, rx) in [(p, rep, req), (c, envoi, retour)] {
                 word(pid, 16, Some(tx));
                 word(pid, 17, Some(rx));
+                #[cfg(oem_autonome_ram)]
+                word(pid, 18, Some(scenario));
             }
             hal::log(format_args!("NOVA liaison pilote={} client={} inc={} epoque={} port=71",
                 p.number, c.number, id[0], id[1]));
@@ -935,12 +940,17 @@ pub(crate) mod ethernet {
                 let valeurs: [u64;8] = core::array::from_fn(|i| word(pid, i+20, None));
                 let [bps, tx, rx, octets_tx, octets_rx, fnv_tx, fnv_rx, etat] = valeurs;
                 hal::log(format_args!("NOVA bilan role={role} pid={} bps={bps} tx={tx} rx={rx} octets_tx={octets_tx} octets_rx={octets_rx} fnv_tx={fnv_tx:016x} fnv_rx={fnv_rx:016x} etat={etat}", pid.number));
+                #[cfg(oem_autonome_ram)]
+                {
+                    let marques: [u64;10] = core::array::from_fn(|i| word(pid, i+30, None));
+                    hal::log(format_args!("NOVA fragments role={role} pid={} valeurs={marques:?}", pid.number));
+                }
                 valeurs
             };
             let client = lire("client", c);
             let service = lire("service", p);
             assert_eq!(client, service);
-            assert_eq!(client[7], if mode == 25 {3} else {2});
+            assert_eq!(client[7], if mode == 25 || (cfg!(oem_autonome_ram) && mode == 24) {3} else {2});
             word(c, 29, Some(1));
             word(p, 29, Some(1));
         }
@@ -1261,8 +1271,17 @@ pub(crate) mod ethernet {
             {
                 word(pid, i + 1, Some(x));
             }
+            #[cfg(oem_autonome_ram)]
+            let scenario = match mode {
+                10 => 1,
+                24 if cas.starts_with(b"rx-coupe-tx-") => 2,
+                24 => 3,
+                25 => 4,
+                27 => 5,
+                _ => unreachable!(),
+            };
             #[cfg(feature="ethernet-oem-novanet-ram")]
-            let client = installer_client(pid, cle, id, alx, mode);
+            let client = installer_client(pid, cle, id, alx, mode, #[cfg(oem_autonome_ram)] scenario);
             word(pid, 0, Some(91));
             if mode == 1 {
                 until(|| word(pid, 19, None) == 1);
@@ -1294,7 +1313,10 @@ pub(crate) mod ethernet {
                             hal::log(format_args!("OEM mort avis pid={} code=125", pid.number));
                             return None;
                         }
+                        #[cfg(not(oem_autonome_ram))]
                         (phase == Etape::Differee).then_some(())?;
+                        #[cfg(oem_autonome_ram)]
+                        (phase == Etape::Source && a.rx).then_some(())?;
                         let fil = destinataire_bloque(s, l)?;
                         let ep = s.ipc.epingle_oem.as_ref()?.clone();
                         Some((l, a, ep, fil, s.ipc.waits.get(fil).cookie))
@@ -1305,8 +1327,25 @@ pub(crate) mod ethernet {
                         #[cfg(not(feature="voisin-oem-q35"))]
                         let verdict = {
                             hal::log(format_args!("LIEN attente pid={} fil={fil} rx={}", pid.number, a.rx));
+                            #[cfg(oem_autonome_ram)]
+                            if mode != 25 {
+                                let tx = ep.trace.comptes()[2];
+                                hal::log(format_args!("NOVA attente rx={} tx={tx} bloque=1", a.rang));
+                            }
                             lier_ram(&enfant, cle, ram::CommandeLien::Attente)
                         };
+                        #[cfg(oem_autonome_ram)]
+                        let verdict = if verdict == Verdict::Maintenu {
+                            // Le prêt ne vaut pas avis. Le même dépôt vérifie
+                            // maintenant le descripteur, son rang et la cause.
+                            let mut w = [0; 128];
+                            w[2] = ((a.rang - 1) % 256) as u8;
+                            w[24..32].copy_from_slice(&a.rang.to_le_bytes());
+                            let issue = appliquer_ram(&ep.enfant, cle, None,
+                                Some(ram::ActionRam::Avis), true, &mut w, &mut []);
+                            hal::log(format_args!("NOVA signal rx={} issue={issue:?}", a.rang));
+                            issue
+                        } else { verdict };
                         with(|s| {
                             let Some(d) = s.ipc.livraison_oem else { return };
                             if d.titre != l.titre || d.endpoint != l.endpoint || d.racine != l.racine
@@ -1340,7 +1379,20 @@ pub(crate) mod ethernet {
                                 s.flush_ipc();
                                 hal::log(format_args!("OEM remise perimee refusee avant ajout"));
                             } else {
+                                #[cfg(oem_autonome_ram)]
+                                {
+                                    let mut suivi = courant(s, &ep, l.titre).expect("même titulaire");
+                                    if suivi.attente != Some((a, Etape::Source)) || ep.trace.cause() != a.cause {
+                                        s.ipc.clore_prive(SignalPrive::Fermeture(l.titre));
+                                        return;
+                                    }
+                                    suivi.attente = Some((a, Etape::Differee));
+                                    s.ipc.livraison_oem = Some(suivi);
+                                }
                                 livrer(s, &ep, l.titre, a, true).expect("livraison au fil bloqué");
+                                #[cfg(oem_autonome_ram)]
+                                hal::log(format_args!("NOVA reveil rx={} pret={}", a.rang,
+                                    u8::from(s.thread(fil).state == crate::sched::State::Ready)));
                             }
                         });
                     }
@@ -1382,11 +1434,22 @@ pub(crate) mod ethernet {
             assert_eq!(
                 trace.comptes(),
                 match mode {
-                    1 | 7 | 8 | 12 | 13 | 25 => [1, 1, 1, 1, 0, 0],
+                    #[cfg(oem_autonome_ram)]
+                    10 => [513, 513, 513, 514, 514, 514],
+                    #[cfg(oem_autonome_ram)]
+                    24 if scenario == 3 => [26, 26, 26, 22, 22, 22],
+                    #[cfg(oem_autonome_ram)]
+                    24 | 27 => [26, 26, 26, 21, 21, 21],
+                    #[cfg(oem_autonome_ram)]
+                    25 => [0, 0, 0, 1, 0, 0],
+                    #[cfg(not(oem_autonome_ram))]
+                    25 => [1, 1, 1, 1, 0, 0],
+                    1 | 7 | 8 | 12 | 13 => [1, 1, 1, 1, 0, 0],
                     30..=33 => [2, 1, 1, 1, 1, 1],
                     11 => [1, 1, 1, 1, 1, 0],
+                    #[cfg(not(oem_autonome_ram))]
                     10 if residu_rx => [1, 0, 0, 0, 0, 0],
-                    #[cfg(feature="ethernet-oem-novanet-ram")]
+                    #[cfg(all(feature="ethernet-oem-novanet-ram", not(oem_autonome_ram)))]
                     10 | 24 | 27 => [26, 26, 26, 20, 20, 20],
                     #[cfg(all(feature="ethernet-oem-auto-ram",not(feature="ethernet-oem-novanet-ram")))]
                     24 | 26 => [2; 6],
@@ -1630,7 +1693,8 @@ pub(crate) mod ethernet {
                     if op == 1 {
                         let en_attente = ep.trace.disponible();
                         if rx {
-                            if en_attente == 0 || ep.trace.comptes()[2] != en_attente {
+                            if (en_attente == 0 && !cfg!(oem_autonome_ram))
+                                || (en_attente != 0 && ep.trace.comptes()[2] != en_attente) {
                                 hal::log(format_args!("NOVA RX refuse rang={rang} reponse={en_attente}"));
                                 return Err(REFUSED);
                             }
@@ -1669,6 +1733,13 @@ pub(crate) mod ethernet {
                 (5, Verdict::Programme) | (1..=4 | 6, Verdict::Maintenu) | (8, Verdict::Rendu)
             ) {
                 if notifications && op == 2 && recu == Verdict::Refus {
+                    #[cfg(oem_autonome_ram)]
+                    {
+                        let actuel = comptes[3 * usize::from(rx)];
+                        if rang.checked_add(256) == Some(actuel) {
+                            hal::log(format_args!("NOVA perime rx={} rang={actuel} ancien={rang} refuse=1",u8::from(rx)));
+                        }
+                    }
                     with(|s| {
                         if let Ok(mut l) = courant(s, &ep, titre) {
                             if l.attente == Some((a, Etape::Verification)) {
@@ -1679,6 +1750,10 @@ pub(crate) mod ethernet {
                     });
                 }
                 return Err(REFUSED);
+            }
+            #[cfg(oem_autonome_ram)]
+            if op == 1 && rx && ep.trace.attend_rx(rang) {
+                w[120] = 1;
             }
             if op == 2 && !notifications {
                 w[32..40].copy_from_slice(&ep.trace.cause().to_le_bytes());
@@ -1726,6 +1801,21 @@ pub(crate) mod ethernet {
                 with(|s| s.ipc.clore_prive(SignalPrive::Fermeture(titre)));
                 return Err(BAD_ADDRESS);
             }
+            #[cfg(oem_autonome_ram)]
+            if op == 1 && rx && w[120] == 1 {
+                // Aucune attente sous UNITES. Le superviseur n'injecte
+                // l'arrivée qu'une fois le destinataire réellement bloqué.
+                with(|s| -> Res<()> {
+                    let mut l = courant(s, &ep, titre)?;
+                    if l.attente.is_some() || !ep.trace.attend_rx(rang) {
+                        s.ipc.clore_prive(SignalPrive::Fermeture(titre));
+                        return Err(REVOKED);
+                    }
+                    l.attente = Some((a, Etape::Source));
+                    s.ipc.livraison_oem = Some(l);
+                    Ok(())
+                })?;
+            }
             if notifications && matches!(op, 2 | 3) {
                 let remise = with(|s| -> Res<()> {
                     let mut l = courant(s, &ep, titre)?;
@@ -1761,7 +1851,7 @@ pub(crate) mod ethernet {
                             return Err(REVOKED);
                         }
                     }
-                    if !(rang == 1 && rx && !matches!(ep.mode, 7 | 13)) {
+                    if cfg!(oem_autonome_ram) || !(rang == 1 && rx && !matches!(ep.mode, 7 | 13)) {
                         livrer(s, &ep, titre, a, false)?;
                         if rang == 1 && livrer(s, &ep, titre, a, false) != Err(REFUSED) {
                             return Err(REVOKED);

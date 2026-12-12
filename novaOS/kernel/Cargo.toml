@@ -64,6 +64,7 @@ ethernet-oem-ram = ["ethernet-bail-ram"]
 ethernet-oem-auto-ram = ["ethernet-oem-ram"]
 # Service et pair internes du seul banc Q35, sans carte PCI.
 ethernet-oem-novanet-ram = ["ethernet-oem-auto-ram"]
+ethernet-oem-autonome-ram = ["ethernet-oem-novanet-ram"]
 ethernet-net3-ram = ["ethernet-net2-ram"]
 ethernet-net4-ram = ["ethernet-net3-ram"]
 ethernet-vitesses-ram = ["ethernet-net4-ram"]
