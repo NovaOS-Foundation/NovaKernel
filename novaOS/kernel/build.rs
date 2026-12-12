@@ -42,7 +42,11 @@ fn main() {
         }
         if env::var_os("CARGO_FEATURE_ETHERNET_OEM_NOVANET_RAM").is_some() {
             assert!(automatique && !hybride);
+            // config_link.rs partage les définitions de trames. La voie de
+            // configuration ethernet_auto reste désactivée dans le noyau.
+            println!("cargo::rustc-check-cfg=cfg(ethernet_auto)");
             println!("cargo::rustc-cfg=oem_novanet_ram");
+            println!("cargo::rerun-if-changed=../tests/vtd_natif/bords_novanet.rs");
             println!("cargo::rerun-if-changed=../tests/ethernet_pci/net2");
             println!("cargo::rerun-if-changed=../tests/vtd_natif/pair_novanet.rs");
             println!("cargo::rerun-if-changed=../user/ethernet");
