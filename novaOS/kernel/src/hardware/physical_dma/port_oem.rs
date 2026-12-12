@@ -1523,6 +1523,7 @@ pub(crate) mod retrait {
         chemin.verifier(r, Revocation)?;
         r.masquer_irq(cle)?;
         r.irq().geler().then_some(())?;
+        let avis_geles = r.irq().nombre();
         chemin.verifier(r, Masque)?;
         fermer(p, r, cle, lot, cible)?;
         // La première opération Arreter exige de nouveau la détention
@@ -1619,13 +1620,16 @@ pub(crate) mod retrait {
         borne(p, r, cle, lot, cible)?;
         fin.verifier(&chemin.file(r), cible)?;
         chemin.verifier(r, AvantRetour)?;
+        // Un nouveau gel peut conserver le même compteur sans le scellement.
+        r.irq().scelle_avec(avis_geles).then_some(())?;
         p.appliquer(cle, Ordre::Rendre, Some([acquis, p.initial]))?;
         borne(p, r, cle, lot, cible)?;
         r.confirme_scellement(cle, &avant)?;
         fin.verifier(&chemin.file(r), cible)?;
         verifier_files(r)?;
         borne(p, r, cle, lot, cible)?;
-        chemin.verifier(r, RetourPort)
+        chemin.verifier(r, RetourPort)?;
+        r.irq().scelle_avec(avis_geles).then_some(())
     }
 }
 
