@@ -1012,6 +1012,8 @@ pub(crate) mod ethernet {
                 #[cfg(not(feature="voisin-oem-q35"))]
                 b"perte-active-tgp" | b"perte-active-alx" => (cas.ends_with(b"alx"), if ancien.is_some() { 27 } else { 24 }),
                 #[cfg(not(feature="voisin-oem-q35"))]
+                b"perte-wait-tgp" | b"perte-wait-alx" => (cas.ends_with(b"alx"), if ancien.is_some() { 29 } else { 24 }),
+                #[cfg(not(feature="voisin-oem-q35"))]
                 b"perte-due-tgp" | b"perte-due-alx" => (cas.ends_with(b"alx"), 25),
                 #[cfg(not(feature="voisin-oem-q35"))]
                 b"perte-breve-tgp" | b"perte-breve-alx" => (cas.ends_with(b"alx"), 26),
@@ -1199,43 +1201,54 @@ pub(crate) mod ethernet {
                     assert!(ticks() < limite, "délai OEM");
                     #[cfg(feature="voisin-oem-q35")]
                     stockage.progresser(&trace.veto, trace.prises()==1);
-                    #[cfg(not(feature="voisin-oem-q35"))]
-                    if mode == 25 {
-                        // La sonde se fait en contexte de thread, hors de Core.
-                        // La fermeture revalide le même Child et le même RECEIVE.
-                        let bloque = with(|s| {
-                            let l = s.ipc.livraison_oem?;
-                            let (a, Etape::Differee) = l.attente? else { return None };
-                            a.rx.then_some((l, destinataire_bloque(s, l)?))
-                        });
-                        if let Some((l, fil)) = bloque {
-                            hal::log(format_args!("LIEN attente pid={} fil={fil} rx=true", pid.number));
-                            let verdict = lier_ram(&enfant, cle, ram::CommandeLien::Attente);
-                            assert!(matches!(verdict, Verdict::Conserve(_)));
-                            with(|s| {
-                                let d = s.ipc.livraison_oem.unwrap();
-                                assert!(d.titre == l.titre && d.endpoint == l.endpoint
-                                    && d.attente == l.attente && d.incarnation == id[0] && d.epoque == id[1]
-                                    && s.ipc.titre_prive(pid, cle) == Some(l.titre)
-                                    && destinataire_bloque(s, d) == Some(fil));
-                                let n = s.ipc.lookup(pid, cle, SEND).unwrap();
-                                s.ipc.close(n);
-                                assert!(s.ipc.livraison_oem.is_none());
-                                s.flush_ipc();
-                                assert!(s.thread(fil).state == crate::sched::State::Ready);
-                            });
-                            hal::log(format_args!("LIEN annulation pid={} fil={fil} pret=true issue={verdict:?}",pid.number));
-                        }
-                    }
-                    with(|s| {
-                        let Some(l) = s.ipc.livraison_oem else { return };
-                        let Some((a, phase)) = l.attente else { return };
-                        let ep = s.ipc.epingle_oem.as_ref().unwrap().clone();
+                    let attente = with(|s| {
+                        let l = s.ipc.livraison_oem?;
+                        let (a, phase) = l.attente?;
                         if matches!(mode, 7 | 13) && a.rx && phase == Etape::Envoyee && word_marque(s, pid) {
                             stop_process(s, pid, Outcome::Exit(125), hal::timer::counter());
                             assert!(s.ipc.livraison_oem.is_none());
                             hal::log(format_args!("OEM mort avis pid={} code=125", pid.number));
-                        } else if phase == Etape::Differee && destinataire_bloque(s, l).is_some() {
+                            return None;
+                        }
+                        (phase == Etape::Differee).then_some(())?;
+                        let fil = destinataire_bloque(s, l)?;
+                        let ep = s.ipc.epingle_oem.as_ref()?.clone();
+                        Some((l, a, ep, fil, s.ipc.waits.get(fil).cookie))
+                    });
+                    if let Some((l, a, ep, fil, cookie)) = attente {
+                        // Le choix du scénario intervient dans la source RAM.
+                        // Toute remise différée du profil autonome passe ici.
+                        #[cfg(not(feature="voisin-oem-q35"))]
+                        let verdict = {
+                            hal::log(format_args!("LIEN attente pid={} fil={fil} rx={}", pid.number, a.rx));
+                            lier_ram(&enfant, cle, ram::CommandeLien::Attente)
+                        };
+                        with(|s| {
+                            let Some(d) = s.ipc.livraison_oem else { return };
+                            if d.titre != l.titre || d.endpoint != l.endpoint || d.racine != l.racine
+                                || d.attente != l.attente || d.incarnation != id[0] || d.epoque != id[1]
+                                || s.ipc.titre_prive(pid, cle) != Some(l.titre)
+                                || !s.ipc.epingle_oem.as_ref().is_some_and(|x| Arc::ptr_eq(x, &ep))
+                            {
+                                return;
+                            }
+                            let meme_attente = destinataire_bloque(s, d) == Some(fil)
+                                && s.ipc.waits.get(fil).cookie == cookie;
+                            #[cfg(not(feature="voisin-oem-q35"))]
+                            if verdict != Verdict::Maintenu {
+                                let n = s.ipc.lookup(pid, cle, SEND).unwrap();
+                                s.ipc.close(n);
+                                assert!(s.ipc.livraison_oem.is_none());
+                                s.flush_ipc();
+                                let pret = meme_attente && s.thread(fil).state == crate::sched::State::Ready;
+                                hal::log(format_args!("LIEN annulation pid={} fil={fil} pret={pret} issue={verdict:?}",pid.number));
+                                return;
+                            }
+                            if !meme_attente {
+                                return;
+                            }
+                            #[cfg(not(feature="voisin-oem-q35"))]
+                            hal::log(format_args!("LIEN attente confirmee pid={} fil={fil} rx={}", pid.number, a.rx));
                             if mode == 8 && a.rx {
                                 let n = s.ipc.lookup(pid, cle, SEND).unwrap();
                                 s.ipc.close(n);
@@ -1245,8 +1258,8 @@ pub(crate) mod ethernet {
                             } else {
                                 livrer(s, &ep, l.titre, a, true).expect("livraison au fil bloqué");
                             }
-                        }
-                    });
+                        });
+                    }
                     sleep(1);
                 }
             } else {
@@ -1280,7 +1293,7 @@ pub(crate) mod ethernet {
                     1 | 7 | 8 | 12 | 13 | 25 => [1, 1, 1, 1, 0, 0],
                     11 => [1, 1, 1, 1, 1, 0],
                     10 if residu_rx => [1, 0, 0, 0, 0, 0],
-                    10 | 27 => [2; 6],
+                    10 | 27 | 29 => [2; 6],
                     4 | 9 => [2; 6],
                     5 => [257; 6],
                     6 => [513; 6],
