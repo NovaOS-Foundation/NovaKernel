@@ -898,7 +898,8 @@ pub(crate) mod ethernet {
         // Le client reçoit les deux dérivations. Aucun titre PORTAL ou IRQ.
         #[cfg(feature="ethernet-oem-novanet-ram")]
         fn installer_client(p: Pid, cle: u64, id: [u64;4], alx: bool, mode: u64,
-                            #[cfg(oem_autonome_ram)] scenario: u64) -> Child {
+                            #[cfg(oem_autonome_ram)] scenario: u64,
+                            #[cfg(oem_observe_ram)] charge: (u64, u64)) -> Child {
             let _g = Guard::new();
             let enfant = create_image(spawn::thread_witness(), &[], None, None).unwrap();
             let c = enfant.0;
@@ -928,6 +929,13 @@ pub(crate) mod ethernet {
             }
             hal::log(format_args!("NOVA liaison pilote={} client={} inc={} epoque={} port=71",
                 p.number, c.number, id[0], id[1]));
+            #[cfg(oem_observe_ram)]
+            {
+                // Seul le générateur du client reçoit sa consigne de charge.
+                word(c, 14, Some(charge.0));
+                word(c, 15, Some(charge.1));
+                hal::log(format_args!("OBS programme inc={} tx={} offres={}", id[0], charge.0, charge.1));
+            }
             word(c, 0, Some(92));
             enfant
         }
@@ -1280,8 +1288,19 @@ pub(crate) mod ethernet {
                 27 => 5,
                 _ => unreachable!(),
             };
+            #[cfg(oem_observe_ram)]
+            let charge = match cas.strip_suffix(b"-alx").or_else(|| cas.strip_suffix(b"-tgp"))? {
+                b"obs-due" => (0, 0),
+                b"obs-rx" | b"obs-absent" | b"obs-discordant" | b"obs-etranger" => (0, 1),
+                b"obs-court" | b"obs-curseur" => (26, 1),
+                b"obs-mini" => (31, 2),
+                b"obs-asym" => (257, 7),
+                b"obs-long" => (513, 7),
+                _ => unreachable!(), // Stimulus::scenario avant création
+            };
             #[cfg(feature="ethernet-oem-novanet-ram")]
-            let client = installer_client(pid, cle, id, alx, mode, #[cfg(oem_autonome_ram)] scenario);
+            let client = installer_client(pid, cle, id, alx, mode,
+                #[cfg(oem_autonome_ram)] scenario, #[cfg(oem_observe_ram)] charge);
             word(pid, 0, Some(91));
             if mode == 1 {
                 until(|| word(pid, 19, None) == 1);
@@ -1424,13 +1443,24 @@ pub(crate) mod ethernet {
             ));
             #[cfg(feature="voisin-oem-q35")]
             let veto_final = stockage.refus_attendu();
-            #[cfg(not(feature="voisin-oem-q35"))]
+            #[cfg(not(any(feature="voisin-oem-q35", oem_observe_ram)))]
             let veto_final = false;
+            #[cfg(oem_observe_ram)]
+            let veto_final = cas.starts_with(b"obs-absent-") || cas.starts_with(b"obs-discordant-")
+                || cas.starts_with(b"obs-etranger-") || cas.starts_with(b"obs-curseur-");
             assert_eq!(
                 issue,
                 Outcome::Exit(if residu_rx || veto_final { REFUSED } else if matches!(mode, 1 | 7 | 13 | 30..=33) { 125 } else { 0 })
             );
             assert_eq!(trace.prises(), u64::from(!matches!(mode, 3 | 14..=23)));
+            // Oracle extérieur, uniquement après la collecte des deux enfants.
+            #[cfg(oem_observe_ram)]
+            {
+                let (tx, autonomes) = charge;
+                let rx = if tx == 0 { autonomes } else { tx - 6 + autonomes };
+                assert_eq!(trace.comptes(), if mode == 25 { [0,0,0,1,0,0] } else { [tx,tx,tx,rx,rx,rx] });
+            }
+            #[cfg(not(oem_observe_ram))]
             assert_eq!(
                 trace.comptes(),
                 match mode {
@@ -1672,6 +1702,9 @@ pub(crate) mod ethernet {
                                     return Err(WOULD_BLOCK);
                                 }
                                 8 if l.attente.is_some() => return Err(WOULD_BLOCK),
+                                #[cfg(oem_observe_ram)]
+                                8 if l.envois != l.recus || s.ipc.ends.get(l.endpoint.slot()).bits != 0 =>
+                                    return Err(WOULD_BLOCK),
                                 _ => {}
                             }
                             Ok(())

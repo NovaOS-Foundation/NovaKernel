@@ -1999,7 +1999,8 @@ pub(in crate::hardware) mod reservation {
         Suivi,
         Fin(BorneRetrait),
     }
-    // Échantillon du contrôleur, indépendant du rapport du port pilote.
+    // Profil historique, avec témoins absolus du contrôleur RAM.
+    #[cfg(not(feature = "ethernet-oem-observe-ram"))]
     pub(crate) struct EtatCarte {
         pub cible: acquits::Cible,
         pub fins: [u64; 2],
@@ -2007,6 +2008,18 @@ pub(in crate::hardware) mod reservation {
         pub longueurs: [u16; 2],
         pub causes: u32,
     }
+
+    // Échantillon non destructif du profil observé. La régie ne fournit
+    // ni rang, ni taille transférée, ni interprétation des descripteurs.
+    #[cfg(any(test, feature = "ethernet-oem-observe-ram"))]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct LectureCarte {
+        pub cible: acquits::Cible,
+        pub causes: u32,
+        pub consommateur_tx_alx: Option<u16>,
+    }
+    #[cfg(feature = "ethernet-oem-observe-ram")]
+    pub(crate) use LectureCarte as EtatCarte;
 
     /// Contrat scellé réservé au modèle. Ni Persistance ni le plan MAC
     /// n'autorisent la transition. La garde couvre les intervalles hors
@@ -2031,6 +2044,31 @@ pub(in crate::hardware) mod reservation {
         fn armer_modele(&mut self, cible: acquits::Cible) -> Option<()>;
         fn exposer_case(&mut self, cible: acquits::Cible, rx: bool) -> Option<()>;
         fn carte(&self) -> Option<EtatCarte>;
+        // La régie contrôle la queue du slot à la longueur relue par le
+        // noyau. La notation suit la décision du journal, jamais l'inverse.
+        #[cfg(feature = "ethernet-oem-observe-ram")]
+        fn verifier_suffixe(&self, rx: bool, rang: u64, n: u16) -> Option<()>;
+        #[cfg(feature = "ethernet-oem-observe-ram")]
+        fn noter_recolte(
+            &mut self,
+            cible: acquits::Cible,
+            rx: bool,
+            rang: u64,
+            solde: bool,
+        ) -> Option<()>;
+        // Histoire continue sans publication TX pour ce lot, y compris
+        // entre les appels. Reste épinglée après retour du Port et jusqu'à
+        // Rendre. Une file vide à la clôture ne démontre pas cette histoire.
+        #[cfg(feature = "ethernet-oem-observe-ram")]
+        fn verifier_sans_tx(
+            &self,
+            cle: &K,
+            lot: &Self::Lot,
+            temoin: &Self::Temoin,
+            vue: &VuePubliee<'_>,
+            plan: &PlanAnneaux,
+            borne: BorneRetrait,
+        ) -> Option<()>;
         fn acquitter_avis(
             &mut self,
             cle: &K,
@@ -2050,8 +2088,8 @@ pub(in crate::hardware) mod reservation {
         fn ranger_actif(&mut self, port: Port<'p, K>) -> Option<()>;
     }
 
-    // Un seul encours par sens. Les rangs sont absolus dans le journal et
-    // dans l'oracle RAM. Aucun bit du descripteur n'encode un tour.
+    // Un seul encours par sens. Les rangs sont absolus dans le journal.
+    // Aucun bit du descripteur n'encode un tour.
     struct Flux {
         journal: Journal<acquits::Cible>,
         capture: Option<CaptureCause>,
@@ -2221,10 +2259,450 @@ pub(in crate::hardware) mod reservation {
         Some(())
     }
 
+    // Vue de la seule case encore due dans son sens. Les mots sont lus
+    // sur les pages du domaine, sans adresse ou longueur venant du pilote.
+    #[cfg(any(test, feature = "ethernet-oem-observe-ram"))]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct CaseLue {
+        mot: [u8; 16],
+        rfd: u64,
+        cons: Option<u16>,
+    }
+
+    #[cfg(any(test, feature = "ethernet-oem-observe-ram"))]
+    struct Progression {
+        fins: [u64; 2],
+        causes: u32,
+        cases: [Option<CaseLue>; 2],
+    }
+
+    #[cfg(any(test, feature = "ethernet-oem-observe-ram"))]
+    impl CaseLue {
+        // None extérieur : lecture incohérente. Some(None) : offre intacte
+        // sans fin. Une longueur présente est toujours hors FCS.
+        fn fin(self, alx: bool, rx: bool, index: u8, adresse: u64, tx: u16) -> Option<Option<u16>> {
+            (self.rfd == (if alx && rx { adresse } else { 0 })
+                && self.cons.is_some() == (alx && !rx))
+                .then_some(())?;
+            if rx {
+                let initial = if alx {
+                    [0; 16]
+                } else {
+                    description(false, true, adresse, 0)
+                };
+                if self.mot == initial {
+                    return Some(None);
+                }
+                // RRD ALX avec FCS, DD/EOP TGP sans FCS. Vérifier tout le
+                // mot, y compris les réserves, l'index RFD et le statut.
+                let brut = u16::from_le_bytes([self.mot[12], self.mot[13]]);
+                let n = if alx { brut.checked_sub(4)? } else { brut };
+                ((TRAME_MIN..=TRAME_MAX).contains(&usize::from(n))
+                    && self.mot == retour_rx(alx, index, n))
+                .then_some(Some(n))
+            } else {
+                let off = if alx { 0 } else { 8 };
+                let n = u16::from_le_bytes([self.mot[off], self.mot[off + 1]]);
+                (n == tx && (TRAME_MIN..=TRAME_MAX).contains(&usize::from(n))).then_some(())?;
+                let mut attendu = description(alx, false, adresse, n);
+                if let Some(tete) = self.cons {
+                    // TPD inchangé. Le curseur doit quitter précisément la
+                    // case offerte. Ne jamais tronquer une tête hors anneau.
+                    (self.mot == attendu).then_some(())?;
+                    if tete == u16::from(index) {
+                        return Some(None);
+                    }
+                    (tete == u16::from(index.wrapping_add(1))).then_some(Some(n))
+                } else {
+                    if self.mot == attendu {
+                        return Some(None);
+                    }
+                    attendu[12] = 1; // DD
+                    (self.mot == attendu).then_some(Some(n))
+                }
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "ethernet-oem-observe-ram"))]
     impl Flux {
+        // Sous UNITES après validation du lot et de toutes les cases hors
+        // encours. Un seul dépôt non soldé permet de lever le modulo. Ceci
+        // n'authentifie pas une écriture ancienne physiquement indiscernable.
+        fn mesurer(
+            &mut self,
+            c: acquits::Cible,
+            d: &Domaine,
+            alx: bool,
+            mut echantillon: impl FnMut() -> Option<LectureCarte>,
+        ) -> Option<Progression> {
+            let avant = echantillon()?;
+            (avant.cible == c && avant.consommateur_tx_alx.is_some() == alx).then_some(())?;
+            barrier();
+            let b = self.journal.comptes();
+            let mut fins = [b.tx.soldes, b.rx.soldes];
+            let mut longueurs = self.vues_longueurs;
+            let mut cases = [None; 2];
+            for (i, compte) in [b.tx, b.rx].iter().enumerate() {
+                let rx = i == 1;
+                if compte.depots != compte.soldes {
+                    (compte.soldes.checked_add(1)? == compte.depots).then_some(())?;
+                    let index = indice(compte.depots)?;
+                    let j = usize::from(index);
+                    let (_, _, adresse) = tampon(d, alx, rx, index)?;
+                    let page = if rx && alx { 2 } else { i };
+                    let case = CaseLue {
+                        mot: lire(d.pages.get(page)?.mem, j * 16)?,
+                        rfd: if rx && alx {
+                            d.pages.get(1)?.mem.r64(j * 8)
+                        } else {
+                            0
+                        },
+                        cons: if rx { None } else { avant.consommateur_tx_alx },
+                    };
+                    let tx = if rx {
+                        0
+                    } else {
+                        u16::try_from(self.tx.deposee).ok()?
+                    };
+                    if let Some(n) = case.fin(alx, rx, index, adresse, tx)? {
+                        fins[i] = compte.depots;
+                        longueurs[i] = n;
+                        cases[i] = Some(case);
+                    }
+                }
+                // Pas de recul, de longueur changeante ou de progression
+                // visible sans dépôt, y compris entre avis et récolte.
+                let fin = fins[i];
+                (fin >= compte.termines
+                    && fin >= self.vues[i]
+                    && fin >= self.annonces[i]
+                    && (fin != self.vues[i] || longueurs[i] == self.vues_longueurs[i]))
+                    .then_some(())?;
+            }
+            if let Some(tete) = avant.consommateur_tx_alx {
+                (u64::from(tete) == fins[0] % 256).then_some(())?;
+            }
+            // Une cause n'indique jamais un rang. Refuser les causes
+            // inconnues, agrégées ou sans case terminée et non annoncée.
+            if avant.causes != 0 {
+                let i = match (alx, avant.causes) {
+                    (false, 1) | (true, 0x8000) => 0,
+                    (false, 128) | (true, 0x10000) => 1,
+                    _ => return None,
+                };
+                (cases[i].is_some() && self.annonces[i].checked_add(1)? == fins[i]).then_some(())?;
+            }
+            self.vues = fins;
+            self.vues_longueurs = longueurs;
+            barrier();
+            self.encours(d, alx)?;
+            barrier();
+            (echantillon()? == avant).then_some(Progression {
+                fins,
+                cases,
+                causes: avant.causes,
+            })
+        }
+
+        // Seulement après verifier_cases, au début du retrait puis avant
+        // Rendre. La garantie d'histoire du fournisseur reste obligatoire.
+        fn sans_depot_tx(&self) -> Option<()> {
+            let b = self.journal.comptes();
+            (b.tx == Default::default()
+                && b.rx.soldes > 0
+                && b.rx.depots == b.rx.soldes
+                && b.rx.termines == b.rx.soldes
+                && self.annonces == [0, b.rx.soldes]
+                && self.vues == self.annonces
+                && self.vues_longueurs[0] == 0
+                && self.soldes[0].iter().all(|n| *n == 0)
+                && self.tx.utile == 0
+                && self.tx.deposee == 0)
+                .then_some(())
+        }
+    }
+
+    #[cfg(test)]
+    mod essais_fins_observees {
+        use super::*;
+
+        #[test]
+        fn tx_dd_ou_tete_du_tpd_sans_troncature() {
+            for j in [0u8, 254, 255] {
+                let fin = u16::from(j.wrapping_add(1));
+                let adresse = 0x100000 + u64::from(j) * 2048;
+                let mut case = CaseLue {
+                    mot: description(false, false, adresse, 95),
+                    rfd: 0,
+                    cons: None,
+                };
+                assert_eq!(case.fin(false, false, j, adresse, 95), Some(None));
+                case.mot[12] = 1;
+                assert_eq!(case.fin(false, false, j, adresse, 95), Some(Some(95)));
+                case.mot[12] = 3;
+                assert_eq!(case.fin(false, false, j, adresse, 95), None);
+                case.mot = description(true, false, adresse, 95);
+                for tete in [None, Some(fin + 256), Some(42)] {
+                    case.cons = tete;
+                    assert_eq!(case.fin(true, false, j, adresse, 95), None);
+                }
+                case.cons = Some(u16::from(j));
+                assert_eq!(case.fin(true, false, j, adresse, 95), Some(None));
+                case.cons = Some(fin);
+                assert_eq!(case.fin(true, false, j, adresse, 95), Some(Some(95)));
+                assert_eq!(case.fin(true, false, j, adresse, 96), None);
+                case.mot[8] ^= 1;
+                assert_eq!(case.fin(true, false, j, adresse, 95), None);
+            }
+        }
+
+        #[test]
+        fn rx_longueur_brute_statut_et_adresse() {
+            for alx in [false, true] {
+                for n in [
+                    0u16,
+                    3,
+                    59,
+                    60,
+                    63,
+                    64,
+                    1514,
+                    1515,
+                    1518,
+                    1519,
+                    0x4000,
+                    u16::MAX,
+                ] {
+                    let mut case = CaseLue {
+                        mot: [0; 16],
+                        rfd: if alx { 0x27f800 } else { 0 },
+                        cons: None,
+                    };
+                    if alx {
+                        case.mot[2..4].copy_from_slice(&0xff1u16.to_le_bytes());
+                        case.mot[15] = 128;
+                    } else {
+                        case.mot[8] = 3;
+                    }
+                    case.mot[12..14].copy_from_slice(&n.to_le_bytes());
+                    let attendu = n
+                        .checked_sub(if alx { 4 } else { 0 })
+                        .filter(|v| (60..=1514).contains(v))
+                        .map(Some);
+                    assert_eq!(case.fin(alx, true, 255, 0x27f800, 0), attendu);
+                    case.mot[if alx { 2 } else { 8 }] ^= 2;
+                    assert_eq!(case.fin(alx, true, 255, 0x27f800, 0), None);
+                }
+            }
+        }
+
+        // Les pages isolées viennent du banc de réservation hôte. Cet
+        // essai ne construit ni autorité ni acquittement de retrait.
+        #[test]
+        fn rx_autonome_offre_due_cause_et_relecture() {
+            for alx in [false, true] {
+                let c = acquits::Cible {
+                    boot: [13; 16],
+                    titulaire: 8,
+                    incarnation: 2,
+                    epoque: 2,
+                    unite: 4096,
+                    segment: 0,
+                    sid: 8,
+                    did: 1,
+                    index: 6,
+                    vecteur: VECTEUR,
+                    service: [0; 4],
+                    pci: if alx {
+                        (0xe0a11969, 0x02000010)
+                    } else {
+                        (0x15fc8086, 0x02000020)
+                    },
+                };
+                let mut d = Domaine::nouveau(
+                    &Remise {
+                        vecteur: VECTEUR,
+                        groupe: Group {
+                            unit: c.unite,
+                            group: 8,
+                        },
+                        rid: c.sid,
+                        segment: 0,
+                        titulaire: c.titulaire,
+                        registres: Frame::allocate().unwrap().mem,
+                        largeur: 48,
+                        x2apic: false,
+                        budget_cadres: 269,
+                    },
+                    c.did,
+                    vec![c.sid],
+                    Vec::new(),
+                );
+                let (lot, _) = plan(
+                    profil(c.pci.0, c.pci.1).unwrap(),
+                    Bases {
+                        tx: 4096,
+                        rx: 8192,
+                        retour: alx.then_some(12288),
+                    },
+                    0x100000,
+                    0x200000,
+                    48,
+                    novaos_vtd_multi::Domaine {
+                        unite: c.unite,
+                        did: c.did,
+                    },
+                )
+                .unwrap();
+                for m in lot {
+                    let page = Frame::allocate().unwrap();
+                    d.feuilles.push(tables::Feuille {
+                        did: c.did,
+                        iova: m.traduction.iova,
+                        cadre: page.pa,
+                        droits: bits(m.traduction.droits),
+                    });
+                    d.pages.push(page);
+                }
+                let mut f = Flux::neuf(c);
+                let repos = LectureCarte {
+                    cible: c,
+                    causes: 0,
+                    consommateur_tx_alx: alx.then_some(0),
+                };
+                let fin = LectureCarte {
+                    causes: if alx { 0x10000 } else { 128 },
+                    ..repos
+                };
+                assert!(f.sans_depot_tx().is_none());
+                let mut autre = repos;
+                autre.cible.incarnation = 1;
+                assert!(f.mesurer(c, &d, alx, || Some(autre)).is_none());
+                for rang in 1..=513 {
+                    let j = indice(rang).unwrap();
+                    let n = [95u16, 96, 97, 1514][usize::from(j) % 4];
+                    let (p, off, adresse) = tampon(&d, alx, true, j).unwrap();
+                    let retour = d.pages[if alx { 2 } else { 1 }].mem;
+                    let loc = usize::from(j) * 16;
+                    f.deposer(
+                        &d,
+                        alx,
+                        DemandeActive {
+                            cible: c,
+                            rx: true,
+                            rang,
+                            index: j,
+                            geste: Geste::Deposer {
+                                descripteur: description(alx, true, adresse, 0),
+                                largeur: if alx { 8 } else { 16 },
+                                charge: &[],
+                            },
+                        },
+                    )
+                    .unwrap();
+                    assert!(f.sans_depot_tx().is_none());
+                    assert!(f.mesurer(c, &d, alx, || Some(fin)).is_none());
+                    let vue = f.mesurer(c, &d, alx, || Some(repos)).unwrap();
+                    assert_eq!(vue.fins, [0, rang - 1]);
+                    p.put(off, &rang.to_le_bytes());
+                    inscrire(retour, loc, &retour_rx(alx, j, n)).unwrap();
+                    if alx {
+                        let rfd = d.pages[1].mem;
+                        rfd.w64(usize::from(j) * 8, adresse + 1);
+                        assert!(f.mesurer(c, &d, alx, || Some(fin)).is_none());
+                        rfd.w64(usize::from(j) * 8, adresse);
+                    }
+                    let e = f.mesurer(c, &d, alx, || Some(fin)).unwrap();
+                    assert_eq!((e.fins, f.vues_longueurs), ([0, rang], [0, n]));
+                    assert_eq!(f.journal.comptes().rx.termines, rang - 1);
+                    f.annonces[1] = rang;
+                    let v = f.mesurer(c, &d, alx, || Some(repos)).unwrap();
+                    assert!(e.cases == v.cases && v.causes == 0);
+                    f.journal
+                        .noter(&c, Sens::Rx, Action::Completer, rang, j)
+                        .unwrap();
+                    if alx {
+                        inscrire(retour, loc, &[0; 16]).unwrap();
+                    }
+                    f.journal
+                        .noter(&c, Sens::Rx, Action::Solder, rang, j)
+                        .unwrap();
+                    f.soldes[1][usize::from(j)] = n;
+                }
+                verifier_cases(&d, alx, Some(&f)).unwrap();
+                f.sans_depot_tx().unwrap();
+                assert!(f.mesurer(c, &d, alx, || Some(fin)).is_none());
+                let mut lectures = [repos, autre].into_iter();
+                assert!(f.mesurer(c, &d, alx, || lectures.next()).is_none());
+
+                // Au premier TX le retrait RX seul est définitivement exclu.
+                f.deposer(
+                    &d,
+                    alx,
+                    DemandeActive {
+                        cible: c,
+                        rx: false,
+                        rang: 1,
+                        index: 0,
+                        geste: Geste::Deposer {
+                            descripteur: description(alx, false, 0x100000, 95),
+                            largeur: 16,
+                            charge: &[7; 95],
+                        },
+                    },
+                )
+                .unwrap();
+                assert!(f.sans_depot_tx().is_none());
+                let tx = LectureCarte {
+                    causes: if alx { 0x8000 } else { 1 },
+                    ..repos
+                };
+                assert!(f.mesurer(c, &d, alx, || Some(tx)).is_none());
+                assert_eq!(
+                    f.mesurer(c, &d, alx, || Some(repos)).unwrap().fins,
+                    [0, 513]
+                );
+                if !alx {
+                    d.pages[0].mem.put(12, &[1]);
+                }
+                let tx = LectureCarte {
+                    consommateur_tx_alx: alx.then_some(1),
+                    ..tx
+                };
+                let e = f.mesurer(c, &d, alx, || Some(tx)).unwrap();
+                assert_eq!(e.fins, [1, 513]);
+                assert_eq!(f.journal.comptes().tx.termines, 0);
+                assert_eq!(f.journal.comptes().tx.soldes, 0);
+                let double = LectureCarte {
+                    causes: tx.causes | fin.causes,
+                    ..tx
+                };
+                assert!(f.mesurer(c, &d, alx, || Some(double)).is_none());
+                d.pages[0].mem.w64(4088, 1);
+                assert!(verifier_cases(&d, alx, Some(&f)).is_none());
+            }
+        }
+    }
+
+    impl Flux {
+        fn neuf(c: acquits::Cible) -> Self {
+            Self {
+                journal: Journal::neuf(c),
+                capture: None,
+                annonces: [0; 2],
+                vues: [0; 2],
+                soldes: [[0; 256]; 2],
+                vues_longueurs: [0; 2],
+                tx: Trame::vide(),
+                rx: None,
+            }
+        }
+
         fn avis(&self) -> Option<u64> {
             self.annonces[0].checked_add(self.annonces[1])
         }
+        #[cfg(not(feature = "ethernet-oem-observe-ram"))]
         fn carte(&mut self, c: acquits::Cible, etat: EtatCarte) -> Option<EtatCarte> {
             let b = self.journal.comptes();
             (etat.cible == c).then_some(())?;
@@ -2278,6 +2756,10 @@ pub(in crate::hardware) mod reservation {
         fn observer(&mut self, d: &Domaine, alx: bool, rx: bool) -> Option<()> {
             let b = self.journal.comptes();
             let compte = if rx { b.rx } else { b.tx };
+            #[cfg(feature = "ethernet-oem-observe-ram")]
+            if !rx && compte.depots == 0 {
+                return self.sans_depot_tx();
+            }
             let index = indice(compte.depots)?;
             let off = usize::from(index) * 16;
             let (page, position, adresse) = tampon(d, alx, rx, index)?;
@@ -2784,21 +3266,17 @@ pub(in crate::hardware) mod reservation {
             };
             let d = &u.domaines[k];
             verifier_cases(d, alx, flux.as_ref())?;
+            #[cfg(feature = "ethernet-oem-observe-ram")]
+            let mut lecture_avis = None;
             if matches!(q.geste, Armer) {
                 if flux.is_some() {
                     return refus;
                 }
-                let mut f = Flux {
-                    journal: Journal::neuf(c),
-                    capture: None,
-                    annonces: [0; 2],
-                    vues: [0; 2],
-                    soldes: [[0; 256]; 2],
-                    vues_longueurs: [0; 2],
-                    tx: Trame::vide(),
-                    rx: None,
-                };
+                let mut f = Flux::neuf(c);
                 valider(r, BorneActive::Droit, f.journal.comptes())?;
+                #[cfg(feature = "ethernet-oem-observe-ram")]
+                let e = f.mesurer(c, d, alx, || r.carte())?;
+                #[cfg(not(feature = "ethernet-oem-observe-ram"))]
                 let e = f.carte(c, r.carte()?)?;
                 (e.causes == 0).then_some(())?;
                 borne(Phase::Reprise).then_some(())?;
@@ -2810,8 +3288,14 @@ pub(in crate::hardware) mod reservation {
                 let Some(f) = flux.as_mut() else { return refus };
                 let b = f.journal.comptes();
                 valider(r, BorneActive::Suivi, b)?;
-                let e = f.carte(c, r.carte()?)?;
-                f.encours(d, alx)?;
+                #[cfg(feature = "ethernet-oem-observe-ram")]
+                let e = f.mesurer(c, d, alx, || r.carte())?;
+                #[cfg(not(feature = "ethernet-oem-observe-ram"))]
+                let e = {
+                    let e = f.carte(c, r.carte()?)?;
+                    f.encours(d, alx)?;
+                    e
+                };
                 let i = usize::from(q.rx);
                 let sens = if q.rx { Sens::Rx } else { Sens::Tx };
                 let compte = if q.rx { b.rx } else { b.tx };
@@ -2869,8 +3353,29 @@ pub(in crate::hardware) mod reservation {
                             &mut ouvert,
                         )?;
                         ouvert().then_some(())?;
-                        (f.carte(c, r.carte()?)?.causes == 0).then_some(())?;
-                        f.encours(d, alx)?;
+                        #[cfg(not(feature = "ethernet-oem-observe-ram"))]
+                        {
+                            (f.carte(c, r.carte()?)?.causes == 0).then_some(())?;
+                            f.encours(d, alx)?;
+                        }
+                        #[cfg(feature = "ethernet-oem-observe-ram")]
+                        {
+                            // Le Port a mémorisé le mot lu, y compris si
+                            // l'ICR a été consommé. Aucun second ICR ici.
+                            let capture = f.capture?;
+                            (capture.terminee
+                                && capture.origine == origine
+                                && capture.masque == (if alx { 0x18000 } else { 0x81 })
+                                && capture.brut == e.causes
+                                && capture.w1c == alx.then_some(capture.brut)
+                                && capture.residu == Some(0))
+                            .then_some(())?;
+                            let apres = f.mesurer(c, d, alx, || r.carte())?;
+                            (apres.causes == 0 && apres.fins == e.fins && apres.cases == e.cases)
+                                .then_some(())?;
+                            lecture_avis =
+                                Some((apres.cases[i]?, f.vues_longueurs[i], capture.brut));
+                        }
                         r.irq().signaler(e.causes == cause && e.fins[i] == q.rang);
                         f.annonces[i] = q.rang;
                     }
@@ -2886,6 +3391,8 @@ pub(in crate::hardware) mod reservation {
                         }
                         (e.fins[i] == q.rang && e.causes & cause == 0).then_some(())?;
                         // encours a relu la case et le tampon pour ce rang.
+                        #[cfg(feature = "ethernet-oem-observe-ram")]
+                        r.verifier_suffixe(q.rx, q.rang, f.vues_longueurs[i])?;
                         if !observer && alx && q.rx {
                             // Le pilote a récolté le RRD. Le relire avant
                             // consommation et vérifier son retour à zéro.
@@ -2908,10 +3415,13 @@ pub(in crate::hardware) mod reservation {
                         if !observer {
                             f.soldes[i][usize::from(q.index)] = f.vues_longueurs[i];
                         }
+                        #[cfg(feature = "ethernet-oem-observe-ram")]
+                        r.noter_recolte(c, q.rx, q.rang, !observer)?;
                     }
                     Fermer => {
-                        (b.tx.soldes > 0
-                            && b.rx.soldes > 0
+                        #[cfg(not(feature = "ethernet-oem-observe-ram"))]
+                        (b.tx.soldes > 0).then_some(())?;
+                        (b.rx.soldes > 0
                             && b.tx.depots == b.tx.soldes
                             && b.rx.depots == b.rx.soldes
                             && e.causes == 0
@@ -2926,6 +3436,10 @@ pub(in crate::hardware) mod reservation {
                         let n = f.avis()?;
                         let verifier = |a: &A, etape| {
                             valider(a, BorneActive::Fin(etape), b)?;
+                            #[cfg(feature = "ethernet-oem-observe-ram")]
+                            if b.tx.soldes == 0 {
+                                a.verifier_sans_tx(cle, lot, temoin, &vue, &plan.1, etape)?;
+                            }
                             // Avant le retour du Port, le constat de la régie doit
                             // décrire les deux mêmes soldes que le journal du dépôt.
                             if matches!(
@@ -2967,7 +3481,23 @@ pub(in crate::hardware) mod reservation {
             }
             let f = flux.as_ref()?;
             valider(r, BorneActive::Suivi, f.journal.comptes())?;
-            (r.irq().ouvert() && r.irq().nombre() == f.avis()?).then_some(Issue::Maintenu)
+            (r.irq().ouvert() && r.irq().nombre() == f.avis()?).then_some(())?;
+            #[cfg(feature = "ethernet-oem-observe-ram")]
+            if let Some((case, n, cause)) = lecture_avis {
+                crate::hal::log(format_args!(
+                    "OBS fin incarnation={} rx={} rang={} index={} mot={:032x} rfd={:016x} cons={:?} n={} cause={:08x}",
+                    c.incarnation,
+                    q.rx,
+                    q.rang,
+                    q.index,
+                    u128::from_be_bytes(case.mot),
+                    case.rfd,
+                    case.cons,
+                    n,
+                    cause,
+                ));
+            }
+            Some(Issue::Maintenu)
         }
     }
 
