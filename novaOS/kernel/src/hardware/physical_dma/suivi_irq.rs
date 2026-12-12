@@ -5,8 +5,11 @@ use core::sync::atomic::{
     AtomicU64,
     Ordering::{AcqRel, Acquire},
 };
+// Les deux bits de phase sont décodés ensemble. Zéro reste réservé au
+// suivi neuf, même après un cycle complet sans interruption.
 const OUVERT: u64 = 1 << 63;
 const DRAIN: u64 = 1 << 62;
+const SCELLE: u64 = OUVERT | DRAIN;
 const FAUTE: u64 = 1 << 61;
 const MASQUE: u64 = FAUTE - 1;
 pub struct Suivi(AtomicU64);
@@ -23,8 +26,15 @@ impl Suivi {
     pub fn ouvert(&self) -> bool {
         self.0.load(Acquire) & !MASQUE == OUVERT
     }
-    // Une première prise requiert un suivi vierge. Un suivi gelé peut
-    // être fermé sans incident, un suivi scellé conserver un décompte.
+    // Une lecture unique contrôle la phase exacte, l'absence de faute
+    // et le compte attendu. Le compte ne peut empiéter sur les bits d'état.
+    pub(crate) fn gele_avec(&self, nombre: u64) -> bool {
+        nombre <= MASQUE && self.0.load(Acquire) == (DRAIN | nombre)
+    }
+    pub(crate) fn scelle_avec(&self, nombre: u64) -> bool {
+        nombre <= MASQUE && self.0.load(Acquire) == (SCELLE | nombre)
+    }
+    // Une première prise requiert un suivi vierge.
     pub(crate) fn disponible_pour_prise(&self) -> bool {
         self.0.load(Acquire) == 0
     }
@@ -50,14 +60,16 @@ impl Suivi {
             })
             .is_ok()
     }
+    // Les utilisateurs historiques, dont le 82574L, peuvent rouvrir
+    // explicitement le suivi scellé et conservent leur décompte cumulatif.
     pub fn ouvrir(&self) -> bool {
-        self.changer(0, OUVERT)
+        self.ouvrir_pour_prise() || self.changer(SCELLE, OUVERT)
     }
     pub fn geler(&self) -> bool {
         self.changer(OUVERT, DRAIN)
     }
     pub fn sceller(&self) -> bool {
-        self.changer(DRAIN, 0)
+        self.changer(DRAIN, SCELLE)
     }
 }
 #[cfg(test)]
@@ -76,6 +88,59 @@ mod tests {
         assert!(s.incident());
         assert!(!s.ouvrir());
         assert_eq!(s.nombre(), 1);
+    }
+    #[test]
+    fn scellement_sans_irq_et_reouverture_explicite() {
+        let s = Suivi::neuf();
+        assert!(s.disponible_pour_prise());
+        assert!(!s.gele_avec(0));
+        assert!(!s.scelle_avec(0));
+        assert!(s.ouvrir_pour_prise());
+        assert!(s.ouvert());
+        assert!(s.geler());
+        assert!(s.gele_avec(0));
+        assert!(!s.gele_avec(1));
+        assert!(!s.gele_avec(DRAIN));
+        assert!(!s.scelle_avec(0));
+        assert!(!s.ouvrir());
+        assert!(s.sceller());
+        assert!(s.scelle_avec(0));
+        assert!(!s.scelle_avec(1));
+        assert!(!s.scelle_avec(SCELLE));
+        assert!(!s.gele_avec(0));
+        assert!(!s.ouvert());
+        assert!(!s.disponible_pour_prise());
+        assert!(!s.ouvrir_pour_prise());
+
+        // Sans IRQ, un cycle historique entier laisse la même observation
+        // scellée. La prise OEM n'autorise jamais cette réouverture.
+        assert!(s.ouvrir());
+        assert!(!s.scelle_avec(0));
+        assert!(s.geler());
+        assert!(s.sceller());
+        assert!(s.scelle_avec(0));
+        assert!(!s.ouvrir_pour_prise());
+        s.signaler(true);
+        assert!(s.incident());
+        assert!(!s.scelle_avec(0));
+        assert!(!s.ouvrir());
+    }
+    #[test]
+    fn les_61_bits_du_compteur_survivent_au_scellement() {
+        const MAX: u64 = (1 << 61) - 1;
+        let s = Suivi(AtomicU64::new(OUVERT | (MAX - 1)));
+        s.signaler(true);
+        assert!(s.geler());
+        assert!(s.gele_avec(MAX));
+        assert!(s.sceller());
+        assert!(s.scelle_avec(MAX));
+        assert!(!s.ouvrir_pour_prise());
+        assert!(s.ouvrir());
+        assert_eq!(s.nombre(), MAX);
+        s.signaler(true);
+        assert!(s.incident());
+        assert_eq!(s.nombre(), MAX);
+        assert!(!s.geler());
     }
     #[test]
     fn retrait_et_alarme_persistante() {
