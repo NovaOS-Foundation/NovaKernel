@@ -34,7 +34,14 @@ pub struct Port<'a, K> {
     mac: Mac,
     etat: Etat,
     initial: u32,
+    // Trace par instance des accès PCI, MAC et MDIO du trajet d'identification.
+    #[cfg(test)]
+    pub(super) io_locales: core::sync::atomic::AtomicUsize,
 }
+/// Vue opaque bornée à un accès d'identification. Le prêt partagé du Port
+/// ne remplace jamais l'exclusivité du moteur détenue par le canal.
+pub(crate) struct Moteur<'a, 'p, K>(&'a Port<'p, K>);
+
 /// Vue bornée par l'emprunt du Port pris. Seule la prescription du noyau
 /// construit la liste de mots. Aucun accès au PHY, aux causes ou aux moteurs.
 pub(super) struct RegistresAnneaux<'a, 'p, K> {
@@ -254,17 +261,30 @@ impl<'a, K: Eq> Port<'a, K> {
             mac,
             etat: Etat::Libre,
             initial: 0,
+            #[cfg(test)]
+            io_locales: core::sync::atomic::AtomicUsize::new(0),
         };
         s.verifier()?;
         Some(s)
     }
+    #[cfg(test)]
+    fn noter_io(&self) {
+        self.io_locales
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
     fn pci(&self, o: usize) -> u32 {
+        #[cfg(test)]
+        self.noter_io();
         unsafe { ((self.cfg + o) as *const u32).read_volatile() }
     }
     fn cmd(&self) -> u16 {
+        #[cfg(test)]
+        self.noter_io();
         unsafe { ((self.cfg + 4) as *const u16).read_volatile() }
     }
     fn mot(&self, o: usize) -> Option<u32> {
+        #[cfg(test)]
+        self.noter_io();
         let page = o & !4095;
         if o.checked_add(4)? > self.taille {
             return None;
@@ -340,6 +360,8 @@ impl<'a, K: Eq> Port<'a, K> {
         ok.then_some(())
     }
     fn ecrire(&mut self, o: usize, x: u32) {
+        #[cfg(test)]
+        self.noter_io();
         // Uniquement depuis les branches constantes ci-dessous.
         unsafe { ((self.bar + o) as *mut u32).write_volatile(x) }
     }
@@ -445,6 +467,11 @@ impl<'a, K: Eq> Port<'a, K> {
             )?;
         }
         Some(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn moteur_identification(&self) -> Moteur<'_, 'a, K> {
+        Moteur(self)
     }
 
     // Adresse du seul mot de commande sur le Port pris. Cette vue décrit
@@ -896,48 +923,107 @@ pub(crate) mod retrait {
         None
     }
 
-    /// Transport intercepté. Le numéro retourné provient de la consommation
-    /// de la commande sur cette cible, jamais du seul numéro demandé. Avant
-    /// le premier dépôt, le numéro zéro désigne un moteur remis, drainé, sans
-    /// commande héritée. Une valeur de registre seule ne garantit pas ce fait.
-    pub(crate) trait TransportIdentite: CanalPhy {
-        fn derniere_fin(&mut self) -> Option<(u64, u32)>;
+    /// Le contrôleur intercepté consomme les mots déposés dans la fenêtre du
+    /// Port et y fait progresser le résultat. Il fournit la corrélation avec
+    /// la transaction, jamais les données lues par le courtier. Le numéro 0
+    /// atteste ici la remise sans commande héritée, indépendamment du registre.
+    pub(crate) trait TransportIdentite {
+        fn garde(&self, cible: acquits::Cible, numero: u64) -> Option<()>;
+        fn derniere_fin(&mut self) -> Option<u64>;
+        fn apres_depot(&mut self, numero: u64, registre: u8) -> Option<()>;
+        fn progresser(&mut self) -> Option<u64>;
     }
 
-    struct CommandeIdentite<'a, T, F> {
-        canal: &'a mut T,
-        verifier: &'a mut F,
+    enum MotPhy<'a> {
+        Deposer(u32),
+        Lire(&'a mut Option<u32>),
     }
-    impl<T: TransportIdentite, F: FnMut() -> Option<()>> CanalPhy for CommandeIdentite<'_, T, F> {
+    struct CommandeIdentite<'a, T, F, H> {
+        canal: &'a mut T,
+        verifier: F,
+        acces: H,
+    }
+    impl<T: TransportIdentite, F: FnMut() -> Option<()>, H: FnMut(MotPhy<'_>) -> Option<()>>
+        CommandeIdentite<'_, T, F, H>
+    {
+        fn lire(&mut self) -> Option<u32> {
+            (self.verifier)()?;
+            let mut mot = None;
+            (self.acces)(MotPhy::Lire(&mut mot))?;
+            (self.verifier)()?;
+            mot
+        }
+    }
+    impl<T: TransportIdentite, F: FnMut() -> Option<()>, H: FnMut(MotPhy<'_>) -> Option<()>>
+        CanalPhy for CommandeIdentite<'_, T, F, H>
+    {
         fn garde(&self, c: acquits::Cible, n: u64) -> Option<()> {
             self.canal.garde(c, n)
         }
         fn demander(&mut self, n: u64, r: u8, cmd: u32) -> Option<()> {
+            // lire_phy a vérifié la commande canonique pour la variante.
+            matches!((n, r), (1, 2) | (2, 3)).then_some(())?;
             (self.verifier)()?;
-            self.canal.demander(n, r, cmd)
+            (self.acces)(MotPhy::Deposer(cmd))?;
+            self.canal.apres_depot(n, r)?;
+            (self.verifier)()
         }
         fn relire(&mut self) -> Option<(u64, u32)> {
             (self.verifier)()?;
-            let retour = self.canal.relire()?;
-            (self.verifier)()?;
-            Some(retour)
+            let n = self.canal.progresser()?;
+            Some((n, self.lire()?))
         }
     }
 
-    pub(crate) fn identifier_phy(
+    pub(in super::super) fn identifier_phy<K: Eq>(
         canal: &mut impl TransportIdentite,
+        cle: &K,
         cible: acquits::Cible,
-        mut verifier: impl FnMut() -> Option<()>,
+        bar: (u64, usize),
+        registre_pris: (u64, usize),
+        verifier: impl FnMut() -> Option<()>,
+        mut avec_moteur: impl FnMut(
+            &mut dyn FnMut(super::Moteur<'_, '_, K>) -> Option<()>,
+        ) -> Option<()>,
     ) -> Option<u32> {
+        // Le canal garde l'exclusivité du moteur même entre deux accès.
+        // Aucun appel à la régie depuis l'emprunt borné du Port pris.
+        let acces = |mot: MotPhy<'_>| {
+            let mut demande = Some(mot);
+            avec_moteur(&mut |m| {
+                let p = m.0;
+                let adresse = p.registre_identification(cle, cible.pci, bar)?;
+                (adresse == registre_pris && adresse.1 % 4 == 0).then_some(())?;
+                p.detenu_au_repos()?;
+                // Vue UC/NX détenue par le Port, mot de 32 bits borné par
+                // registre_identification. Seul le banc fournit ce prêt.
+                let ptr = adresse.1 as *mut u32;
+                let mot = demande.take()?;
+                #[cfg(test)]
+                p.noter_io();
+                match mot {
+                    MotPhy::Deposer(cmd) => unsafe { ptr.write_volatile(cmd) },
+                    MotPhy::Lire(retour) => *retour = Some(unsafe { ptr.read_volatile() }),
+                }
+                Some(())
+            })?;
+            demande.is_none().then_some(())
+        };
+        let mut op = CommandeIdentite {
+            canal,
+            verifier,
+            acces,
+        };
         let alx = super::profil(cible.pci.0, cible.pci.1)? == Mac::Alx;
         let mut precedent = None;
         let mut id = 0u32;
         // Deux commandes par incarnation et quatre lectures par commande :
         // bornes du profil intercepté, sans hypothèse sur le temps du silicium.
         for (numero, registre) in [(1, 2), (2, 3)] {
-            verifier()?;
-            canal.garde(cible, numero)?;
-            let (n, etat) = canal.derniere_fin()?;
+            (op.verifier)()?;
+            op.garde(cible, numero)?;
+            let n = op.canal.derniere_fin()?;
+            let etat = op.lire()?;
             let libre = if alx {
                 etat & ((1 << 27) | (1 << 23)) == 0
             } else {
@@ -951,21 +1037,11 @@ pub(crate) mod retrait {
                 return None;
             }
             let cmd = commande_lecture(alx, registre)?;
-            let v = lire_phy(
-                &mut CommandeIdentite {
-                    canal,
-                    verifier: &mut verifier,
-                },
-                cible,
-                numero,
-                registre,
-                cmd,
-                4,
-            )?;
+            let v = lire_phy(&mut op, cible, numero, registre, cmd, 4)?;
             precedent = Some(v);
             id = (id << 16) | u32::from(v as u16);
         }
-        verifier()?;
+        (op.verifier)()?;
         (!matches!(id >> 4, 0 | 0x0fff_ffff)).then_some(id)
     }
 
