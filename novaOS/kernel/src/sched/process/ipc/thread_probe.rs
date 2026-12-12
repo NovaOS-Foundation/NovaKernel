@@ -3644,10 +3644,22 @@ pub(crate) mod ethernet {
                 if !disponible() || d.applicable(cfg, w) != Some(relu) {
                     return Err(REVOKED);
                 }
+                // Le superviseur tente de réannoncer la cause TX déjà soldée.
+                // Pas de génération inventée dans une IRQ. Avant reprise, le
+                // droit est suspendu. Après, aucune case ne permet cet avis.
+                let verifier_avis = || Livraison::verifier(
+                    &s.ipc, o, true, Livraison::source(b.intel, true)
+                );
+                if !matches!(verifier_avis(), Err(REVOKED)) {
+                    return Err(REVOKED);
+                }
                 let (mbits, duplex) = d.pilote(w).ok_or(REVOKED)?;
+                if !matches!(verifier_avis(), Err(REFUSED)) || !disponible() {
+                    return Err(REVOKED);
+                }
                 let [ancien, discordant, double] = d.rejets().map(u8::from);
                 hal::log(format_args!(
-                    "REN reprise g={g} pid={pid} port={port} cfg={cfg} mbits={mbits} duplex={} relu={relu} ancien={ancien} discordant={discordant} double={double}", u8::from(duplex)
+                    "REN reprise g={g} pid={pid} port={port} cfg={cfg} mbits={mbits} duplex={} relu={relu} ancien={ancien} discordant={discordant} double={double} tardif=1", u8::from(duplex)
                 ));
             }
             Ok(128)
