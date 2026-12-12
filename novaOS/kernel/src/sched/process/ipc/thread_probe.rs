@@ -892,8 +892,61 @@ pub(crate) mod ethernet {
                 (false, false) => 1,
             }
         }
+        // Deux espaces de processus et deux racines IPC unidirectionnelles.
+        // Le client reçoit les deux dérivations. Aucun titre PORTAL ou IRQ.
+        #[cfg(feature="ethernet-oem-novanet-ram")]
+        fn installer_client(p: Pid, cle: u64, id: [u64;4], alx: bool, mode: u64) -> Child {
+            let _g = Guard::new();
+            let enfant = create_image(spawn::thread_witness(), &[], None, None).unwrap();
+            let c = enfant.0;
+            let (req, rep, envoi, retour) = with(|s| {
+                assert_ne!(s.processes.get(p).space.as_ref().unwrap().id(),
+                           s.processes.get(c).space.as_ref().unwrap().id());
+                let d = &mut s.ipc;
+                let req = d.create(p).unwrap();
+                let envoi = d.derive(p, req, c, u64::from(SEND)).unwrap();
+                reduire(d, p, req, RECEIVE);
+                let rep = d.create(p).unwrap();
+                let retour = d.derive(p, rep, c, u64::from(RECEIVE)).unwrap();
+                reduire(d, p, rep, SEND);
+                assert!(d.lookup(c, envoi, RECEIVE).is_err() && d.lookup(c, retour, SEND).is_err()
+                    && d.lookup(p, rep, RECEIVE).is_err() && d.lookup(p, req, SEND).is_err()
+                    && d.lookup(c, cle, SEND).is_err() && d.titre_prive(p, cle).is_some());
+                (req, rep, envoi, retour)
+            });
+            for (i, v) in [p.number, id[0], id[1], id[2], id[3], u64::from(alx), mode].into_iter().enumerate() {
+                word(c, i+2, Some(v));
+            }
+            for (pid, tx, rx) in [(p, rep, req), (c, envoi, retour)] {
+                word(pid, 16, Some(tx));
+                word(pid, 17, Some(rx));
+            }
+            hal::log(format_args!("NOVA liaison pilote={} client={} inc={} epoque={} port=71",
+                p.number, c.number, id[0], id[1]));
+            word(c, 0, Some(92));
+            enfant
+        }
+
+        // Les deux espaces subsistent jusqu'au relevé. Ces données de témoin
+        // ne décident ni des soldes ni du retrait.
+        #[cfg(feature="ethernet-oem-novanet-ram")]
+        fn bilans(p: Pid, c: Pid, mode: u64) {
+            let lire = |role: &str, pid: Pid| {
+                let valeurs: [u64;8] = core::array::from_fn(|i| word(pid, i+20, None));
+                let [bps, tx, rx, octets_tx, octets_rx, fnv_tx, fnv_rx, etat] = valeurs;
+                hal::log(format_args!("NOVA bilan role={role} pid={} bps={bps} tx={tx} rx={rx} octets_tx={octets_tx} octets_rx={octets_rx} fnv_tx={fnv_tx:016x} fnv_rx={fnv_rx:016x} etat={etat}", pid.number));
+                valeurs
+            };
+            let client = lire("client", c);
+            let service = lire("service", p);
+            assert_eq!(client, service);
+            assert_eq!(client[7], if mode == 25 {3} else {2});
+            word(c, 29, Some(1));
+            word(p, 29, Some(1));
+        }
+
         fn remarquable(n: u64) -> bool {
-            matches!(n, 1 | 2 | 255..=257 | 511..=513)
+            cfg!(feature="ethernet-oem-novanet-ram") || matches!(n, 1 | 2 | 255..=257 | 511..=513)
                 || (cfg!(feature="ethernet-oem-auto-ram") && n == 3)
         }
         fn destinataire_bloque(s: &Core, l: LivraisonOem) -> Option<usize> {
@@ -1208,6 +1261,8 @@ pub(crate) mod ethernet {
             {
                 word(pid, i + 1, Some(x));
             }
+            #[cfg(feature="ethernet-oem-novanet-ram")]
+            let client = installer_client(pid, cle, id, alx, mode);
             word(pid, 0, Some(91));
             if mode == 1 {
                 until(|| word(pid, 19, None) == 1);
@@ -1223,6 +1278,11 @@ pub(crate) mod ethernet {
                 let limite = ticks() + 480 * u64::from(HZ);
                 while enfant.try_result().is_none() {
                     assert!(ticks() < limite, "délai OEM");
+                    #[cfg(feature="ethernet-oem-novanet-ram")]
+                    if word(pid, 28, None) == 1 && word(client.0, 28, None) == 1 {
+                        bilans(pid, client.0, mode);
+                        break;
+                    }
                     #[cfg(feature="voisin-oem-q35")]
                     stockage.progresser(&trace.veto, trace.prises()==1);
                     let attente = with(|s| {
@@ -1289,6 +1349,14 @@ pub(crate) mod ethernet {
             } else {
                 until(|| enfant.try_result().is_some());
             }
+            #[cfg(feature="ethernet-oem-novanet-ram")]
+            {
+                let c = client.0;
+                let resultat = client.join();
+                hal::log(format_args!("NOVA client pid={} resultat={resultat:?}", c.number));
+                assert_eq!(resultat, Outcome::Exit(0));
+                with(|s| assert!(!s.ipc.waits.ids().any(|i| s.ipc.waits.get(i).pid == c)));
+            }
             let epingle = with(|s| s.ipc.epingle_oem.take()).unwrap();
             drop(epingle);
             let issue = Arc::try_unwrap(enfant)
@@ -1318,8 +1386,11 @@ pub(crate) mod ethernet {
                     30..=33 => [2, 1, 1, 1, 1, 1],
                     11 => [1, 1, 1, 1, 1, 0],
                     10 if residu_rx => [1, 0, 0, 0, 0, 0],
-                    #[cfg(feature="ethernet-oem-auto-ram")]
+                    #[cfg(feature="ethernet-oem-novanet-ram")]
+                    10 | 24 | 27 => [26, 26, 26, 20, 20, 20],
+                    #[cfg(all(feature="ethernet-oem-auto-ram",not(feature="ethernet-oem-novanet-ram")))]
                     24 | 26 => [2; 6],
+                    #[cfg(not(feature="ethernet-oem-novanet-ram"))]
                     10 | 27 | 29 => [2; 6],
                     4 | 9 => [2; 6],
                     5 => [257; 6],
@@ -1555,6 +1626,19 @@ pub(crate) mod ethernet {
                         // appliquer_ram revalide l'épingle et le titre. En cas de veto, le
                         // terminateur rencontre le refus sous UNITES avant sa décision de rendre.
                     }
+                    #[cfg(feature="ethernet-oem-novanet-ram")]
+                    if op == 1 {
+                        let en_attente = ep.trace.disponible();
+                        if rx {
+                            if en_attente == 0 || ep.trace.comptes()[2] != en_attente {
+                                hal::log(format_args!("NOVA RX refuse rang={rang} reponse={en_attente}"));
+                                return Err(REFUSED);
+                            }
+                        } else if en_attente != 0 || !ram::offre_novanet(&capture[..taille-128]) {
+                            hal::log(format_args!("NOVA filtre TX refuse rang={rang} avant_effet=1"));
+                            return Err(REFUSED);
+                        }
+                    }
                     let g = match op {
                         1 => Deposer {
                             descripteur: w[32..48].try_into().unwrap(),
@@ -1601,6 +1685,8 @@ pub(crate) mod ethernet {
             }
             if op == 3 {
                 w[112..120].copy_from_slice(&ep.trace.consommateur().to_le_bytes());
+                #[cfg(feature="ethernet-oem-novanet-ram")]
+                if !rx { w[120] = u8::from(ep.trace.disponible() == rang); }
             }
             let livres = if ep.mode >= 10 && op == 3 {
                 usize::from(u16::from_le_bytes([w[6], w[7]]))
@@ -1687,6 +1773,11 @@ pub(crate) mod ethernet {
                     with(|s| s.ipc.clore_prive(SignalPrive::Fermeture(titre)));
                     return Err(e);
                 }
+            }
+            #[cfg(feature="ethernet-oem-novanet-ram")]
+            if op == 3 {
+                hal::log(format_args!("NOVA remise {}={rang} index={} longueur={livres} octets={}",
+                    if rx { "rx" } else { "tx" }, w[2], ram::Octets(&retour[..livres])));
             }
             if op == 5 {
                 hal::log(format_args!("OEM copie pid={} programmation=128", p.number));

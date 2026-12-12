@@ -22,6 +22,7 @@ fn main() {
         println!("cargo::rerun-if-changed=../tests/vtd_natif/vitesses.rs");
     }
     println!("cargo::rustc-check-cfg=cfg(oem_auto_ram)");
+    println!("cargo::rustc-check-cfg=cfg(oem_novanet_ram)");
     if env::var_os("CARGO_FEATURE_ETHERNET_OEM_RAM").is_some() {
         // Profil autonome mono-BSP, séparé de toute entrée Live, VT-d ou diagnostic.
         assert_eq!(env::var("TARGET").unwrap(), "x86_64-unknown-none", "OEM RAM réservé à Q35");
@@ -35,9 +36,16 @@ fn main() {
         }
         for (nom, _) in env::vars_os() {
             if let Some(f) = nom.to_str().and_then(|n| n.strip_prefix("CARGO_FEATURE_")) {
-                assert!(matches!(f, "ETHERNET_OEM_RAM" | "ETHERNET_OEM_AUTO_RAM" | "ETHERNET_BAIL_RAM" | "THREAD_PROBE" | "USER_FPU") || (hybride && matches!(f, "VOISIN_OEM_Q35" | "SUITE_PCIE" | "VOISIN_PCIE" | "GARDE_EFI_VTD" | "RETRAIT_EFI_RAM" | "VOISIN_NVME" | "VOISIN_AHCI")),
+                assert!(matches!(f, "ETHERNET_OEM_RAM" | "ETHERNET_OEM_AUTO_RAM" | "ETHERNET_OEM_NOVANET_RAM" | "ETHERNET_BAIL_RAM" | "THREAD_PROBE" | "USER_FPU") || (hybride && matches!(f, "VOISIN_OEM_Q35" | "SUITE_PCIE" | "VOISIN_PCIE" | "GARDE_EFI_VTD" | "RETRAIT_EFI_RAM" | "VOISIN_NVME" | "VOISIN_AHCI")),
                         "OEM RAM incompatible avec {}", f);
             }
+        }
+        if env::var_os("CARGO_FEATURE_ETHERNET_OEM_NOVANET_RAM").is_some() {
+            assert!(automatique && !hybride);
+            println!("cargo::rustc-cfg=oem_novanet_ram");
+            println!("cargo::rerun-if-changed=../tests/ethernet_pci/net2");
+            println!("cargo::rerun-if-changed=../tests/vtd_natif/pair_novanet.rs");
+            println!("cargo::rerun-if-changed=../user/ethernet");
         }
         println!("cargo::rerun-if-changed=../tests/vtd_natif/invite_oem.rs");
         println!("cargo::rerun-if-changed=../tests/vtd_natif/lien_oem.rs");

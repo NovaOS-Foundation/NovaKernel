@@ -62,6 +62,8 @@ ethernet-bail-ram = ["thread-probe"]
 ethernet-oem-ram = ["ethernet-bail-ram"]
 # Automatique de laboratoire seulement, sans voie matérielle ni remise hybride.
 ethernet-oem-auto-ram = ["ethernet-oem-ram"]
+# Service et pair internes du seul banc Q35, sans carte PCI.
+ethernet-oem-novanet-ram = ["ethernet-oem-auto-ram"]
 ethernet-net3-ram = ["ethernet-net2-ram"]
 ethernet-net4-ram = ["ethernet-net3-ram"]
 ethernet-vitesses-ram = ["ethernet-net4-ram"]
