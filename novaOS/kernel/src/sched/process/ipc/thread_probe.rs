@@ -816,6 +816,8 @@ pub(crate) mod ethernet {
             trace: Arc<ram::Trace>,
             identite: [u64; 4],
             avant_armement: bool,
+            #[cfg(oem_mixte_ram)]
+            fermeture_intercalee: bool,
             mode: u64,
             alx: bool,
             canal: u64,
@@ -845,12 +847,35 @@ pub(crate) mod ethernet {
             incarnation: u64,
             epoque: u64,
             attente: Option<(Avis, Etape)>,
+            // Même racine et même génération. Un bit de plus sur cet
+            // unique envoi, jamais un deuxième emplacement d'attente.
+            #[cfg(oem_mixte_ram)]
+            autre: Option<Avis>,
             envois: u64,
             recus: u64,
             reveils: u64,
             empreintes: [u64; 2],
         }
         impl LivraisonOem {
+            fn recevable(&self, a: Avis) -> bool {
+                #[cfg(oem_mixte_ram)]
+                if self.autre == Some(a) {
+                    return matches!(self.attente, Some((_, Etape::Envoyee)));
+                }
+                self.attente == Some((a, Etape::Envoyee))
+            }
+            // Ne clôturer l'avis qu'après la dernière copie contrôlée.
+            fn consommer(&mut self, a: Avis) -> Res<()> {
+                if !self.recevable(a) { return Err(REVOKED); }
+                #[cfg(oem_mixte_ram)]
+                if let Some(autre) = self.autre.take() {
+                    if a != autre { self.attente = Some((autre, Etape::Envoyee)); }
+                    return Ok(());
+                }
+                self.recus = self.recus.checked_add(1).ok_or(REFUSED)?;
+                self.attente = None;
+                Ok(())
+            }
             fn endpoint(&self, d: &Domain) -> Res<Node> {
                 let n = d.lookup(self.titre.pid, self.cle, RECEIVE)?;
                 if n.rights != RECEIVE
@@ -899,7 +924,8 @@ pub(crate) mod ethernet {
         #[cfg(feature="ethernet-oem-novanet-ram")]
         fn installer_client(p: Pid, cle: u64, id: [u64;4], alx: bool, mode: u64,
                             #[cfg(oem_autonome_ram)] scenario: u64,
-                            #[cfg(oem_observe_ram)] charge: (u64, u64)) -> Child {
+                            #[cfg(oem_observe_ram)] charge: (u64, u64),
+                            #[cfg(oem_mixte_ram)] interruption: u64) -> Child {
             let _g = Guard::new();
             let enfant = create_image(spawn::thread_witness(), &[], None, None).unwrap();
             let c = enfant.0;
@@ -926,6 +952,8 @@ pub(crate) mod ethernet {
                 word(pid, 17, Some(rx));
                 #[cfg(oem_autonome_ram)]
                 word(pid, 18, Some(scenario));
+                #[cfg(oem_mixte_ram)]
+                word(pid, 19, Some(interruption));
             }
             hal::log(format_args!("NOVA liaison pilote={} client={} inc={} epoque={} port=71",
                 p.number, c.number, id[0], id[1]));
@@ -958,7 +986,11 @@ pub(crate) mod ethernet {
             let client = lire("client", c);
             let service = lire("service", p);
             assert_eq!(client, service);
-            assert_eq!(client[7], if mode == 25 || (cfg!(oem_autonome_ram) && mode == 24) {3} else {2});
+            #[cfg(oem_mixte_ram)]
+            let interrompu = word(p, 19, None) != 0;
+            #[cfg(not(oem_mixte_ram))]
+            let interrompu = false;
+            assert_eq!(client[7], if interrompu || mode == 25 || (cfg!(oem_autonome_ram) && mode == 24) {3} else {2});
             word(c, 29, Some(1));
             word(p, 29, Some(1));
         }
@@ -1003,7 +1035,16 @@ pub(crate) mod ethernet {
             }
             let envois = l.envois.checked_add(1).ok_or(REFUSED)?;
             let reveils = l.reveils.checked_add(u64::from(differe)).ok_or(REFUSED)?;
-            s.ipc.add_notification(l.endpoint, a.cause)?;
+            let cause = a.cause;
+            #[cfg(oem_mixte_ram)]
+            let cause = match l.autre {
+                None => cause,
+                Some(autre) if !a.rx && autre.rx && autre.cause == bit(ep.alx, true)
+                    && [a.rang, autre.rang] == ep.trace.conjointe() && autre.rang != 0
+                    && ep.trace.cause() == cause | autre.cause => cause | autre.cause,
+                Some(_) => return Err(REFUSED),
+            };
+            s.ipc.add_notification(l.endpoint, cause)?;
             l.attente = Some((a, Etape::Envoyee));
             l.envois = envois;
             l.reveils = reveils;
@@ -1016,7 +1057,7 @@ pub(crate) mod ethernet {
             if remarquable(a.rang) {
                 hal::log(format_args!(
                     "OEM IPC envoi pid={} rang={} rx={} cause={} bloque_pret={differe}",
-                    t.pid.number, a.rang, a.rx, a.cause
+                    t.pid.number, a.rang, a.rx, cause
                 ));
             }
             Ok(())
@@ -1136,6 +1177,14 @@ pub(crate) mod ethernet {
                 b"wait-avis-tgp" | b"wait-avis-alx" => (cas.ends_with(b"alx"), 9),
                 _ => panic!("scénario OEM RAM non admis"),
             };
+            #[cfg(oem_mixte_ram)]
+            let interruption = match cas {
+                b"mix-ferme-tgp" | b"mix-ferme-alx" => 2,
+                b"mix-sans-tgp" | b"mix-sans-alx" | b"mix-intercale-alx" => 1,
+                _ => 0,
+            };
+            #[cfg(oem_mixte_ram)]
+            hal::log(format_args!("MIX profil cas={}", core::str::from_utf8(cas).ok()?));
             assert_eq!(crate::smp::count(), 1);
             let (enfant, cle) = {
                 let _g = Guard::new();
@@ -1154,9 +1203,13 @@ pub(crate) mod ethernet {
             let injection = match cas {
                 b"intercale-meme-alx" => ram::InjectionAlx::MemeTx,
                 b"intercale-autre-alx" => ram::InjectionAlx::AutreRx,
+                #[cfg(oem_mixte_ram)]
+                b"mix-intercale-alx" => ram::InjectionAlx::AutreRx,
+                #[cfg(oem_mixte_ram)]
+                b"mix-sans-tgp" | b"mix-sans-alx" => ram::InjectionAlx::SansFin,
                 _ => ram::InjectionAlx::Aucune,
             };
-            let residu_rx = injection == ram::InjectionAlx::AutreRx;
+            let residu_rx = !cfg!(oem_mixte_ram) && injection == ram::InjectionAlx::AutreRx;
             let lancement = Lancement(pid, cle, alx, matches!(mode, 2 | 9), mode, injection,
                 #[cfg(not(feature="voisin-oem-q35"))]
                 ancien.as_ref().map(|x| (x.livraison.titre.pid.number, x.identite)),
@@ -1188,6 +1241,8 @@ pub(crate) mod ethernet {
                 trace: trace.clone(),
                 identite: id,
                 avant_armement: matches!(mode, 3 | 22),
+                #[cfg(oem_mixte_ram)]
+                fermeture_intercalee: interruption == 2,
                 mode,
                 alx,
                 canal: cle,
@@ -1217,6 +1272,8 @@ pub(crate) mod ethernet {
                         incarnation: id[0],
                         epoque: id[1],
                         attente: None,
+                        #[cfg(oem_mixte_ram)]
+                        autre: None,
                         envois: 0,
                         recus: 0,
                         reveils: 0,
@@ -1290,6 +1347,15 @@ pub(crate) mod ethernet {
             };
             #[cfg(oem_observe_ram)]
             let charge = match cas.strip_suffix(b"-alx").or_else(|| cas.strip_suffix(b"-tgp"))? {
+                #[cfg(oem_mixte_ram)]
+                b"mix-rx" => (0, 1),
+                #[cfg(oem_mixte_ram)]
+                b"mix-due" => (0, 0),
+                #[cfg(oem_mixte_ram)]
+                b"mix-tour" => (257, 7),
+                #[cfg(oem_mixte_ram)]
+                b"mix-tt" | b"mix-tr" | b"mix-rt" | b"mix-rr" | b"mix-separe" |
+                b"mix-sans" | b"mix-ferme" | b"mix-intercale" => (26, 1),
                 b"obs-due" => (0, 0),
                 b"obs-rx" | b"obs-absent" | b"obs-discordant" | b"obs-etranger" => (0, 1),
                 b"obs-court" | b"obs-curseur" => (26, 1),
@@ -1298,9 +1364,12 @@ pub(crate) mod ethernet {
                 b"obs-long" => (513, 7),
                 _ => unreachable!(), // Stimulus::scenario avant création
             };
+            #[cfg(oem_mixte_ram)]
+            word(pid, 14, Some(u64::from(cas.starts_with(b"mix-tr-") || cas.starts_with(b"mix-rr-"))));
             #[cfg(feature="ethernet-oem-novanet-ram")]
             let client = installer_client(pid, cle, id, alx, mode,
-                #[cfg(oem_autonome_ram)] scenario, #[cfg(oem_observe_ram)] charge);
+                #[cfg(oem_autonome_ram)] scenario, #[cfg(oem_observe_ram)] charge,
+                #[cfg(oem_mixte_ram)] interruption);
             word(pid, 0, Some(91));
             if mode == 1 {
                 until(|| word(pid, 19, None) == 1);
@@ -1456,9 +1525,18 @@ pub(crate) mod ethernet {
             // Oracle extérieur, uniquement après la collecte des deux enfants.
             #[cfg(oem_observe_ram)]
             {
+                #[cfg(oem_mixte_ram)]
+                let incident = interruption;
+                #[cfg(not(oem_mixte_ram))]
+                let incident = 0;
                 let (tx, autonomes) = charge;
                 let rx = if tx == 0 { autonomes } else { tx - 6 + autonomes };
-                assert_eq!(trace.comptes(), if mode == 25 { [0,0,0,1,0,0] } else { [tx,tx,tx,rx,rx,rx] });
+                assert_eq!(trace.comptes(), match incident {
+                    1 => [1,0,0,1,1,1],
+                    2 => [1,1,1,2,1,1],
+                    _ if mode == 25 => [0,0,0,1,0,0],
+                    _ => [tx,tx,tx,rx,rx,rx],
+                });
             }
             #[cfg(not(oem_observe_ram))]
             assert_eq!(
@@ -1493,6 +1571,8 @@ pub(crate) mod ethernet {
                 }
             );
             let rendu = matches!(mode, 0 | 4..=6 | 10 | 24 | 26 | 27) && !residu_rx && !veto_final;
+            #[cfg(oem_mixte_ram)]
+            let rendu = rendu && interruption == 0;
             if rendu {
                 assert!(with(|s| s.ipc.oem.is_none()));
             } else {
@@ -1685,7 +1765,18 @@ pub(crate) mod ethernet {
                         with(|s| -> Res<()> {
                             let mut l = courant(s, &ep, titre)?;
                             match op {
+                                #[cfg(oem_mixte_ram)]
+                                1 if l.attente.is_some() => return Err(WOULD_BLOCK),
                                 2 if l.attente.is_some() => {
+                                    #[cfg(oem_mixte_ram)]
+                                    if let Some(autre) = l.autre {
+                                        if l.attente == Some((a, Etape::Envoyee))
+                                            && s.ipc.ends.get(l.endpoint.slot()).bits == 0 {
+                                            hal::log(format_args!("MIX avis pid={} tx={rang} rx={} doublon=refuse",p.number, autre.rang));
+                                            return Err(REFUSED);
+                                        }
+                                        if a == autre { return Err(REFUSED); }
+                                    }
                                     return Err(if l.attente.is_some_and(|(x, _)| x == a) {
                                         REFUSED
                                     } else {
@@ -1696,7 +1787,17 @@ pub(crate) mod ethernet {
                                     l.attente = Some((a, Etape::Verification));
                                     s.ipc.livraison_oem = Some(l);
                                 }
-                                3 if l.attente != Some((a, Etape::Envoyee))
+                                #[cfg(oem_mixte_ram)]
+                                3 if ep.fermeture_intercalee && rx && l.recevable(a)
+                                    && l.autre.is_none() && ep.trace.conjointe()[1] == rang => {
+                                    // Injection du superviseur au changement de garde.
+                                    // Fermer le vrai titre avant de lancer la seconde récolte.
+                                    let n = s.ipc.lookup(p, cle, SEND)?;
+                                    hal::log(format_args!("MIX fermeture pid={} comptes={:?}", p.number, ep.trace.comptes()));
+                                    s.ipc.close(n);
+                                    return Err(DENIED);
+                                }
+                                3 if !l.recevable(a)
                                     || s.ipc.ends.get(l.endpoint.slot()).bits != 0 =>
                                 {
                                     return Err(WOULD_BLOCK);
@@ -1726,8 +1827,12 @@ pub(crate) mod ethernet {
                     if op == 1 {
                         let en_attente = ep.trace.disponible();
                         if rx {
+                            let apres_tx = ep.trace.comptes()[2] == en_attente;
+                            #[cfg(oem_mixte_ram)]
+                            let apres_tx = apres_tx || (ep.trace.offre() == en_attente
+                                && ep.trace.comptes()[0] == en_attente);
                             if (en_attente == 0 && !cfg!(oem_autonome_ram))
-                                || (en_attente != 0 && ep.trace.comptes()[2] != en_attente) {
+                                || (en_attente != 0 && !apres_tx) {
                                 hal::log(format_args!("NOVA RX refuse rang={rang} reponse={en_attente}"));
                                 return Err(REFUSED);
                             }
@@ -1787,6 +1892,14 @@ pub(crate) mod ethernet {
             #[cfg(oem_autonome_ram)]
             if op == 1 && rx && ep.trace.attend_rx(rang) {
                 w[120] = 1;
+            }
+            #[cfg(oem_mixte_ram)]
+            if op == 1 && !rx && ep.trace.offre() == rang && ep.trace.disponible() == rang {
+                w[120] = 1; // Offre RX, aucune fin ni crédit.
+            }
+            #[cfg(oem_mixte_ram)]
+            if op == 4 && ep.trace.conjointe()[usize::from(rx)] == rang {
+                hal::log(format_args!("MIX solde pid={} rx={} rang={rang} comptes={comptes:?}",p.number,u8::from(rx)));
             }
             if op == 2 && !notifications {
                 w[32..40].copy_from_slice(&ep.trace.cause().to_le_bytes());
@@ -1853,7 +1966,7 @@ pub(crate) mod ethernet {
                 let remise = with(|s| -> Res<()> {
                     let mut l = courant(s, &ep, titre)?;
                     if op == 3 {
-                        if l.attente != Some((a, Etape::Envoyee))
+                        if !l.recevable(a)
                             || s.ipc.ends.get(l.endpoint.slot()).bits != 0
                         {
                             return Err(REVOKED);
@@ -1865,12 +1978,32 @@ pub(crate) mod ethernet {
                         if remarquable(rang) {
                             hal::log(format_args!("OEM IPC recolte pid={} rang={rang} index={} rx={rx} empreinte={:016x}",p.number,w[2],l.empreintes[i]));
                         }
-                        l.recus = l.recus.checked_add(1).ok_or(REFUSED)?;
-                        l.attente = None;
+                        l.consommer(a)?;
                         s.ipc.livraison_oem = Some(l);
                         return Ok(());
                     }
-                    if l.attente != Some((a, Etape::Verification)) || ep.trace.cause() != a.cause {
+                    let cause = a.cause;
+                    #[cfg(oem_mixte_ram)]
+                    let cause = {
+                        // Après Maintenu, la capture du Port et la seconde
+                        // lecture des deux cases ont été validées sous UNITES.
+                        // La trace n'est accessible qu'à cette épingle.
+                        let [tx, reception] = ep.trace.conjointe();
+                        if [tx, reception] == [0, 0] {
+                            cause
+                        } else {
+                            if rx || rang != tx || reception == 0 || l.autre.is_some()
+                                || comptes[0] != tx || comptes[3] != reception
+                                || comptes[2].checked_add(1) != Some(tx)
+                                || comptes[5].checked_add(1) != Some(reception) {
+                                return Err(REVOKED);
+                            }
+                            let bit_rx = bit(ep.alx, true);
+                            l.autre = Some(Avis { rx: true, rang: reception, cause: bit_rx });
+                            cause | bit_rx
+                        }
+                    };
+                    if l.attente != Some((a, Etape::Verification)) || ep.trace.cause() != cause {
                         return Err(REVOKED);
                     }
                     l.attente = Some((a, Etape::Differee));

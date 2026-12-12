@@ -2093,6 +2093,12 @@ pub(in crate::hardware) mod reservation {
     struct Flux {
         journal: Journal<acquits::Cible>,
         capture: Option<CaptureCause>,
+        // Une seule capture par traitement IRQ. Conserver séparément le
+        // dernier rang annoncé et la preuve encore due dans chaque sens.
+        #[cfg(any(test, feature = "ethernet-oem-mixte-ram"))]
+        doubles: u64,
+        #[cfg(any(test, feature = "ethernet-oem-mixte-ram"))]
+        preuves: [Option<(CaptureCause, CaseLue)>; 2],
         annonces: [u64; 2],
         vues: [u64; 2],
         // Les longueurs des cases soldées sont remplacées uniquement au solde
@@ -2383,16 +2389,9 @@ pub(in crate::hardware) mod reservation {
             if let Some(tete) = avant.consommateur_tx_alx {
                 (u64::from(tete) == fins[0] % 256).then_some(())?;
             }
-            // Une cause n'indique jamais un rang. Refuser les causes
-            // inconnues, agrégées ou sans case terminée et non annoncée.
-            if avant.causes != 0 {
-                let i = match (alx, avant.causes) {
-                    (false, 1) | (true, 0x8000) => 0,
-                    (false, 128) | (true, 0x10000) => 1,
-                    _ => return None,
-                };
-                (cases[i].is_some() && self.annonces[i].checked_add(1)? == fins[i]).then_some(())?;
-            }
+            self.verifier_causes::<{ cfg!(feature = "ethernet-oem-mixte-ram") }>(
+                alx, avant.causes, fins, cases,
+            )?;
             self.vues = fins;
             self.vues_longueurs = longueurs;
             barrier();
@@ -2403,6 +2402,40 @@ pub(in crate::hardware) mod reservation {
                 cases,
                 causes: avant.causes,
             })
+        }
+
+        fn fin_a_annoncer(&self, rx: bool, rang: u64) -> Option<()> {
+            let b = self.journal.comptes();
+            let compte = if rx { b.rx } else { b.tx };
+            let i = usize::from(rx);
+            #[cfg(any(test, feature = "ethernet-oem-mixte-ram"))]
+            self.preuves[i].is_none().then_some(())?;
+            (compte.depots == rang
+                && compte.termines == compte.soldes
+                && compte.soldes.checked_add(1)? == rang
+                && self.annonces[i].checked_add(1)? == rang)
+                .then_some(())
+        }
+
+        // Une cause ne fournit jamais un rang. Chacun de ses bits doit
+        // correspondre à une fin relue sur le seul dépôt dû dans son sens.
+        fn verifier_causes<const MIXTE: bool>(
+            &self,
+            alx: bool,
+            brut: u32,
+            fins: [u64; 2],
+            cases: [Option<CaseLue>; 2],
+        ) -> Option<()> {
+            let bits = if alx { [0x8000, 0x10000] } else { [1, 128] };
+            let masque = bits[0] | bits[1];
+            (brut & !masque == 0 && (MIXTE || brut != masque)).then_some(())?;
+            for (i, bit) in bits.into_iter().enumerate() {
+                if brut & bit != 0 {
+                    cases[i]?;
+                    self.fin_a_annoncer(i == 1, fins[i])?;
+                }
+            }
+            Some(())
         }
 
         // Seulement après verifier_cases, au début du retrait puis avant
@@ -2419,6 +2452,54 @@ pub(in crate::hardware) mod reservation {
                 && self.soldes[0].iter().all(|n| *n == 0)
                 && self.tx.utile == 0
                 && self.tx.deposee == 0)
+                .then_some(())
+        }
+    }
+
+    #[cfg(any(test, feature = "ethernet-oem-mixte-ram"))]
+    impl Flux {
+        // Appelé après la capture du Port et la seconde lecture stable.
+        // Un avis groupé est demandé par TX. Son second rang est celui du
+        // dépôt RX déjà vérifié, jamais une valeur proposée par le pilote.
+        fn annoncer(&mut self, capture: CaptureCause, apres: &Progression) -> Option<()> {
+            let origine = capture.origine;
+            let mut preuves = self.preuves;
+            let mut annonces = self.annonces;
+            let mut nombre = self.doubles;
+            if origine.autre_rang.is_some() {
+                (!origine.rx).then_some(())?;
+                nombre = nombre.checked_add(1)?;
+            }
+            for rx in [false, true] {
+                let Some(rang) = origine.rang_pour(rx) else { continue };
+                let i = usize::from(rx);
+                self.fin_a_annoncer(rx, rang)?;
+                (apres.fins[i] == rang).then_some(())?;
+                preuves[i] = Some((capture, apres.cases[i]?));
+                annonces[i] = rang;
+            }
+            self.preuves = preuves;
+            self.annonces = annonces;
+            self.doubles = nombre;
+            Some(())
+        }
+
+        // Une nouvelle capture de l'autre sens peut déjà avoir remplacé
+        // le brut courant. Relire la case contre sa propre preuve épinglée.
+        fn verifier_preuve(
+            &self,
+            cible: acquits::Cible,
+            destination: u32,
+            rx: bool,
+            rang: u64,
+            case: CaseLue,
+        ) -> Option<()> {
+            let (capture, lue) = self.preuves[usize::from(rx)]?;
+            let origine = capture.origine;
+            (origine.cible == cible
+                && origine.destination == destination
+                && origine.rang_pour(rx)? == rang
+                && lue == case)
                 .then_some(())
         }
     }
@@ -2495,6 +2576,111 @@ pub(in crate::hardware) mod reservation {
                     assert_eq!(case.fin(alx, true, 255, 0x27f800, 0), None);
                 }
             }
+        }
+
+        // Attribution sur les pages du test. La pièce de capture injectée
+        // ici ne qualifie ni l'accès du Port ni une interruption matérielle.
+        fn deux_fins(
+            c: acquits::Cible,
+            d: &Domaine,
+            alx: bool,
+            f: &mut Flux,
+            tx: LectureCarte,
+            double: LectureCarte,
+        ) {
+            let (page, position, adresse) = tampon(d, alx, true, 1).unwrap();
+            f.deposer(
+                d,
+                alx,
+                DemandeActive {
+                    cible: c,
+                    rx: true,
+                    rang: 514,
+                    index: 1,
+                    geste: Geste::Deposer {
+                        descripteur: description(alx, true, adresse, 0),
+                        largeur: if alx { 8 } else { 16 },
+                        charge: &[],
+                    },
+                },
+            )
+            .unwrap();
+            let attente = f.mesurer(c, d, alx, || Some(tx)).unwrap();
+            let valide = |f: &Flux, e: &Progression, brut| {
+                f.verifier_causes::<true>(alx, brut, e.fins, e.cases)
+            };
+            assert!(valide(f, &attente, double.causes).is_none());
+            page.put(position, &[0x39; 61]);
+            let retour = d.pages[if alx { 2 } else { 1 }].mem;
+            inscrire(retour, 16, &retour_rx(alx, 1, 61)).unwrap();
+            let lecture = f.mesurer(c, d, alx, || Some(tx)).unwrap();
+            assert_eq!(lecture.fins, [1, 514]);
+            assert_eq!(f.vues_longueurs, [95, 61]);
+            assert!(valide(f, &lecture, double.causes | 4).is_none());
+            assert!(f.verifier_causes::<false>(alx, double.causes, lecture.fins, lecture.cases).is_none());
+            valide(f, &lecture, double.causes).unwrap();
+            let apres = f.mesurer(c, d, alx, || Some(LectureCarte { causes: 0, ..tx })).unwrap();
+            assert!(apres.cases == lecture.cases);
+            let mut capture = CaptureCause {
+                origine: OrigineCause {
+                    cible: c,
+                    destination: 3,
+                    rang: 1,
+                    rx: false,
+                    autre_rang: Some(513),
+                },
+                masque: double.causes,
+                brut: double.causes,
+                avant_w1c: alx.then_some(double.causes),
+                w1c: alx.then_some(double.causes),
+                residu: Some(0),
+                terminee: true,
+            };
+            let initial = f.journal.comptes();
+            assert!(f.annoncer(capture, &apres).is_none());
+            assert_eq!(f.annonces, [0, 513]);
+            assert!(f.preuves.iter().all(Option::is_none));
+            capture.origine.autre_rang = Some(514);
+            f.annoncer(capture, &apres).unwrap();
+            assert_eq!(f.avis(), Some(514));
+            assert_eq!(f.annonces, [1, 514]);
+            assert!(f.annoncer(capture, &apres).is_none());
+            assert!(valide(f, &lecture, double.causes).is_none());
+            assert!(f.journal.comptes() == initial);
+            let mut perime = c;
+            perime.incarnation -= 1;
+            // TX puis RX pour TGP et l'ordre inverse pour ALX.
+            for rx in [alx, !alx] {
+                let i = usize::from(rx);
+                let rang = apres.fins[i];
+                let j = indice(rang).unwrap();
+                let case = apres.cases[i].unwrap();
+                assert!(f.verifier_preuve(perime, 3, rx, rang, case).is_none());
+                assert!(f.verifier_preuve(c, 4, rx, rang, case).is_none());
+                assert!(f.verifier_preuve(c, 3, rx, rang + 256, case).is_none());
+                assert!(f.verifier_preuve(c, 3, rx, rang, apres.cases[1 - i].unwrap()).is_none());
+                for action in [Action::Completer, Action::Solder] {
+                    let relu = f.mesurer(c, d, alx, || Some(LectureCarte { causes: 0, ..tx })).unwrap();
+                    f.verifier_preuve(c, 3, rx, rang, relu.cases[i].unwrap()).unwrap();
+                    let sens = if rx { Sens::Rx } else { Sens::Tx };
+                    f.journal.noter(&c, sens, action, rang, j).unwrap();
+                }
+                if alx && rx {
+                    inscrire(retour, 16, &[0; 16]).unwrap();
+                }
+                f.soldes[i][usize::from(j)] = f.vues_longueurs[i];
+                f.preuves[i] = None;
+                assert!(f.verifier_preuve(c, 3, rx, rang, case).is_none());
+                let b = f.journal.comptes();
+                assert_eq!([b.tx.soldes, b.rx.soldes][i], rang);
+                if rx == alx {
+                    assert_eq!([b.tx.soldes, b.rx.soldes][1 - i], apres.fins[1 - i] - 1);
+                    assert!(f.preuves[1 - i].is_some());
+                }
+            }
+            assert!(f.preuves.iter().all(Option::is_none));
+            assert_eq!(f.avis(), Some(514));
+            verifier_cases(d, alx, Some(f)).unwrap();
         }
 
         // Les pages isolées viennent du banc de réservation hôte. Cet
@@ -2679,6 +2865,9 @@ pub(in crate::hardware) mod reservation {
                     ..tx
                 };
                 assert!(f.mesurer(c, &d, alx, || Some(double)).is_none());
+                // Le TX 1 est achevé mais pas encore annoncé. Poursuivre
+                // sur le même lot avec un prêt RX au rang 514, index 1.
+                deux_fins(c, &d, alx, &mut f, tx, double);
                 d.pages[0].mem.w64(4088, 1);
                 assert!(verifier_cases(&d, alx, Some(&f)).is_none());
             }
@@ -2690,6 +2879,10 @@ pub(in crate::hardware) mod reservation {
             Self {
                 journal: Journal::neuf(c),
                 capture: None,
+                #[cfg(any(test, feature = "ethernet-oem-mixte-ram"))]
+                doubles: 0,
+                #[cfg(any(test, feature = "ethernet-oem-mixte-ram"))]
+                preuves: [None; 2],
                 annonces: [0; 2],
                 vues: [0; 2],
                 soldes: [[0; 256]; 2],
@@ -2700,7 +2893,10 @@ pub(in crate::hardware) mod reservation {
         }
 
         fn avis(&self) -> Option<u64> {
-            self.annonces[0].checked_add(self.annonces[1])
+            let total = self.annonces[0].checked_add(self.annonces[1])?;
+            #[cfg(any(test, feature = "ethernet-oem-mixte-ram"))]
+            let total = total.checked_sub(self.doubles)?;
+            Some(total)
         }
         #[cfg(not(feature = "ethernet-oem-observe-ram"))]
         fn carte(&mut self, c: acquits::Cible, etat: EtatCarte) -> Option<EtatCarte> {
@@ -3267,7 +3463,7 @@ pub(in crate::hardware) mod reservation {
             let d = &u.domaines[k];
             verifier_cases(d, alx, flux.as_ref())?;
             #[cfg(feature = "ethernet-oem-observe-ram")]
-            let mut lecture_avis = None;
+            let mut lectures_avis = [None; 2];
             if matches!(q.geste, Armer) {
                 if flux.is_some() {
                     return refus;
@@ -3326,12 +3522,17 @@ pub(in crate::hardware) mod reservation {
                         if compte.depots != q.rang || f.annonces[i].checked_add(1) != Some(q.rang) {
                             return refus;
                         }
-                        (e.causes == cause && e.fins[i] == q.rang).then_some(())?;
+                        let double = cfg!(feature = "ethernet-oem-mixte-ram")
+                            && !q.rx
+                            && e.causes == if alx { 0x18000 } else { 0x81 };
+                        ((e.causes == cause || double) && e.fins[i] == q.rang).then_some(())?;
                         let origine = OrigineCause {
                             cible: c,
                             destination: vue.destination,
                             rang: q.rang,
                             rx: q.rx,
+                            #[cfg(any(test, feature = "ethernet-oem-mixte-ram"))]
+                            autre_rang: double.then_some(b.rx.depots),
                         };
                         let mut ouvert = || {
                             borne(Phase::Reprise)
@@ -3373,11 +3574,22 @@ pub(in crate::hardware) mod reservation {
                             let apres = f.mesurer(c, d, alx, || r.carte())?;
                             (apres.causes == 0 && apres.fins == e.fins && apres.cases == e.cases)
                                 .then_some(())?;
-                            lecture_avis =
-                                Some((apres.cases[i]?, f.vues_longueurs[i], capture.brut));
+                            #[cfg(feature = "ethernet-oem-mixte-ram")]
+                            {
+                                (capture.avant_w1c == alx.then_some(capture.brut)).then_some(())?;
+                                f.annoncer(capture, &apres)?;
+                            }
+                            for (j, lecture) in lectures_avis.iter_mut().enumerate() {
+                                if i == j || double {
+                                    *lecture = Some((apres.cases[j]?, f.vues_longueurs[j], capture.brut));
+                                }
+                            }
                         }
-                        r.irq().signaler(e.causes == cause && e.fins[i] == q.rang);
-                        f.annonces[i] = q.rang;
+                        r.irq().signaler((e.causes == cause || double) && e.fins[i] == q.rang);
+                        #[cfg(not(feature = "ethernet-oem-mixte-ram"))]
+                        {
+                            f.annonces[i] = q.rang;
+                        }
                     }
                     Observer | Solder => {
                         let observer = matches!(q.geste, Observer);
@@ -3390,6 +3602,8 @@ pub(in crate::hardware) mod reservation {
                             return refus;
                         }
                         (e.fins[i] == q.rang && e.causes & cause == 0).then_some(())?;
+                        #[cfg(feature = "ethernet-oem-mixte-ram")]
+                        f.verifier_preuve(c, vue.destination, q.rx, q.rang, e.cases[i]?)?;
                         // encours a relu la case et le tampon pour ce rang.
                         #[cfg(feature = "ethernet-oem-observe-ram")]
                         r.verifier_suffixe(q.rx, q.rang, f.vues_longueurs[i])?;
@@ -3417,6 +3631,10 @@ pub(in crate::hardware) mod reservation {
                         }
                         #[cfg(feature = "ethernet-oem-observe-ram")]
                         r.noter_recolte(c, q.rx, q.rang, !observer)?;
+                        #[cfg(feature = "ethernet-oem-mixte-ram")]
+                        if !observer {
+                            f.preuves[i] = None;
+                        }
                     }
                     Fermer => {
                         #[cfg(not(feature = "ethernet-oem-observe-ram"))]
@@ -3428,6 +3646,8 @@ pub(in crate::hardware) mod reservation {
                             && e.fins == [b.tx.soldes, b.rx.soldes]
                             && f.annonces == e.fins)
                             .then_some(())?;
+                        #[cfg(feature = "ethernet-oem-mixte-ram")]
+                        f.preuves.iter().all(Option::is_none).then_some(())?;
                         f.observer(d, alx, false)?;
                         f.observer(d, alx, true)?;
                         let fin = f
@@ -3483,13 +3703,15 @@ pub(in crate::hardware) mod reservation {
             valider(r, BorneActive::Suivi, f.journal.comptes())?;
             (r.irq().ouvert() && r.irq().nombre() == f.avis()?).then_some(())?;
             #[cfg(feature = "ethernet-oem-observe-ram")]
-            if let Some((case, n, cause)) = lecture_avis {
+            for (j, lecture) in lectures_avis.into_iter().enumerate() {
+                let Some((case, n, cause)) = lecture else { continue };
+                let rang = f.annonces[j];
                 crate::hal::log(format_args!(
                     "OBS fin incarnation={} rx={} rang={} index={} mot={:032x} rfd={:016x} cons={:?} n={} cause={:08x}",
                     c.incarnation,
-                    q.rx,
-                    q.rang,
-                    q.index,
+                    j == 1,
+                    rang,
+                    indice(rang)?,
                     u128::from_be_bytes(case.mot),
                     case.rfd,
                     case.cons,

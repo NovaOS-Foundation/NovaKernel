@@ -79,6 +79,22 @@ pub(crate) struct OrigineCause {
     pub destination: u32,
     pub rang: u64,
     pub rx: bool,
+    /// Rang absolu justifié du sens opposé, sur cette même route et ce lot.
+    /// Uniquement après contrôle des deux fins par le noyau.
+    #[cfg(any(test, feature = "ethernet-oem-mixte-ram"))]
+    pub autre_rang: Option<u64>,
+}
+
+impl OrigineCause {
+    pub(super) fn rang_pour(&self, rx: bool) -> Option<u64> {
+        if self.rx == rx {
+            return Some(self.rang);
+        }
+        #[cfg(any(test, feature = "ethernet-oem-mixte-ram"))]
+        return self.autre_rang;
+        #[cfg(not(any(test, feature = "ethernet-oem-mixte-ram")))]
+        None
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -86,6 +102,8 @@ pub(crate) struct CaptureCause {
     pub origine: OrigineCause,
     pub masque: u32,
     pub brut: u32,
+    #[cfg(any(test, feature = "ethernet-oem-mixte-ram"))]
+    pub avant_w1c: Option<u32>,
     pub w1c: Option<u32>,
     pub residu: Option<u32>,
     pub terminee: bool,
@@ -131,12 +149,10 @@ impl<'a, K: Eq> Port<'a, K> {
         (&self.cle == cle
             && (self.id, self.cr) == c.pci
             && (self.bus, self.taille) == bar
-            && origine.rang != 0
             && trace.as_ref().is_none_or(|x| {
                 x.terminee
                     && x.origine.cible == c
                     && x.origine.destination == origine.destination
-                    && (x.origine.rx != origine.rx || x.origine.rang < origine.rang)
             }))
         .then_some(())?;
         let (offset, delta, tx, rx): (usize, usize, u32, u32) = match self.mac {
@@ -148,7 +164,16 @@ impl<'a, K: Eq> Port<'a, K> {
         let va = self.bar.checked_add(offset)?;
         let ptr = va as *mut u32;
         let masque_ptr = va.checked_add(delta)? as *const u32;
-        let attendu = if origine.rx { rx } else { tx };
+        // Chaque sens avance par rapport à sa dernière attribution visible.
+        // Le journal et le droit scellé conservent le suivi entre les captures.
+        let mut attendu = 0;
+        for (sens, bit) in [(false, tx), (true, rx)] {
+            if let Some(rang) = origine.rang_pour(sens) {
+                let ancien = trace.as_ref().and_then(|x| x.origine.rang_pour(sens));
+                (rang > ancien.unwrap_or(0)).then_some(())?;
+                attendu |= bit;
+            }
+        }
         let mut verifier = || {
             ouvert().then_some(())?;
             droit.verifier(origine, bus, va, delta)
@@ -164,6 +189,8 @@ impl<'a, K: Eq> Port<'a, K> {
             origine,
             masque,
             brut,
+            #[cfg(any(test, feature = "ethernet-oem-mixte-ram"))]
+            avant_w1c: None,
             w1c: None,
             residu: None,
             terminee: false,
@@ -175,13 +202,21 @@ impl<'a, K: Eq> Port<'a, K> {
         verifier()?;
         (brut == attendu).then_some(())?;
         if self.mac == Mac::Alx {
-            // Le plan de traitement ne couvre qu'une cause de cette file.
-            // Une cause étrangère est conservée et interdit cet acquittement.
+            // Garder le premier mot et refuser tout changement visible.
+            // La réaffirmation d'un bit déjà présent reste indiscernable.
             (unsafe { masque_ptr.read_volatile() } == masque).then_some(())?;
             verifier()?;
-            unsafe { ptr.write_volatile(attendu) };
-            capture.w1c = Some(attendu);
-            droit.ecriture_w1c(brut, attendu);
+            #[cfg(any(test, feature = "ethernet-oem-mixte-ram"))]
+            if cfg!(feature = "ethernet-oem-mixte-ram") || origine.autre_rang.is_some() {
+                let avant = unsafe { ptr.read_volatile() };
+                capture.avant_w1c = Some(avant);
+                (avant == brut).then_some(())?;
+                verifier()?;
+            }
+            // W1C limité aux bits réellement observés et tous justifiés.
+            unsafe { ptr.write_volatile(brut) };
+            capture.w1c = Some(brut);
+            droit.ecriture_w1c(brut, brut);
             verifier()?;
             let residu = unsafe { ptr.read_volatile() };
             capture.residu = Some(residu);
@@ -1751,13 +1786,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn causes_attribuees_et_conservees_aux_bornes() {
-        for tgp in [true, false] {
-            let (mut b, titres) = banc(tgp);
-            let mut p = unsafe { ouvrir(&raw mut *b, &titres) }.unwrap();
-            p.prendre_sous_garde(&7, &mut || Some(())).unwrap();
-            let c = acquits::Cible {
+    fn origine_cause(titres: &[(u16, u32)]) -> OrigineCause {
+        OrigineCause {
+            cible: acquits::Cible {
                 boot: [17; 16],
                 titulaire: 7,
                 incarnation: 2,
@@ -1770,13 +1801,21 @@ mod tests {
                 index: 4,
                 vecteur: 72,
                 service: [4096, 8192, 12288, 16384],
-            };
-            let origine = OrigineCause {
-                cible: c,
-                destination: 1,
-                rang: 1,
-                rx: false,
-            };
+            },
+            destination: 1,
+            rang: 1,
+            rx: false,
+            autre_rang: None,
+        }
+    }
+
+    #[test]
+    fn causes_attribuees_et_conservees_aux_bornes() {
+        for tgp in [true, false] {
+            let (mut b, titres) = banc(tgp);
+            let mut p = unsafe { ouvrir(&raw mut *b, &titres) }.unwrap();
+            p.prendre_sous_garde(&7, &mut || Some(())).unwrap();
+            let origine = origine_cause(&titres);
             let (offset, delta, tx, rx) = if tgp {
                 (0xc0, 16, 1, 128)
             } else {
@@ -1840,6 +1879,172 @@ mod tests {
                         .is_none()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn deux_fins_une_capture_et_deux_rangs_non_rejouables() {
+        for tgp in [true, false] {
+            let (mut b, titres) = banc(tgp);
+            let mut p = unsafe { ouvrir(&raw mut *b, &titres) }.unwrap();
+            p.prendre_sous_garde(&7, &mut || Some(())).unwrap();
+            let bar = (0x8000, 32768);
+            let (offset, delta, tx, rx) = if tgp {
+                (0xc0, 16, 1, 128)
+            } else {
+                (0x1600, 4, 0x8000, 0x10000)
+            };
+            let deux = tx | rx;
+            b.bar[(offset + delta) / 4] = deux;
+            let mixte = OrigineCause {
+                rang: 257,
+                autre_rang: Some(19),
+                ..origine_cause(&titres)
+            };
+            let mut droit = CauseRam {
+                origine: mixte,
+                offset,
+                delta,
+                va: b.bar.as_mut_ptr() as usize + offset,
+                effets: core::cell::Cell::new((0, 0)),
+                arrivee: 0,
+            };
+            let mut trace = None;
+            b.bar[offset / 4] = deux;
+            p.traiter_cause(&7, bar, mixte, &droit, &mut trace, || true).unwrap();
+            let valide = trace.unwrap();
+            assert_eq!((valide.origine, valide.brut, valide.masque), (mixte, deux, deux));
+            assert_eq!(valide.avant_w1c, (!tgp).then_some(deux));
+            assert_eq!(valide.w1c, (!tgp).then_some(deux));
+            assert_eq!(valide.residu, Some(0));
+            assert!(valide.terminee);
+            assert_eq!(droit.effets.take(), (if tgp { 1 } else { 2 }, deux));
+            // Le rang du sens opposé appartient lui aussi à la capture.
+            b.bar[offset / 4] = deux;
+            for (sens, rang, autre_rang) in [
+                (false, 257, Some(20)),
+                (false, 258, Some(19)),
+                (true, 19, None),
+                (true, 20, Some(257)),
+                (true, 20, Some(0)),
+            ] {
+                let o = OrigineCause { rx: sens, rang, autre_rang, ..mixte };
+                droit.origine = o;
+                assert!(p.traiter_cause(&7, bar, o, &droit, &mut trace, || true).is_none());
+                assert_eq!((trace, droit.effets.get()), (Some(valide), (0, 0)));
+            }
+            // Mot incomplet, bit étranger, ou deux bits pour une seule origine.
+            for (brut, autre_rang) in [
+                (tx, Some(19)),
+                (rx, Some(19)),
+                (deux | 4, Some(19)),
+                (deux, None),
+            ] {
+                let o = OrigineCause { autre_rang, ..mixte };
+                droit.origine = o;
+                trace = None;
+                b.bar[offset / 4] = brut;
+                assert!(p.traiter_cause(&7, bar, o, &droit, &mut trace, || true).is_none());
+                let rejet = trace.unwrap();
+                assert_eq!((rejet.origine, rejet.brut), (o, brut));
+                assert!(!rejet.terminee && rejet.w1c.is_none());
+                assert_eq!(droit.effets.take(), if tgp { (1, brut) } else { (0, 0) });
+            }
+            // Fermeture à chaque borne. Dès la première lecture, l'attribution
+            // reste disponible même si la confirmation finale manque.
+            droit.origine = mixte;
+            for fermer in 1..=if tgp { 4 } else { 7 } {
+                trace = None;
+                b.bar[offset / 4] = deux;
+                let mut borne = 0;
+                let resultat = p.traiter_cause(&7, bar, mixte, &droit, &mut trace, || {
+                    borne += 1;
+                    borne != fermer
+                });
+                assert!(resultat.is_none());
+                assert_eq!(trace.is_some(), fermer >= 3);
+                if let Some(rejet) = trace {
+                    assert_eq!((rejet.origine, rejet.brut), (mixte, deux));
+                    assert!(!rejet.terminee);
+                    assert_eq!(rejet.w1c, (fermer >= 6).then_some(deux));
+                }
+                let effet = if tgp { fermer >= 3 } else { fermer >= 6 };
+                assert_eq!(droit.effets.take() != (0, 0), effet);
+            }
+        }
+    }
+
+    #[test]
+    fn alx_intercalation_avant_et_apres_acquittement_mixte() {
+        let (mut b, titres) = banc(false);
+        let mut p = unsafe { ouvrir(&raw mut *b, &titres) }.unwrap();
+        p.prendre_sous_garde(&7, &mut || Some(())).unwrap();
+        let origine = OrigineCause {
+            rang: 11,
+            autre_rang: Some(513),
+            ..origine_cause(&titres)
+        };
+        let mut droit = CauseRam {
+            origine,
+            offset: 0x1600,
+            delta: 4,
+            va: b.bar.as_mut_ptr() as usize + 0x1600,
+            effets: core::cell::Cell::new((0, 0)),
+            arrivee: 0,
+        };
+        let deux = 0x18000;
+        b.bar[0x1604 / 4] = deux;
+        for (avant, apres) in [(4, 0), (0, 0x8000), (0x10000, 0)] {
+            b.bar[0x1600 / 4] = deux;
+            droit.arrivee = apres;
+            let mut trace = None;
+            let mut borne = 0;
+            let ok = p.traiter_cause(&7, (0x8000, 32768), origine, &droit, &mut trace, || {
+                borne += 1;
+                if borne == 3 {
+                    b.bar[0x1600 / 4] |= avant;
+                }
+                true
+            });
+            let capture = trace.unwrap();
+            assert_eq!((capture.origine, capture.brut), (origine, deux));
+            assert_eq!(capture.avant_w1c, Some(deux | avant));
+            let stable = (deux | avant) == deux;
+            assert_eq!(capture.w1c, stable.then_some(deux));
+            assert_eq!(capture.residu, stable.then_some(apres));
+            assert_eq!(droit.effets.take(), if stable { (2, deux) } else { (0, 0) });
+            // Une réaffirmation antérieure au dépôt sur le même bit est invisible.
+            assert_eq!(ok.is_some(), stable && apres == 0);
+            assert_eq!(capture.terminee, ok.is_some());
+        }
+        // Une seule fin TX justifiée à l'entrée, puis RX intercalé. L'édition
+        // historique n'acquitte que TX et refuse le résidu. La variante mixte
+        // voit le changement dès la relecture et ne dépose aucun W1C.
+        let simple = OrigineCause { autre_rang: None, ..origine };
+        droit.origine = simple;
+        droit.arrivee = 0x10000;
+        b.bar[0x1600 / 4] = 0x8000;
+        let mut trace = None;
+        let mut borne = 0;
+        let ok = p.traiter_cause(&7, (0x8000, 32768), simple, &droit, &mut trace, || {
+            borne += 1;
+            if borne == 3 {
+                b.bar[0x1600 / 4] |= droit.arrivee;
+            }
+            true
+        });
+        let capture = trace.unwrap();
+        assert!(ok.is_none() && !capture.terminee);
+        assert_eq!((capture.origine, capture.brut), (simple, 0x8000));
+        if cfg!(feature = "ethernet-oem-mixte-ram") {
+            assert_eq!(capture.avant_w1c, Some(deux));
+            assert_eq!((capture.w1c, capture.residu), (None, None));
+            assert_eq!((borne, droit.effets.get(), b.bar[0x1600 / 4]), (4, (0, 0), deux));
+        } else {
+            assert_eq!(capture.avant_w1c, None);
+            assert_eq!((capture.w1c, capture.residu), (Some(0x8000), Some(0x10000)));
+            assert_eq!(borne, 5);
+            assert_eq!((droit.effets.get(), b.bar[0x1600 / 4]), ((2, 0x8000), 0x10000));
         }
     }
 
