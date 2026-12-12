@@ -29,6 +29,13 @@ fn main() {
     if env::var_os("CARGO_FEATURE_ETHERNET_OEM_RAM").is_some() {
         // Profil autonome mono-BSP, séparé de toute entrée Live, VT-d ou diagnostic.
         assert_eq!(env::var("TARGET").unwrap(), "x86_64-unknown-none", "OEM RAM réservé à Q35");
+        let ferme = env::var_os("CARGO_FEATURE_ETHERNET_OEM_FERME_RAM").is_some();
+        if ferme {
+            for source in ["projection_fermee.rs", "remise_invitee.rs", "registre_ferme.rs", "titulaire_ferme.rs"] {
+                println!("cargo::rerun-if-changed=../tests/vtd_natif/{source}");
+            }
+            println!("cargo::rerun-if-changed=../boot/preparation-a8");
+        }
         let hybride = env::var_os("CARGO_FEATURE_VOISIN_OEM_Q35").is_some();
         let automatique = env::var_os("CARGO_FEATURE_ETHERNET_OEM_AUTO_RAM").is_some();
         assert!(!(automatique && hybride), "OEM automatique incompatible avec le voisin hybride");
@@ -39,6 +46,12 @@ fn main() {
         }
         for (nom, _) in env::vars_os() {
             if let Some(f) = nom.to_str().and_then(|n| n.strip_prefix("CARGO_FEATURE_")) {
+                if ferme {
+                    assert!(matches!(f, "ETHERNET_OEM_FERME_RAM" | "ETHERNET_OEM_RAM"
+                        | "ETHERNET_BAIL_RAM" | "THREAD_PROBE" | "USER_FPU"),
+                        "Remise fermée incompatible avec {}", f);
+                    continue;
+                }
                 assert!(matches!(f, "ETHERNET_OEM_RAM" | "ETHERNET_OEM_AUTO_RAM" | "ETHERNET_OEM_NOVANET_RAM" | "ETHERNET_OEM_AUTONOME_RAM" | "ETHERNET_OEM_OBSERVE_RAM" | "ETHERNET_OEM_MIXTE_RAM" | "ETHERNET_BAIL_RAM" | "THREAD_PROBE" | "USER_FPU") || (hybride && matches!(f, "VOISIN_OEM_Q35" | "SUITE_PCIE" | "VOISIN_PCIE" | "GARDE_EFI_VTD" | "RETRAIT_EFI_RAM" | "VOISIN_NVME" | "VOISIN_AHCI")),
                         "OEM RAM incompatible avec {}", f);
             }

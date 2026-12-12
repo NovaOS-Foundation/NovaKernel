@@ -789,7 +789,12 @@ pub(crate) mod ethernet {
         d.nodes.get_mut(n.id.slot()).rights = r;
         assert!(d.lookup(p, k, GRANT).is_err() && d.lookup(p, k, MANAGE).is_err());
     }
+    #[cfg(feature = "ethernet-oem-ferme-ram")]
+    pub(crate) mod ferme {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/vtd_natif/titulaire_ferme.rs"));
+    }
     #[cfg(feature = "ethernet-oem-ram")]
+    #[cfg_attr(feature = "ethernet-oem-ferme-ram", allow(dead_code))]
     mod oem {
         use super::*;
         // SPDX-License-Identifier: MIT
@@ -1106,7 +1111,7 @@ pub(crate) mod ethernet {
             livraison: LivraisonOem,
         }
 
-        #[cfg(not(feature="voisin-oem-q35"))]
+        #[cfg(not(any(feature="voisin-oem-q35",feature="ethernet-oem-ferme-ram")))]
         pub(crate) fn campagne_oem(cas: &[u8]) {
             if let Some(ancien) = campagne_interne(cas, None) {
                 assert!(campagne_interne(cas, Some(ancien)).is_none());
@@ -1118,6 +1123,7 @@ pub(crate) mod ethernet {
             assert!(campagne_interne(cas, None, stockage).is_none());
         }
 
+        #[cfg(not(feature="ethernet-oem-ferme-ram"))]
         fn campagne_interne(cas: &[u8], ancien: Option<Ancien>,
             #[cfg(feature="voisin-oem-q35")] stockage: &mut crate::hardware::relais::hybride::Session,
         ) -> Option<Ancien> {
@@ -2060,13 +2066,17 @@ pub(crate) mod ethernet {
             Ok((128 + livres) as u64)
         }
     }
-    #[cfg(feature = "ethernet-oem-ram")]
+    #[cfg(all(feature = "ethernet-oem-ram", not(feature = "ethernet-oem-ferme-ram")))]
     pub(in crate::sched::process) use oem::portail_oem;
+    #[cfg(feature = "ethernet-oem-ferme-ram")]
+    pub(in crate::sched::process) fn portail_oem(_: u64, _: u64, _: u64) -> Res<u64> {
+        Err(DENIED)
+    }
     #[cfg(feature = "ethernet-oem-ram")]
     pub(in crate::sched::process::ipc) use oem::{Epingle, LivraisonOem, fermer_livraison};
     #[cfg(feature = "ethernet-oem-ram")]
     pub(crate) use oem::Lancement;
-    #[cfg(all(feature="ethernet-oem-ram",not(feature="voisin-oem-q35")))]
+    #[cfg(all(feature="ethernet-oem-ram",not(any(feature="voisin-oem-q35",feature="ethernet-oem-ferme-ram"))))]
     pub(crate) use oem::campagne_oem;
     #[cfg(feature="voisin-oem-q35")]
     pub(crate) use oem::campagne_voisin;

@@ -867,6 +867,11 @@ impl Unite {
 
     fn ecrire_contextes(&mut self, k: usize, present: bool) -> Result<()> {
         let d = &self.domaines[k];
+        #[cfg(feature = "ethernet-oem-ferme-ram")]
+        if d.sid == 8 {
+            DEPOTS_RESEAU.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            return Err(Error::Denied);
+        }
         for &sid in &d.alias {
             let f = self.contexte(sid)?;
             let off = 16 * usize::from(sid as u8);
@@ -4947,7 +4952,18 @@ pub(in crate::hardware) fn router(
     Ok(index)
 }
 
+// Contre-épreuve du seul profil fermé. Un appel vers l'une des deux
+// écritures de la fonction réseau suffit à faire échouer le bilan.
+// Le témoin préexistant du stockage simulé (SID 24) reste indépendant.
+#[cfg(feature = "ethernet-oem-ferme-ram")]
+static DEPOTS_RESEAU: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 fn ecrire_route(u: &mut Unite, k: usize, destination: Option<u32>) -> Result<()> {
+    #[cfg(feature = "ethernet-oem-ferme-ram")]
+    if u.domaines[k].sid == 8 {
+        DEPOTS_RESEAU.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        return Err(Error::Denied);
+    }
     let (index, vecteur) = u.domaines[k].irq.ok_or(Error::Denied)?;
     u.domaines[k].route = destination.map(|d| (vecteur, d));
     let (lo, hi) = u.irte(&u.domaines[k]);

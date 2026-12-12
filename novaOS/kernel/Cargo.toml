@@ -60,6 +60,8 @@ user-fpu = []
 thread-probe = ["user-fpu"]
 ethernet-bail-ram = ["thread-probe"]
 ethernet-oem-ram = ["ethernet-bail-ram"]
+# Contrôle de la remise et du titulaire. Aucun appel de publication.
+ethernet-oem-ferme-ram = ["ethernet-oem-ram"]
 # Automatique de laboratoire seulement, sans voie matérielle ni remise hybride.
 ethernet-oem-auto-ram = ["ethernet-oem-ram"]
 # Service et pair internes du seul banc Q35, sans carte PCI.

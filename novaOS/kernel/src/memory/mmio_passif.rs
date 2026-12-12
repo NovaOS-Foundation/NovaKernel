@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: MIT
 //! Réservations temporaires privées du BSP pendant l'inventaire passif.
 use super::*;
+// Le profil fermé ne peut ni installer ni lire une feuille MMIO physique.
+// Les appels de mac_passif emploient la même sélection via super::*.
+#[cfg(feature = "ethernet-oem-ferme-ram")]
+use crate::projection_fermee::heap as fenetres;
+#[cfg(not(feature = "ethernet-oem-ferme-ram"))]
+use crate::heap as fenetres;
 use crate::{
     admission_a8::rapport::{
         Fonction, natives,
@@ -344,7 +350,7 @@ impl Observation<'_> {
         }
         // L'absence d'un descripteur Limine MMIO est permise comme avant.
         // Refuser toute mémoire exploitable même hors de la page consultée.
-        crate::heap::with_pages(|m| {
+        fenetres::with_pages(|m| {
             for x in m.frames.regions() {
                 if x.entry_type != EntryType::RESERVED
                     && x.length != 0
@@ -423,7 +429,7 @@ impl Observation<'_> {
                 self.efi_native(b, "ECAM", (b, n), natives::Nature::Pci)?;
             }
         }
-        crate::heap::with_pages(|m| {
+        fenetres::with_pages(|m| {
             for r in m.frames.regions() {
                 let Some(z) = r.base.checked_add(r.length) else {
                     return Ok(Err("fin Limine ECAM"));
@@ -522,7 +528,7 @@ impl Observation<'_> {
         exiger_limine: bool,
         lecture: impl FnOnce(usize) -> Releve<T>,
     ) -> Releve<T> {
-        let valeur = crate::heap::with_pages(|m| {
+        let valeur = fenetres::with_pages(|m| {
             let mut couvert = false;
             for r in m.frames.regions() {
                 let Some(fin) = r.base.checked_add(r.length) else {

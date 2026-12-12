@@ -449,7 +449,7 @@ impl Observation<'_> {
             voisins(h, d, photo, p)?;
             self.verifier_page_titree(p, false, Some((base, n)), None, None, Some(&titre))?;
             lecture::description_efi(self.carte, self.pas, p)?;
-            let ok = crate::heap::with_pages(|m| {
+            let ok = fenetres::with_pages(|m| {
                 let mut couvert = false;
                 for r in m.frames.regions() {
                     let Some(z) = r.base.checked_add(r.length) else {

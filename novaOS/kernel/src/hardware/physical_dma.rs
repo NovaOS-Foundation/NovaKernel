@@ -29,7 +29,7 @@ pub(crate) mod interruptions;
 #[cfg(any(test, all(target_arch = "x86_64", feature = "live-admission-a8")))]
 #[path = "physical_dma/iec.rs"]
 pub(crate) mod iec;
-#[cfg(any(test, all(target_arch = "x86_64", any(feature = "live-admission-a8", feature = "vtd-natif-q35"))))]
+#[cfg(any(test, all(target_arch = "x86_64", any(feature = "live-admission-a8", feature = "vtd-natif-q35", feature = "ethernet-oem-ferme-ram"))))]
 #[path = "physical_dma/lecture.rs"]
 pub(crate) mod lecture;
 #[path = "physical_dma/tables.rs"]
@@ -40,12 +40,20 @@ pub(crate) mod tables;
 #[cfg(all(
     target_os = "none",
     target_arch = "x86_64",
-    feature = "live-admission-a8"
+    any(feature = "live-admission-a8", feature = "ethernet-oem-ferme-ram")
 ))]
 #[allow(dead_code)]
 pub(in crate::hardware) mod continuite {
     use super::{Token, natif::reservation as r};
-    use crate::memory::firmware::mmio::mac_passif::{
+    #[cfg(not(feature = "ethernet-oem-ferme-ram"))]
+    use crate::memory::firmware::mmio;
+    #[cfg(feature = "ethernet-oem-ferme-ram")]
+    use crate::projection_fermee::mmio;
+    #[cfg(feature = "ethernet-oem-ferme-ram")]
+    pub(in crate::hardware) mod invitee {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/vtd_natif/remise_invitee.rs"));
+    }
+    use mmio::mac_passif::{
         RemiseMac,
         delegation::{Enfant, Epoque},
     };
@@ -77,6 +85,14 @@ pub(in crate::hardware) mod continuite {
         emise: Cell<bool>,
     }
     impl Periode {
+        #[cfg(feature = "ethernet-oem-ferme-ram")]
+        pub(super) fn piece_emise(&self) -> bool { self.emise.get() }
+
+        #[cfg(feature = "ethernet-oem-ferme-ram")]
+        pub(super) fn continue_jusque_ici(&self) -> bool {
+            !self.perdue.get() && self.emise.get()
+        }
+
         pub(super) fn rompre(&self) {
             self.perdue.set(true);
         }
@@ -85,7 +101,7 @@ pub(in crate::hardware) mod continuite {
         designation: Designation<'a>,
         periode: &'a Periode,
     }
-    #[cfg(all(test, not(target_os = "none")))]
+    #[cfg(any(all(test, not(target_os = "none")), feature = "ethernet-oem-ferme-ram"))]
     impl Periode {
         pub(super) fn laboratoire() -> Self {
             Self {
@@ -195,7 +211,7 @@ pub(in crate::hardware) mod continuite {
     impl<'a, S: c::Destinataire> Suivi<'a, S> {
         pub(super) fn confronter(
             mut self,
-            etat: &crate::memory::firmware::mmio::mac_passif::delegation::Etat<'_>,
+            etat: &mmio::mac_passif::delegation::Etat<'_>,
         ) -> Controle<Confronte<'a, S>> {
             let d = &self.piece.designation;
             if self.piece.periode.perdue.get()

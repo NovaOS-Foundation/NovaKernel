@@ -14,6 +14,26 @@ mod boot;
 mod boot_id;
 #[cfg(all(target_arch = "x86_64", feature = "live-admission-a8"))]
 mod admission_a8;
+#[cfg(feature = "ethernet-oem-ferme-ram")]
+#[allow(dead_code)]
+#[path = "../../boot/preparation-a8/rapport.rs"]
+pub(crate) mod rapport;
+#[cfg(feature = "ethernet-oem-ferme-ram")]
+#[allow(dead_code)]
+mod admission_a8 {
+    pub(crate) use crate::rapport;
+    pub(crate) mod registres_usb {
+        pub(crate) fn verifier_pair(
+            _: u8, _: Option<&[u32; 14]>, _: (u64, u64), _: impl Fn(usize) -> u32,
+        ) -> Result<(), &'static str> {
+            Err("USB hors du profil fermé")
+        }
+    }
+}
+#[cfg(feature = "ethernet-oem-ferme-ram")]
+#[allow(dead_code)]
+#[path = "../../tests/vtd_natif/projection_fermee.rs"]
+mod projection_fermee;
 mod console;
 pub mod hal;
 mod hardware;
@@ -304,7 +324,12 @@ fn main_thread() {
     if scenario == b"smp-fp" {
         sched::process::fp_test();
     }
-    #[cfg(all(feature = "ethernet-oem-ram", not(feature="voisin-oem-q35")))]
+    #[cfg(feature = "ethernet-oem-ferme-ram")]
+    if let Some(cas) = scenario.strip_prefix(b"ethernet-oem-ram-") {
+        sched::process::ipc::thread_probe::ethernet::ferme::executer(cas);
+        hal::cpu::halt()
+    }
+    #[cfg(all(feature = "ethernet-oem-ram", not(any(feature="voisin-oem-q35", feature="ethernet-oem-ferme-ram"))))]
     if let Some(cas) = scenario.strip_prefix(b"ethernet-oem-ram-") {
         sched::process::ipc::thread_probe::ethernet::campagne_oem(cas);
         hal::cpu::halt()

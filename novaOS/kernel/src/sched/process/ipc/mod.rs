@@ -233,6 +233,12 @@ pub(super) mod depot_prive {
         Publie,
         #[cfg(all(target_os = "none", target_arch = "x86_64"))]
         Detenu,
+        // Dans le profil fermé, le reçu reste privé avant et après le
+        // constat. Aucune de ces étapes ne permet l'annulation ou l'exposition.
+        #[cfg(feature = "ethernet-oem-ferme-ram")]
+        Remise,
+        #[cfg(feature = "ethernet-oem-ferme-ram")]
+        Examine,
         Attente(FinPrivee),
         Controle,
         Conserve,
@@ -273,6 +279,8 @@ pub(super) mod depot_prive {
                 Verification => Attente(fin),
                 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
                 Exposition | Publie | Detenu => Conserve,
+                #[cfg(feature = "ethernet-oem-ferme-ram")]
+                Remise | Examine => Conserve,
                 e => e,
             };
         }
@@ -429,7 +437,13 @@ pub(super) mod depot_prive {
                 && s.ipc.oem.is_none()
                 && let Some(titre) = s.ipc.titre_prive(pid, cle)
             {
-                s.ipc.oem = Some(Depot::nouveau(titre, recu));
+                let depot = Depot::nouveau(titre, recu);
+                #[cfg(feature = "ethernet-oem-ferme-ram")]
+                let depot = Depot {
+                    etat: EtatPrive::Remise,
+                    ..depot
+                };
+                s.ipc.oem = Some(depot);
                 Ok(())
             } else {
                 Err(recu)
@@ -462,11 +476,42 @@ pub(super) mod depot_prive {
         Historique,
         Debut,
         Reprise,
+        #[cfg(feature = "ethernet-oem-ferme-ram")]
+        RemiseFermee,
+    }
+
+    // Constat terminal sans droit de publication. Le rappel ne reçoit
+    // qu'un emprunt partagé du reçu et ne rend ni preuve ni autorité.
+    #[cfg(feature = "ethernet-oem-ferme-ram")]
+    pub(in crate::sched::process) fn controler_remise_oem(
+        enfant: &Child,
+        canal: u64,
+        verifier: impl FnOnce(&RecuPrive) -> bool,
+        apres_decision: impl FnOnce(),
+    ) -> bool {
+        let pid = enfant.0.number;
+        conduire_oem(enfant, canal, Mode::RemiseFermee, |r, borne| {
+            // Le gel et le veto de provenance sont vérifiés dans le rappel.
+            // Chaque confirme reprend puis libère UNITES. La décision sur
+            // le titulaire intervient ensuite, jamais dans conclure.
+            if !r.confirme(pid) || !verifier(r) || !r.confirme(pid) || !borne(Phase::Avant) {
+                return Issue::Conserve(Phase::Avant);
+            }
+            // Le superviseur peut ordonner ici la fin de l'enfant ou la
+            // révocation réelle du titre. Aucune garde n'est conservée.
+            apres_decision();
+            if r.confirme(pid) {
+                Issue::Prive
+            } else {
+                Issue::Conserve(Phase::Avant)
+            }
+        }) == Issue::Prive
     }
 
     // Le superviseur fournit les objets par valeur, avant toute publication.
     // Le reçu reste leur seul propriétaire après l'installation.
     #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    #[cfg(not(feature = "ethernet-oem-ferme-ram"))]
     #[allow(dead_code)]
     pub(in crate::sched::process) fn installer_oem<K, A>(
         enfant: &Child,
@@ -573,8 +618,26 @@ pub(super) mod depot_prive {
         }
         let pid = enfant.0;
         let retenu = with(|s| {
-            let t = s.ipc.titre_prive(pid, canal)?;
+            let titre = s.ipc.titre_prive(pid, canal);
             let d = s.ipc.oem.as_mut()?;
+            #[cfg(feature = "ethernet-oem-ferme-ram")]
+            if mode == Mode::RemiseFermee {
+                (d.etat == Remise && d.titre.pid == pid && d.titre.cle == canal).then_some(())?;
+                if titre != Some(d.titre)
+                    || !s.processes
+                        .slots
+                        .get(pid.slot)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|p| p.pid == pid && p.outcome.is_none() && p.space.is_some())
+                {
+                    d.etat = Conserve;
+                    return None;
+                }
+                // Une seconde demande ne peut ni déplacer le reçu absent
+                // ni changer l'état du dépôt pendant le contrôle.
+                return Some((d.titre, d.recu.take()?));
+            }
+            let t = titre?;
             let etat = if mode == Mode::Reprise {
                 (d.etat == Detenu && d.titre == t).then_some(())?;
                 if !s.processes
@@ -599,7 +662,8 @@ pub(super) mod depot_prive {
             return Issue::Refus;
         };
         let issue = operation(&mut recu, &mut |phase| {
-            // UNITES -> garde très brève. Ni allocation ni attente.
+            // Garde très brève. Pour la remise fermée, UNITES est déjà
+            // libéré. Pour les cycles historiques, ordre UNITES puis Core.
             with(|s| {
                 let valide = s.ipc.titre_prive(pid, canal) == Some(t)
                     && s.processes
@@ -613,6 +677,11 @@ pub(super) mod depot_prive {
                     d.fermer(FinPrivee::Revocation);
                 }
                 match (phase, d.etat) {
+                    #[cfg(feature = "ethernet-oem-ferme-ram")]
+                    (Phase::Avant, Remise) if mode == Mode::RemiseFermee => {
+                        d.etat = Examine;
+                        true
+                    }
                     (Phase::Avant, Verification) => {
                         // Point de sérialisation contre fermeture, révocation et mort.
                         d.etat = Exposition;
@@ -650,6 +719,20 @@ pub(super) mod depot_prive {
             assert!(d.titre == t && d.recu.is_none());
             if !valide {
                 d.fermer(FinPrivee::Revocation);
+            }
+            #[cfg(feature = "ethernet-oem-ferme-ram")]
+            if mode == Mode::RemiseFermee {
+                // Une fermeture avant le retour a déjà imposé Conserve.
+                // Même en cas de succès, aucun chemin vers Ouvert ou Attente.
+                let accord = valide && d.etat == Examine && issue == Issue::Prive;
+                d.recu = Some(recu);
+                d.etat = Conserve;
+                let resultat = if accord {
+                    Issue::Prive
+                } else {
+                    Issue::Conserve(Phase::Avant)
+                };
+                return (resultat, false);
             }
             if issue == Issue::Rendu {
                 assert!(d.etat == Controle);
