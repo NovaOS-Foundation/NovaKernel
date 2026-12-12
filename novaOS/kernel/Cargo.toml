@@ -60,6 +60,8 @@ user-fpu = []
 thread-probe = ["user-fpu"]
 ethernet-bail-ram = ["thread-probe"]
 ethernet-oem-ram = ["ethernet-bail-ram"]
+# Automatique de laboratoire seulement, sans voie matérielle ni remise hybride.
+ethernet-oem-auto-ram = ["ethernet-oem-ram"]
 ethernet-net3-ram = ["ethernet-net2-ram"]
 ethernet-net4-ram = ["ethernet-net3-ram"]
 ethernet-vitesses-ram = ["ethernet-net4-ram"]

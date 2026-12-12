@@ -21,10 +21,13 @@ fn main() {
         }
         println!("cargo::rerun-if-changed=../tests/vtd_natif/vitesses.rs");
     }
+    println!("cargo::rustc-check-cfg=cfg(oem_auto_ram)");
     if env::var_os("CARGO_FEATURE_ETHERNET_OEM_RAM").is_some() {
         // Profil autonome mono-BSP, séparé de toute entrée Live, VT-d ou diagnostic.
         assert_eq!(env::var("TARGET").unwrap(), "x86_64-unknown-none", "OEM RAM réservé à Q35");
         let hybride = env::var_os("CARGO_FEATURE_VOISIN_OEM_Q35").is_some();
+        let automatique = env::var_os("CARGO_FEATURE_ETHERNET_OEM_AUTO_RAM").is_some();
+        assert!(!(automatique && hybride), "OEM automatique incompatible avec le voisin hybride");
         if hybride {
             assert_ne!(env::var_os("CARGO_FEATURE_VOISIN_NVME").is_some(),
                        env::var_os("CARGO_FEATURE_VOISIN_AHCI").is_some(), "un seul voisin Q35");
@@ -32,11 +35,12 @@ fn main() {
         }
         for (nom, _) in env::vars_os() {
             if let Some(f) = nom.to_str().and_then(|n| n.strip_prefix("CARGO_FEATURE_")) {
-                assert!(matches!(f, "ETHERNET_OEM_RAM" | "ETHERNET_BAIL_RAM" | "THREAD_PROBE" | "USER_FPU") || (hybride && matches!(f, "VOISIN_OEM_Q35" | "SUITE_PCIE" | "VOISIN_PCIE" | "GARDE_EFI_VTD" | "RETRAIT_EFI_RAM" | "VOISIN_NVME" | "VOISIN_AHCI")),
+                assert!(matches!(f, "ETHERNET_OEM_RAM" | "ETHERNET_OEM_AUTO_RAM" | "ETHERNET_BAIL_RAM" | "THREAD_PROBE" | "USER_FPU") || (hybride && matches!(f, "VOISIN_OEM_Q35" | "SUITE_PCIE" | "VOISIN_PCIE" | "GARDE_EFI_VTD" | "RETRAIT_EFI_RAM" | "VOISIN_NVME" | "VOISIN_AHCI")),
                         "OEM RAM incompatible avec {}", f);
             }
         }
         println!("cargo::rerun-if-changed=../tests/vtd_natif/invite_oem.rs");
+        println!("cargo::rerun-if-changed=../tests/vtd_natif/lien_oem.rs");
     }
     if env::var_os("CARGO_FEATURE_VTD_NATIF_Q35").is_some() && env::var("TARGET").unwrap()=="x86_64-unknown-none" {
         for chemin in ["../tests/vtd_natif/pilote.py","../user/ethernet-pci","../user/ethernet","../user/storage/runtime.rs",

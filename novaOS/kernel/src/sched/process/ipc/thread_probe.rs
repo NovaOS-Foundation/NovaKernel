@@ -798,10 +798,13 @@ pub(crate) mod ethernet {
         use crate::hardware::physical_dma::natif::{Issue as Verdict, invite as ram};
         use alloc::sync::Arc;
         pub(crate) struct Lancement(Pid, u64, bool, bool, u64, ram::InjectionAlx,
-            #[cfg(not(feature="voisin-oem-q35"))] Option<(u64, [u64; 4])>);
+            #[cfg(not(feature="voisin-oem-q35"))] Option<(u64, [u64; 4])>,
+            #[cfg(feature="ethernet-oem-auto-ram")] ram::Stimulus);
         impl Lancement {
             #[cfg(not(feature="voisin-oem-q35"))]
             pub(crate) fn precedent(&self) -> Option<(u64, [u64; 4])> { self.6 }
+            #[cfg(feature="ethernet-oem-auto-ram")]
+            pub(crate) fn stimulus(&self) -> ram::Stimulus { self.7 }
             pub(crate) fn mode(&self) -> u64 { self.4 }
             pub(crate) fn injection(&self) -> ram::InjectionAlx { self.5 }
             pub(crate) fn donnees(&self) -> (u64, u64, bool, bool) {
@@ -891,6 +894,7 @@ pub(crate) mod ethernet {
         }
         fn remarquable(n: u64) -> bool {
             matches!(n, 1 | 2 | 255..=257 | 511..=513)
+                || (cfg!(feature="ethernet-oem-auto-ram") && n == 3)
         }
         fn destinataire_bloque(s: &Core, l: LivraisonOem) -> Option<usize> {
             let d = &s.ipc;
@@ -1005,6 +1009,14 @@ pub(crate) mod ethernet {
         fn campagne_interne(cas: &[u8], ancien: Option<Ancien>,
             #[cfg(feature="voisin-oem-q35")] stockage: &mut crate::hardware::relais::hybride::Session,
         ) -> Option<Ancien> {
+            // Sélection par le superviseur avant création du Child. Le pilote
+            // ne reçoit aucun débit attendu, seulement le dialogue PORTAL.
+            #[cfg(feature="ethernet-oem-auto-ram")]
+            let Some((alx, mode, stimulus)) = ram::Stimulus::scenario(cas, ancien.is_some()) else {
+                hal::log(format_args!("AUTO scenario refuse avant creation titulaire"));
+                return None;
+            };
+            #[cfg(not(feature="ethernet-oem-auto-ram"))]
             let (alx, mode) = match cas {
                 b"tgp" => (false, 0),
                 b"alx" => (true, 0),
@@ -1068,7 +1080,8 @@ pub(crate) mod ethernet {
             let residu_rx = injection == ram::InjectionAlx::AutreRx;
             let lancement = Lancement(pid, cle, alx, matches!(mode, 2 | 9), mode, injection,
                 #[cfg(not(feature="voisin-oem-q35"))]
-                ancien.as_ref().map(|x| (x.livraison.titre.pid.number, x.identite)));
+                ancien.as_ref().map(|x| (x.livraison.titre.pid.number, x.identite)),
+                #[cfg(feature="ethernet-oem-auto-ram")] stimulus);
             hal::log(format_args!(
                 "OEM debut famille={} cas={mode} pid={} canal={cle} droits=SEND",
                 if alx { "ALX" } else { "TGP" },
@@ -1296,6 +1309,8 @@ pub(crate) mod ethernet {
                     1 | 7 | 8 | 12 | 13 | 25 => [1, 1, 1, 1, 0, 0],
                     11 => [1, 1, 1, 1, 1, 0],
                     10 if residu_rx => [1, 0, 0, 0, 0, 0],
+                    #[cfg(feature="ethernet-oem-auto-ram")]
+                    24 | 26 => [2; 6],
                     10 | 27 | 29 => [2; 6],
                     4 | 9 => [2; 6],
                     5 => [257; 6],
