@@ -14,7 +14,7 @@ fn main() {
     if env::var_os("CARGO_FEATURE_ETHERNET_VITESSES_RAM").is_some() {
         for (nom, _) in env::vars_os() {
             if let Some(f) = nom.to_str().and_then(|n| n.strip_prefix("CARGO_FEATURE_")) {
-                assert!(matches!(f, "ETHERNET_VITESSES_RAM" | "ETHERNET_NET4_RAM"
+                assert!(matches!(f, "ETHERNET_RENEGOCIATION_RAM" | "ETHERNET_VITESSES_RAM" | "ETHERNET_NET4_RAM"
                     | "ETHERNET_NET3_RAM" | "ETHERNET_NET2_RAM" | "ETHERNET_BAIL_RAM"
                     | "THREAD_PROBE" | "USER_FPU"), "Vitesses RAM incompatibles avec {}", f);
             }

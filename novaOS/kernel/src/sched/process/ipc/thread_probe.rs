@@ -3581,6 +3581,77 @@ pub(crate) mod ethernet {
                 Ok(())
             }
         }
+        // Même garde Core que les autres opérations PORTAL. Aucun emprunt
+        // ne survit à cet appel. Le traitement en vol doit se solder d'abord.
+        #[cfg(feature = "ethernet-renegociation-ram")]
+        fn changer(s: &Core, p: Pid, key: u64, addr: u64, w: &mut [u8; 128], cfg: u64) -> Res<u64> {
+            let b = s.ipc.bail.as_ref().ok_or(REVOKED)?;
+            let g = b.generation;
+            let port = if b.intel { 1 } else { 2 };
+            let pid = p.number;
+            let op = w[0];
+            if !matches!(g, 10 | 11) || b.titulaire != p || b.cle != key
+                || b.phase != Phase::Libre || b.etape != 2 || w[1] != port
+                || w[2..8] != [0; 6] || w[25..32] != [0; 7] || w[40..] != [0; 88] {
+                return Err(REFUSED);
+            }
+            let o = (g, key, b.cadre.alias(), b.intel);
+            let u = b.suivi.as_ref().ok_or(REVOKED)?;
+            let lot = || u.courant(actif::titre(&s.ipc, o)?, o).filter(|l| l.etape_vitesse(true));
+            let d = &lot().ok_or(REVOKED)?.vitesse;
+            let (tx, rx, _, envoi, pret) = u.compte();
+            if envoi || pret {
+                if op == 6 && d.actif() && d.generation().checked_add(1) == Some(cfg) {
+                    let sens = if envoi { "tx" } else { "rx" };
+                    hal::log(format_args!(
+                        "REN occupe g={g} pid={pid} port={port} cfg={} sens={sens} refuse",
+                        d.generation()
+                    ));
+                }
+                return Err(REFUSED);
+            }
+            let disponible = || {
+                u.lien && !u.coupe && !u.bloque && u.etat == Libre && u.fragment.is_none()
+                    && u.attente.is_none() && u.interruption.vide()
+                    && u.interruption.bits(&s.ipc, p) == Ok(0) && !u.interruption.attend(&s.ipc, p)
+                    && u.files.rapprocher(&o, tx, rx, rx).and_then(|b| b.pour(&o)) == Some(u.files.comptes())
+                    && u.banque.vide(o)
+            };
+            if !disponible() {
+                return Err(REFUSED);
+            }
+            let mut lecture = None;
+            match op {
+                6 => {
+                    let (pair, observe) = d.suspendre(cfg, w).ok_or(REFUSED)?;
+                    hal::log(format_args!(
+                        "REN suspension g={g} pid={pid} port={port} cfg={cfg} pair={pair} tx={tx} rx={rx} observe={observe}"
+                    ));
+                }
+                7 if !d.initial() && cfg == d.generation() => d.proposer(w).ok_or(REFUSED)?,
+                8 => d.accord(cfg, w).ok_or(REFUSED)?,
+                9 => lecture = Some(d.applicable(cfg, w).ok_or(REFUSED)?),
+                _ => return Err(REFUSED),
+            }
+            let e = s.processes.get(p).space.as_ref().ok_or(REVOKED)?;
+            if !heap::with_pages(|m| Ok(e.copy_to_user(m, addr, w))).unwrap() {
+                return Err(BAD_ADDRESS);
+            }
+            if let Some(relu) = lecture {
+                // Seule la confirmation de cette génération rouvre les dépôts.
+                // L'accord initial consommé par armer() n'est jamais recréé.
+                let d = &lot().ok_or(REVOKED)?.vitesse;
+                if !disponible() || d.applicable(cfg, w) != Some(relu) {
+                    return Err(REVOKED);
+                }
+                let (mbits, duplex) = d.pilote(w).ok_or(REVOKED)?;
+                let [ancien, discordant, double] = d.rejets().map(u8::from);
+                hal::log(format_args!(
+                    "REN reprise g={g} pid={pid} port={port} cfg={cfg} mbits={mbits} duplex={} relu={relu} ancien={ancien} discordant={discordant} double={double}", u8::from(duplex)
+                ));
+            }
+            Ok(128)
+        }
         pub(super) fn appel(s: &mut Core, p: Pid, key: u64, addr: u64, size: u64) -> Res<u64> {
             let b = s.ipc.bail.as_ref().ok_or(DENIED)?;
             let suivi = b.suivi.as_ref().ok_or(DENIED)?;
@@ -3668,6 +3739,26 @@ pub(crate) mod ethernet {
                 let o = (g, key, b.cadre.alias(), b.intel);
                 let u = b.suivi.as_ref().unwrap();
                 let l = u.courant(titre?, o).ok_or(REVOKED)?;
+                #[cfg(feature = "ethernet-renegociation-ram")]
+                {
+                    let cfg = u64::from_le_bytes(w[32..40].try_into().unwrap());
+                    if cfg != 0 {
+                        if role != PIL {
+                            return Err(REFUSED);
+                        }
+                        let r = changer(s, p, key, addr, &mut w, cfg);
+                        if matches!(r, Err(BAD_ADDRESS) | Err(REVOKED)) {
+                            let b = s.ipc.bail.as_mut().unwrap();
+                            b.phase = Phase::Incertain;
+                            b.suivi.as_ref().unwrap().banque.garde.set(false);
+                        }
+                        return r;
+                    }
+                    // Ne jamais accepter la forme initiale au milieu d'une transition.
+                    if !l.vitesse.initial() {
+                        return Err(REFUSED);
+                    }
+                }
                 let op = w[0];
                 let port = if b.intel { 1 } else { 2 };
                 if role != PIL || b.titulaire != p || b.cle != key || b.noeud != noeud.id
@@ -4498,6 +4589,22 @@ pub(crate) mod ethernet {
                     word(pair, 16, Some(0));
                 } else {
                     assert_eq!(n, 0);
+                }
+            }
+            #[cfg(feature = "ethernet-renegociation-ram")]
+            if matches!(g, 10 | 11) {
+                let s = word(station, 222, None);
+                if s != 0 {
+                    assert!((1..=16).contains(&s));
+                    let [cfg, mbits, bps, etroit, tx, rx, retour] =
+                        core::array::from_fn(|i| word(station, 223 + i, None));
+                    // Compte rendu du client station. Ces valeurs ne sont
+                    // jamais utilisées pour choisir ou autoriser une vitesse.
+                    hal::log(format_args!(
+                        "REN client g={g} pid={} port={} s={s} cfg={cfg} mbits={mbits} bps={bps} etroit={etroit} tx={tx} rx={rx} retour={retour}",
+                        station.number, if intel { 1 } else { 2 }
+                    ));
+                    word(station, 222, Some(0));
                 }
             }
             match word(station, 15, None) {
