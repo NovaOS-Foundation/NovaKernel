@@ -2972,6 +2972,8 @@ pub(in crate::hardware) mod reservation {
     }
 
     trait Continue: Send {
+        #[cfg(all(feature="ethernet-oem-ram", not(any(feature="voisin-oem-q35", feature="ethernet-oem-auto-ram"))))]
+        fn comptes_tx_ram(&self) -> Option<[u64; 6]>;
         #[cfg(feature = "ethernet-oem-ram")]
         fn recolte(&self, rx: bool, rang: u64) -> Option<&Trame>;
         fn agir(
@@ -3008,6 +3010,11 @@ pub(in crate::hardware) mod reservation {
                     Issue::Maintenu
                 }),
             }
+        }
+        #[cfg(all(feature="ethernet-oem-ram", not(any(feature="voisin-oem-q35", feature="ethernet-oem-auto-ram"))))]
+        fn comptes_tx_ram(&self) -> Option<[u64; 6]> {
+            let b = self.flux.as_ref()?.journal.comptes();
+            Some([b.tx.depots, b.tx.termines, b.tx.soldes, b.rx.depots, b.rx.termines, b.rx.soldes])
         }
         #[cfg(feature = "ethernet-oem-ram")]
         fn recolte(&self, rx: bool, rang: u64) -> Option<&Trame> {
@@ -3605,6 +3612,14 @@ pub(in crate::hardware) mod reservation {
     impl Recu {
         // Ces opérations ne révèlent aucune adresse et ne permettent
         // aucune construction. Le superviseur fournit le PID issu du noyau.
+        #[cfg(all(feature="ethernet-oem-ram", not(any(feature="voisin-oem-q35", feature="ethernet-oem-auto-ram"))))]
+        pub(crate) fn journal_tx_ram(&self, pid: u64, id: [u64; 4]) -> Option<[u64; 6]> {
+            let c = self.cible;
+            (c.titulaire == pid && c.incarnation == id[0] && c.epoque == id[1]
+                && c.boot[..8] == id[2].to_le_bytes() && c.boot[8..] == id[3].to_le_bytes())
+                .then_some(())?;
+            self.detention.as_ref()?.comptes_tx_ram()
+        }
         pub(crate) fn pages_du_lot(&self) -> usize {
             self.lot.len()
         }

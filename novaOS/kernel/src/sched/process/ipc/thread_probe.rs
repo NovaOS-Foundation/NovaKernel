@@ -1034,6 +1034,14 @@ pub(crate) mod ethernet {
                 b"perte-breve-tgp" | b"perte-breve-alx" => (cas.ends_with(b"alx"), 26),
                 #[cfg(not(feature="voisin-oem-q35"))]
                 b"suivi-incomplet-tgp" | b"suivi-incomplet-alx" => (cas.ends_with(b"alx"), 28),
+                #[cfg(not(feature="voisin-oem-q35"))]
+                b"tx-avant-tgp" | b"tx-avant-alx" => (cas.ends_with(b"alx"), 30),
+                #[cfg(not(feature="voisin-oem-q35"))]
+                b"tx-sans-fin-tgp" | b"tx-sans-fin-alx" => (cas.ends_with(b"alx"), 31),
+                #[cfg(not(feature="voisin-oem-q35"))]
+                b"tx-tardif-tgp" | b"tx-tardif-alx" => (cas.ends_with(b"alx"), 32),
+                #[cfg(not(feature="voisin-oem-q35"))]
+                b"tx-apres-tgp" | b"tx-apres-alx" => (cas.ends_with(b"alx"), 33),
                 b"bmsr-final-tgp" | b"bmsr-final-alx" => (cas.ends_with(b"alx"), 23),
                 b"incomplet-tgp" | b"incomplet-alx" => (cas.ends_with(b"alx"), 14),
                 b"cent-tgp" | b"cent-alx" => (cas.ends_with(b"alx"), 15),
@@ -1300,13 +1308,14 @@ pub(crate) mod ethernet {
             let veto_final = false;
             assert_eq!(
                 issue,
-                Outcome::Exit(if residu_rx || veto_final { REFUSED } else if matches!(mode, 1 | 7 | 13) { 125 } else { 0 })
+                Outcome::Exit(if residu_rx || veto_final { REFUSED } else if matches!(mode, 1 | 7 | 13 | 30..=33) { 125 } else { 0 })
             );
             assert_eq!(trace.prises(), u64::from(!matches!(mode, 3 | 14..=23)));
             assert_eq!(
                 trace.comptes(),
                 match mode {
                     1 | 7 | 8 | 12 | 13 | 25 => [1, 1, 1, 1, 0, 0],
+                    30..=33 => [2, 1, 1, 1, 1, 1],
                     11 => [1, 1, 1, 1, 1, 0],
                     10 if residu_rx => [1, 0, 0, 0, 0, 0],
                     #[cfg(feature="ethernet-oem-auto-ram")]
@@ -1325,7 +1334,26 @@ pub(crate) mod ethernet {
             } else {
                 assert_eq!(retenu_oem(), Some((pid, 258 + usize::from(alx))));
             }
-            if matches!(mode,7 | 8) {
+            #[cfg(all(feature="ethernet-oem-ram", not(any(feature="voisin-oem-q35", feature="ethernet-oem-auto-ram"))))]
+            if matches!(mode, 30..=33) {
+                let l = livraison_initiale.unwrap();
+                with(|s| {
+                    let d = &s.ipc;
+                    assert!(d.livraison_oem.is_none() && d.epingle_oem.is_none()
+                        && d.node(l.racine).is_none() && d.node(l.portail).is_none()
+                        && !d.ends.ids().any(|i| d.ends.get(i).owner == pid.number)
+                        && !d.waits.ids().any(|i| d.waits.get(i).pid == pid));
+                });
+                let avant = journal_conserve_ram(l.titre, id).expect("dépôt conservé");
+                assert_eq!(avant, trace.comptes());
+                hal::log(format_args!("TX collecte pid={} inc={} epoque={} journal={avant:?} purge=true",
+                    pid.number, id[0], id[1]));
+                ram::apres_collecte_tx(&lancement, id, &trace).expect("case TX conservée");
+                let apres = journal_conserve_ram(l.titre, id).expect("même journal après observation");
+                assert_eq!(avant, apres);
+                hal::log(format_args!("TX bilan pid={} journal={apres:?}", pid.number));
+            }
+            if matches!(mode,7 | 8 | 30..=33) {
                 let (ancienne,racine,endpoint) = ancienne_reception.unwrap();
                 let autre = create_image(spawn::thread_witness(), &[], None, None).unwrap();
                 let nouveau = autre.0;

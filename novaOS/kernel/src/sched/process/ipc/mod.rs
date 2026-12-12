@@ -543,6 +543,17 @@ pub(super) mod depot_prive {
         })
     }
 
+    // Lecture seule du journal après la collecte du Child. Ne sort ni
+    // référence ni reçu du dépôt, ne consulte ni fournisseur ni UNITES.
+    #[cfg(all(feature="ethernet-oem-ram", not(any(feature="voisin-oem-q35", feature="ethernet-oem-auto-ram"))))]
+    pub(super) fn journal_conserve_ram(t: Titulaire, id: [u64; 4]) -> Option<[u64; 6]> {
+        with(|s| {
+            let d = s.ipc.oem.as_ref()?;
+            (d.titre == t && d.etat == EtatPrive::Conserve).then_some(())?;
+            d.recu.as_ref()?.journal_tx_ram(t.pid.number, id)
+        })
+    }
+
     // Garde ordonnanceur brève -> relâchement -> UNITES -> garde brève
     // de décision -> relâchement des deux -> retour au dépôt. L'emplacement
     // reste occupé même pendant le déplacement exclusif du reçu.
