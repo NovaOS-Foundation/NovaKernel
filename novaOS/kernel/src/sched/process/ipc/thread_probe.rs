@@ -794,9 +794,10 @@ pub(crate) mod ethernet {
         // L'épingle n'est ni un reçu de domaine ni une seconde table de droits.
         use crate::hardware::physical_dma::natif::{Issue as Verdict, invite as ram};
         use alloc::sync::Arc;
-        pub(crate) struct Lancement(Pid, u64, bool, bool, u64);
+        pub(crate) struct Lancement(Pid, u64, bool, bool, u64, ram::InjectionAlx);
         impl Lancement {
             pub(crate) fn mode(&self) -> u64 { self.4 }
+            pub(crate) fn injection(&self) -> ram::InjectionAlx { self.5 }
             pub(crate) fn donnees(&self) -> (u64, u64, bool, bool) {
                 (self.0.number, self.1, self.2, self.3)
             }
@@ -995,6 +996,7 @@ pub(crate) mod ethernet {
                 b"coupure-tgp" | b"coupure-alx" => (cas.ends_with(b"alx"), 21),
                 b"fermeture-tgp" | b"fermeture-alx" => (cas.ends_with(b"alx"), 22),
                 b"trames-tgp" | b"trames-alx" => (cas.ends_with(b"alx"), 10),
+                b"intercale-meme-alx" | b"intercale-autre-alx" => (true, 10),
                 b"capacite-tgp" | b"capacite-alx" => (cas.ends_with(b"alx"), 11),
                 b"longueur-tgp" | b"longueur-alx" => (cas.ends_with(b"alx"), 12),
                 b"mort-trames-tgp" | b"mort-trames-alx" => (cas.ends_with(b"alx"), 13),
@@ -1021,7 +1023,13 @@ pub(crate) mod ethernet {
                 (enfant, cle)
             };
             let pid = enfant.0;
-            let lancement = Lancement(pid, cle, alx, matches!(mode, 2 | 9), mode);
+            let injection = match cas {
+                b"intercale-meme-alx" => ram::InjectionAlx::MemeTx,
+                b"intercale-autre-alx" => ram::InjectionAlx::AutreRx,
+                _ => ram::InjectionAlx::Aucune,
+            };
+            let residu_rx = injection == ram::InjectionAlx::AutreRx;
+            let lancement = Lancement(pid, cle, alx, matches!(mode, 2 | 9), mode, injection);
             hal::log(format_args!(
                 "OEM debut famille={} cas={mode} pid={} canal={cle} droits=SEND",
                 if alx { "ALX" } else { "TGP" },
@@ -1163,7 +1171,7 @@ pub(crate) mod ethernet {
             ));
             assert_eq!(
                 issue,
-                Outcome::Exit(if matches!(mode, 1 | 7 | 13) { 125 } else { 0 })
+                Outcome::Exit(if residu_rx { REFUSED } else if matches!(mode, 1 | 7 | 13) { 125 } else { 0 })
             );
             assert_eq!(trace.prises(), u64::from(mode != 3 && mode < 14));
             assert_eq!(
@@ -1171,6 +1179,7 @@ pub(crate) mod ethernet {
                 match mode {
                     1 | 7 | 8 | 12 | 13 => [1, 1, 1, 1, 0, 0],
                     11 => [1, 1, 1, 1, 1, 0],
+                    10 if residu_rx => [1, 0, 0, 0, 0, 0],
                     10 => [2; 6],
                     4 | 9 => [2; 6],
                     5 => [257; 6],
@@ -1179,7 +1188,7 @@ pub(crate) mod ethernet {
                     _ => [1; 6],
                 }
             );
-            let rendu = matches!(mode, 0 | 4..=6 | 10);
+            let rendu = matches!(mode, 0 | 4..=6 | 10) && !residu_rx;
             if rendu {
                 assert!(with(|s| s.ipc.oem.is_none()));
             } else {
