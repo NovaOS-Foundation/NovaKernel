@@ -47,8 +47,51 @@ impl Observation<'_> {
         photo: &Photo,
         inventaire: bool,
         sortie: &mut Vec<(u32, String)>,
+        remise: Option<(
+            delegation::Gel<'_>,
+            &[u64],
+            &[(u64, Releve<(&'static str, lecture::Capacites)>)],
+        )>,
     ) -> Releve<()> {
-        self.relever_avec_titre(h, d, photo, inventaire, sortie, None)
+        let Some((mut gel, affectations, registres)) = remise else {
+            return self.relever_avec_titre(h, d, photo, inventaire, sortie, None);
+        };
+        // Le destinataire vient du titre détenu par le BSP. Le registre
+        // local doit retrouver cette fonction une seule fois dans la même
+        // collecte. Une affectation DRHD ne donne aucun droit sur l'unité.
+        let enfant = gel.enfant_natif()?;
+        let mut cibles = self
+            .fonctions
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| (f.segment, f.bus, f.devfn) == enfant.adresse);
+        let (i, f) = cibles.next().ok_or("cible MAC absente")?;
+        if cibles.next().is_some()
+            || (f.ident, f.classe) != (enfant.ident, enfant.classe)
+            || mac::profil(f.ident, f.classe).is_none()
+            || !inventaire
+            || affectations.len() != self.fonctions.len()
+        {
+            return Err("cible MAC ou inventaire discordant");
+        }
+        let unite = affectations[i];
+        let mut lectures = registres.iter().filter(|(p, _)| *p == unite);
+        if unite == 0
+            || unite % PAGE != 0
+            || self.unites.unites.iter().filter(|&&p| p == unite).count() != 1
+            || !matches!(lectures.next(), Some((_, Ok(_))))
+            || lectures.next().is_some()
+        {
+            return Err("DRHD de la cible MAC absente ou ambigue");
+        }
+        self.relever_avec_titre(
+            h,
+            d,
+            photo,
+            inventaire,
+            sortie,
+            Some((enfant.adresse, &mut gel)),
+        )
     }
 
     pub(crate) fn relever_avec_titre(
@@ -74,6 +117,7 @@ impl Observation<'_> {
             } else {
                 None
             };
+            let cible = titre.is_some();
             let resultat = self.sonder_mac(h, d, photo, inventaire, f, mac, &mut s, titre);
             if let Err(e) = resultat {
                 let _ = write!(s, "\nBAR0 refuse | {e}");
@@ -82,6 +126,14 @@ impl Observation<'_> {
                 .try_reserve(1)
                 .map_err(|_| "memoire diagnostic MAC")?;
             sortie.push((rid, s));
+            // Sans titre, chaque refus est un résultat du diagnostic. Avec
+            // titre, l'appelant doit aussi recevoir l'échec de sa cible.
+            if cible {
+                resultat?;
+            }
+        }
+        if remise.is_some() {
+            return Err("cible MAC absente");
         }
         Ok(())
     }

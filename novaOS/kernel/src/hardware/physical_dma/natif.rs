@@ -1708,19 +1708,11 @@ pub(in crate::hardware) mod reservation {
                 // Vérifier la cible et le gel
                 // avant le premier ordre de la séquence de repos.
                 |_, regie, cle, lot, cible| {
-                    (!regie.irq().ouvert()
-                        && !regie.irq().incident()
-                        && regie.irq().nombre() == avis)
-                        .then_some(())?;
+                    regie.irq().gele_avec(avis).then_some(())?;
                     if let Some(a) = &activite {
                         (a.immobiliser)(regie, cible, a.constat)?;
                     }
-                    let suivi = regie.irq();
-                    (regie.cible(cle, lot)? == cible
-                        && !suivi.ouvert()
-                        && !suivi.incident()
-                        && suivi.nombre() == avis)
-                        .then_some(())
+                    (regie.cible(cle, lot)? == cible && regie.irq().gele_avec(avis)).then_some(())
                 },
             )?;
             Some(())
@@ -1741,9 +1733,7 @@ pub(in crate::hardware) mod reservation {
             && v.destination.is_none()
             && !d.moteurs
             && d.destination_privee == Some(vue.destination)
-            && !r.irq().ouvert()
-            && !r.irq().incident()
-            && r.irq().nombre() == avis)
+            && r.irq().scelle_avec(avis))
             .then_some(())?;
         verifier_pages(file.u.base, d, recu).ok()?;
         file.u.verifier().ok()?;
@@ -1752,6 +1742,9 @@ pub(in crate::hardware) mod reservation {
             a.flux.observer(d, a.alx, false)?;
             a.flux.observer(d, a.alx, true)?;
         }
+        // Après RetourPort, un simple gel ne vaut plus scellement, même
+        // sans aucune IRQ. Vérifier phase, faute et compte dans le même mot.
+        r.irq().scelle_avec(avis).then_some(())?;
         // Même index et vecteur réservés jusqu'ici. Le contrôle final
         // sérialise la décision avec la fermeture. Aucun rappel ensuite.
         borne(Phase::Retrait(Rendre)).then_some(Issue::Rendu)
@@ -1936,6 +1929,13 @@ pub(in crate::hardware) mod reservation {
             temoin: &Self::Temoin,
             vue: &VuePubliee<'_>,
             registre: (u64, usize),
+        ) -> Option<()>;
+        // Accès dédié après validation, sans emprunt échappé ni appel
+        // au fournisseur depuis le rappel. Le canal détient le moteur
+        // exclusivement, y compris entre les emprunts ponctuels du Port.
+        fn avec_moteur(
+            &self,
+            action: impl FnOnce(super::super::port_oem::Moteur<'_, '_, K>) -> Option<()>,
         ) -> Option<()>;
         fn canal_identification(
             &self,
@@ -2624,7 +2624,15 @@ pub(in crate::hardware) mod reservation {
             verifier()?;
             let id = {
                 let mut transport = a.canal_identification(c, registre)?;
-                super::super::port_oem::retrait::identifier_phy(&mut transport, c, verifier)?
+                super::super::port_oem::retrait::identifier_phy(
+                    &mut transport,
+                    &self.cle,
+                    c,
+                    bar,
+                    registre,
+                    verifier,
+                    |action| a.avec_moteur(action),
+                )?
             };
             // Deux mots lus. Cette incarnation ne peut plus redéposer de
             // commande PHY. Toute erreur ultérieure conserve le reçu publié.

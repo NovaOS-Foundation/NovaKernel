@@ -276,6 +276,15 @@ impl Capture {
 // Le mappeur firmware temporaire est exclusivement utilisable sur le BSP.
 // Aucune référence aux pages Limine/ACPI ne traverse cette frontière.
 pub(super) fn capturer() -> Result<Capture, &'static str> {
+    // Le Live actuel n'a pas d'émetteur de gel authentifié.
+    capturer_avec_gel(None)
+}
+
+// Même collecte BSP pour l'autorité noyau détenant déjà la remise exclusive.
+// Aucun titre n'est déduit des pages Limine, de GardeRam ou de l'identité 16 octets.
+pub(super) fn capturer_avec_gel(
+    mut gel: Option<firmware::mmio::mac_passif::delegation::Gel<'_>>,
+) -> Result<Capture, &'static str> {
     let debut = hal::timer::counter();
     let ticks = crate::sched::ticks();
     let page = boot::inventaire_a8().ok_or("remise chargeur inaccessible")?;
@@ -452,7 +461,8 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
                 });
                 if let Ok(h)=&pont {
                     let complet=matches!(&inventaire_natif,Some(Ok(b)) if b.fonctions==inv.fonctions.len());
-                    obs.relever_mac(h,decodeurs,&photo,complet,&mut ethernet)?;
+                    obs.relever_mac(h, decodeurs, &photo, complet, &mut ethernet,
+                        gel.take().map(|g| (g, c.affectations.as_slice(), registres.as_slice())))?;
                     use core::fmt::Write;
                     for (rid,s) in &mut ethernet {
                         let bdf=|f:&rapport::Fonction| (u32::from(f.segment)<<16)|(u32::from(f.bus)<<8)|u32::from(f.devfn);
@@ -499,6 +509,9 @@ pub(super) fn capturer() -> Result<Capture, &'static str> {
                 { cartes_detail=collecte_pi::copier(&obs,&photo); }
             }
         }
+    }
+    if gel.is_some() {
+        return Err("remise MAC sans collecte DRHD et pont");
     }
     let fin = crate::sched::ticks();
     let memoire_efi = carte.as_ref().ok().and_then(|(m,p)|m.len().checked_div(*p));

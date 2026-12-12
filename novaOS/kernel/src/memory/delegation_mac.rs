@@ -42,6 +42,17 @@ pub(crate) enum Protection {
     RouteEtCacheExclusifs,
 }
 impl<'a> Gel<'a> {
+    // Désignation seulement. Le passage par ouvrir reste obligatoire pour
+    // comparer le BAR reconstruit, la carte finale et les cinq protections.
+    pub(super) fn enfant_natif(&self) -> Releve<Enfant> {
+        self.natif.ok_or("remise native absente")?;
+        Ok(self
+            .titre
+            .as_ref()
+            .ok_or("delegation deja consommee")?
+            .enfant)
+    }
+
     /// # Safety
     /// Réservé à l'autorité noyau après ExitBootServices réussi. Elle détient
     /// le verrou de l'arbre natif et l'exclusion matérielle en continu, connaît
