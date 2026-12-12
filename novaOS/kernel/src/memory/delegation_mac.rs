@@ -125,28 +125,77 @@ impl Lecture<'_> {
                 return Err("gel natif interrompu");
             }
         }
+        t.sans_concurrent()
+    }
+
+    pub(super) fn epoque(&self) -> Epoque {
+        self.epoque
+    }
+}
+
+impl<'a> Etat<'a> {
+    fn sans_concurrent(&self) -> Releve<()> {
         let (b, n) = self.enfant.bar;
-        for &(p, l) in t.concurrents {
+        let fin = b.checked_add(n).ok_or("fin enfant")?;
+        for &(p, l) in self.concurrents {
             let z = p.checked_add(l).ok_or("fin titre concurrent")?;
-            if l == 0 || (p < b + n && b < z) {
+            if l == 0 || (p < fin && b < z) {
                 return Err("titre concurrent");
             }
         }
         Ok(())
     }
+
+    /// Transférer une désignation du gestionnaire. Les pièces PI, même
+    /// complètes, ne construisent jamais le gel. L'autorité qui le détenait
+    /// doit le remettre pour cet enfant précis, avec ses propres preuves.
+    pub(super) fn transferer(
+        self,
+        o: &Observation<'_>,
+        donner: impl FnOnce(Self) -> Releve<Gel<'a>>,
+    ) -> Releve<Gel<'a>> {
+        let e = self.epoque;
+        let enfant = self.enfant;
+        let concurrents = self.concurrents;
+        verifier_origine(e)?;
+        if self.carte != o.carte || self.pas != o.pas {
+            return Err("carte finale du gestionnaire discordante");
+        }
+        let r = o.ressources.ok_or("PI absent")?;
+        if !r.pi_complet || r.faits_pi.is_none() {
+            return Err("PI incomplet");
+        }
+        r.verifier_faits()?;
+        parent_pi(o, enfant)?;
+        self.sans_concurrent()?;
+        let (b, n) = enfant.bar;
+        let fin = b.checked_add(n).ok_or("fin enfant")?;
+        for page in (b..fin).step_by(PAGE as usize) {
+            lecture::description_efi(o.carte, o.pas, page)?;
+        }
+        let gel = donner(self)?;
+        let t = gel.titre.as_ref().ok_or("delegation deja consommee")?;
+        if gel.enfant_natif()? != enfant
+            || t.epoque != e
+            || t.carte != o.carte
+            || t.pas != o.pas
+            || t.concurrents != concurrents
+        {
+            return Err("transfert du gestionnaire discordant");
+        }
+        Ok(gel)
+    }
 }
-pub(in super::super) fn ouvrir<'a>(
-    o: &Observation<'_>,
-    enfant: Enfant,
-    g: &'a mut Gel<'_>,
-) -> Releve<Lecture<'a>> {
-    let r = o.ressources.ok_or("PI absent")?;
-    // Consommation irréversible même en cas de rejet ou de retrait douteux.
-    let delegation = g.titre.take().ok_or("delegation deja consommee")?;
-    let epoque = (g.courant)()?;
+
+fn verifier_origine(epoque: Epoque) -> Releve<()> {
     if epoque.boot == [0; 32] || epoque.producteur == [0; 32] || epoque.generation == 0 {
         return Err("proprietaire ou incarnation inconnus");
     }
+    Ok(())
+}
+
+fn parent_pi(o: &Observation<'_>, enfant: Enfant) -> Releve<usize> {
+    let r = o.ressources.ok_or("PI absent")?;
     let (b, n) = enfant.bar;
     let (p, l) = enfant.racine;
     let z = b.checked_add(n).ok_or("fin enfant")?;
@@ -174,8 +223,20 @@ pub(in super::super) fn ouvrir<'a>(
     if apertures::plages(r.plateforme).any(|(x, y)| x < z && x.saturating_add(y) > b) {
         return Err("enfant aussi annonce libre");
     }
-    let index = index.ok_or("parent PI absent")?;
+    index.ok_or("parent PI absent")
+}
 
+pub(in super::super) fn ouvrir<'a>(
+    o: &Observation<'_>,
+    enfant: Enfant,
+    g: &'a mut Gel<'_>,
+) -> Releve<Lecture<'a>> {
+    o.ressources.ok_or("PI absent")?;
+    // Consommation irréversible même en cas de rejet ou de retrait douteux.
+    let delegation = g.titre.take().ok_or("delegation deja consommee")?;
+    let epoque = (g.courant)()?;
+    verifier_origine(epoque)?;
+    let index = parent_pi(o, enfant)?;
     let titre = Lecture {
         enfant,
         index,

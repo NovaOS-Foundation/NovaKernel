@@ -39,7 +39,118 @@ fn voisins(h: &Pont, d: Decodeurs, photo: &Photo, p: u64) -> Releve<()> {
     Ok(())
 }
 
+/// Emprunt de la lecture effective, limité au veto du domaine fermé.
+/// Aucun pointeur de page, titre actif, moyen d'écriture ou accès au Gel.
+pub(crate) struct RemiseMac<'a> {
+    lecture: delegation::Lecture<'a>,
+    observation: &'a Observation<'a>,
+    unite: u64,
+    refus: core::cell::Cell<Option<&'static str>>,
+}
+
+impl RemiseMac<'_> {
+    pub(crate) fn epoque(&self) -> delegation::Epoque {
+        self.lecture.epoque()
+    }
+    pub(crate) fn enfant(&self) -> delegation::Enfant {
+        self.lecture.enfant
+    }
+    pub(crate) fn unite(&self) -> u64 {
+        self.unite
+    }
+    pub(crate) fn verifier_carte(&self, carte: &[u8], pas: usize) -> Releve<()> {
+        self.verifier()?;
+        if self.observation.pas != pas || self.observation.carte != carte {
+            let e = "carte finale ou pas discordant";
+            self.refus.set(Some(e));
+            return Err(e);
+        }
+        Ok(())
+    }
+    pub(crate) fn verifier(&self) -> Releve<()> {
+        if let Some(e) = self.refus.get() {
+            return Err(e);
+        }
+        let r = self
+            .observation
+            .sans_veto_mac()
+            .and_then(|_| self.lecture.verifier(self.observation))
+            .and_then(|_| self.observation.sans_veto_mac());
+        // Une revalidation ultérieure favorable ne rouvre pas ce passage.
+        if let Err(e) = r {
+            self.refus.set(Some(e));
+        }
+        r
+    }
+}
+
 impl Observation<'_> {
+    fn sans_veto_mac(&self) -> Releve<()> {
+        if self.traces.doute.get() {
+            return Err("retrait incertain");
+        }
+        if let Some(e) = self.traces.veto_materiel() {
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Variante interne de rapprochement, jamais une admission. Le
+    /// gestionnaire désigne son enfant dans le registre des ressources.
+    /// Son fournisseur doit transférer le gel. L'action confronte les
+    /// preuves au domaine encore fermé, sans effet, attente ni réentrée.
+    pub(crate) fn avec_remise_mac<'a>(
+        &self,
+        h: &Pont,
+        d: Releve<Decodeurs>,
+        photo: &Photo,
+        inventaire: bool,
+        sortie: &mut Vec<(u32, String)>,
+        remise: (
+            delegation::Etat<'a>,
+            &[u64],
+            &[(u64, Releve<(&'static str, lecture::Capacites)>)],
+        ),
+        transferer: impl FnOnce(delegation::Etat<'a>) -> Releve<delegation::Gel<'a>>,
+        action: impl FnOnce(&RemiseMac<'_>) -> Releve<()>,
+    ) -> Releve<()> {
+        self.sans_veto_mac()?;
+        let d = d?;
+        let (etat, affectations, registres) = remise;
+        let enfant = etat.enfant;
+        let (f, unite) = self.cible_mac(enfant, inventaire, affectations, registres)?;
+        let amont = self.amont_mac(f, |_, _| Ok(()))?;
+        let (base, n) = enfant.bar;
+        let r = self.natif.ok_or("registre absent")?;
+        if r.route_ethernet(enfant.adresse, &amont, base)? != (enfant.racine, n) {
+            return Err("affectation du gestionnaire discordante");
+        }
+        let mut gel = etat.transferer(self, transferer)?;
+        let lecture = self
+            .relever_titre_mac(
+                h,
+                Ok(d),
+                photo,
+                inventaire,
+                sortie,
+                Some((enfant.adresse, &mut gel)),
+                true,
+            )?
+            .ok_or("releve de la cible absent")?;
+        // Toutes les fenêtres RO transitoires ont été retirées. Garder la
+        // lecture et ses protections jusqu'au dernier contrôle du rappel.
+        let remise = RemiseMac {
+            lecture,
+            observation: self,
+            unite,
+            refus: core::cell::Cell::new(None),
+        };
+        remise.verifier()?;
+        let resultat = action(&remise);
+        remise.verifier()?;
+        resultat
+    }
+
     pub(crate) fn relever_mac(
         &self,
         h: &Pont,
@@ -60,6 +171,24 @@ impl Observation<'_> {
         // local doit retrouver cette fonction une seule fois dans la même
         // collecte. Une affectation DRHD ne donne aucun droit sur l'unité.
         let enfant = gel.enfant_natif()?;
+        self.cible_mac(enfant, inventaire, affectations, registres)?;
+        self.relever_avec_titre(
+            h,
+            d,
+            photo,
+            inventaire,
+            sortie,
+            Some((enfant.adresse, &mut gel)),
+        )
+    }
+
+    fn cible_mac(
+        &self,
+        enfant: delegation::Enfant,
+        inventaire: bool,
+        affectations: &[u64],
+        registres: &[(u64, Releve<(&'static str, lecture::Capacites)>)],
+    ) -> Releve<(&Fonction, u64)> {
         let mut cibles = self
             .fonctions
             .iter()
@@ -84,14 +213,7 @@ impl Observation<'_> {
         {
             return Err("DRHD de la cible MAC absente ou ambigue");
         }
-        self.relever_avec_titre(
-            h,
-            d,
-            photo,
-            inventaire,
-            sortie,
-            Some((enfant.adresse, &mut gel)),
-        )
+        Ok((f, unite))
     }
 
     pub(crate) fn relever_avec_titre(
@@ -101,8 +223,23 @@ impl Observation<'_> {
         photo: &Photo,
         inventaire: bool,
         sortie: &mut Vec<(u32, String)>,
-        mut remise: Option<((u16, u8, u8), &mut delegation::Gel<'_>)>,
+        remise: Option<((u16, u8, u8), &mut delegation::Gel<'_>)>,
     ) -> Releve<()> {
+        self.relever_titre_mac(h, d, photo, inventaire, sortie, remise, false)
+            .map(|_| ())
+    }
+
+    fn relever_titre_mac<'a>(
+        &self,
+        h: &Pont,
+        d: Releve<Decodeurs>,
+        photo: &Photo,
+        inventaire: bool,
+        sortie: &mut Vec<(u32, String)>,
+        mut remise: Option<((u16, u8, u8), &'a mut delegation::Gel<'_>)>,
+        ferme: bool,
+    ) -> Releve<Option<delegation::Lecture<'a>>> {
+        let mut retenue = None;
         for f in self.fonctions {
             let Some(mac) = mac::profil(f.ident, f.classe) else {
                 continue;
@@ -118,7 +255,10 @@ impl Observation<'_> {
                 None
             };
             let cible = titre.is_some();
-            let resultat = self.sonder_mac(h, d, photo, inventaire, f, mac, &mut s, titre);
+            if ferme && !cible {
+                continue;
+            }
+            let resultat = self.sonder_mac(h, d, photo, inventaire, f, mac, &mut s, titre, ferme);
             if let Err(e) = resultat {
                 let _ = write!(s, "\nBAR0 refuse | {e}");
             }
@@ -129,16 +269,41 @@ impl Observation<'_> {
             // Sans titre, chaque refus est un résultat du diagnostic. Avec
             // titre, l'appelant doit aussi recevoir l'échec de sa cible.
             if cible {
-                resultat?;
+                retenue = Some(resultat?);
             }
         }
         if remise.is_some() {
             return Err("cible MAC absente");
         }
-        Ok(())
+        Ok(retenue)
     }
 
-    fn sonder_mac(
+    fn amont_mac(
+        &self,
+        f: &Fonction,
+        mut verifier: impl FnMut(&Fonction, natives::Adresse) -> Releve<()>,
+    ) -> Releve<Vec<natives::Adresse>> {
+        let mut amont = Vec::new();
+        let mut bus = f.bus;
+        while bus != 0 {
+            let mut parents = self.fonctions.iter().filter(|x| {
+                x.segment == f.segment && x.pont.is_some_and(|p| p.0 == bus && p.1 >= f.bus)
+            });
+            let b = parents.next().ok_or("pont absent")?;
+            if parents.next().is_some() || b.bus >= bus {
+                return Err("route complexe");
+            }
+            let adresse = (b.segment, b.bus, b.devfn);
+            verifier(b, adresse)?;
+            amont.try_reserve(1).map_err(|_| "memoire chemin PCI")?;
+            amont.push(adresse);
+            bus = b.bus;
+        }
+        amont.reverse();
+        Ok(amont)
+    }
+
+    fn sonder_mac<'a>(
         &self,
         h: &Pont,
         d: Releve<Decodeurs>,
@@ -147,8 +312,9 @@ impl Observation<'_> {
         f: &Fonction,
         mac: mac::Mac,
         s: &mut String,
-        remise: Option<&mut delegation::Gel<'_>>,
-    ) -> Releve<()> {
+        remise: Option<&'a mut delegation::Gel<'_>>,
+        ferme: bool,
+    ) -> Releve<delegation::Lecture<'a>> {
         if self.traces.doute.get() {
             return Err("retrait incertain");
         }
@@ -177,17 +343,7 @@ impl Observation<'_> {
             cmd >> 2 & 1,
             cmd >> 10 & 1
         );
-        let mut amont = Vec::new();
-        let mut bus = f.bus;
-        while bus != 0 {
-            let mut parents = self.fonctions.iter().filter(|x| {
-                x.segment == f.segment && x.pont.is_some_and(|p| p.0 == bus && p.1 >= f.bus)
-            });
-            let b = parents.next().ok_or("pont absent")?;
-            if parents.next().is_some() || b.bus >= bus {
-                return Err("route complexe");
-            }
-            let adresse = (b.segment, b.bus, b.devfn);
+        let amont = self.amont_mac(f, |b, adresse| {
             let t = vues
                 .iter()
                 .find(|v| v.adresse == adresse && v.refus.is_none())
@@ -203,11 +359,8 @@ impl Observation<'_> {
             if t.unique(4).is_none_or(|c| c & 2 == 0) {
                 return Err("MSE pont absent");
             }
-            amont.try_reserve(1).map_err(|_| "memoire chemin PCI")?;
-            amont.push(adresse);
-            bus = b.bus;
-        }
-        amont.reverse();
+            Ok(())
+        })?;
         let r = self.ressources.ok_or("titres PI absents")?;
         // Afficher aussi les allocations qui interdisent une lecture. Ne
         // jamais convertir un titulaire PI inconnu en propriétaire réseau.
@@ -244,6 +397,13 @@ impl Observation<'_> {
             "\nPMCSR {:04x} MSI/MSIX ctl {:x?}/{:x?}",
             etat.pm, etat.msi, etat.msix
         );
+        if ferme
+            && (etat.commande & 0x407 != 0x402
+                || etat.msi.is_some_and(|v| v & 1 != 0)
+                || etat.msix.is_some_and(|v| v & 0x8000 != 0))
+        {
+            return Err("configuration PCI non fermee");
+        }
         let d = d?;
         if !r.pi_complet || r.faits_pi.is_none() {
             return Err("PI incomplet");
@@ -358,6 +518,6 @@ impl Observation<'_> {
                 t.reset_phy_lie_pci
             );
         }
-        Ok(())
+        Ok(titre)
     }
 }
