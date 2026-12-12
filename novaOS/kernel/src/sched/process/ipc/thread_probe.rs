@@ -3669,15 +3669,15 @@ pub(crate) mod ethernet {
                 let u = b.suivi.as_ref().unwrap();
                 let l = u.courant(titre?, o).ok_or(REVOKED)?;
                 let op = w[0];
+                let port = if b.intel { 1 } else { 2 };
                 if role != PIL || b.titulaire != p || b.cle != key || b.noeud != noeud.id
                     || b.phase != Phase::Libre || !(10..=19).contains(&g)
                     || b.etape != (if op == 9 { 2 } else { 3 })
                     || !l.etape_vitesse(op == 9) || u.banque.arme != (op == 9)
                     || !u.banque.propre(o) || u.banque.routes(o).is_none()
-                    || w[1..8] != [0; 7] || w[25..] != [0; 103] {
+                    || w[1] != port || w[2..8] != [0; 6] || w[25..] != [0; 103] {
                     return Err(REFUSED);
                 }
-                let port = if b.intel { 1 } else { 2 };
                 let pid = p.number;
                 let d = &l.vitesse;
                 let mut reglage = None;
