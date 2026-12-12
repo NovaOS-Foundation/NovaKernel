@@ -1194,7 +1194,7 @@ pub(in crate::hardware) mod reservation {
         Anneaux(Programme<K, A>),
     }
 
-    use super::super::port_oem::Port;
+    use super::super::port_oem::{CaptureCause, OrigineCause, Port};
     use super::super::suivi_irq::files::anneaux::{self, CanalAnneaux, PlanAnneaux};
 
     pub(crate) struct VuePubliee<'a> {
@@ -1220,9 +1220,13 @@ pub(in crate::hardware) mod reservation {
     // des agents, les pointeurs hérités drainés et les pages initialisées.
     // BME et moteurs fermés sur tout l'intervalle. La prise et SWFLAG
     // exigent leur titre propre. Aucun implémentant dans le noyau livré.
-    pub(crate) trait ProgrammationAnneaux<K>:
-        Publication<K> + CanalAnneaux<acquits::Cible>
-    {
+    pub(crate) trait ProgrammationAnneaux<K>: Publication<K> {
+        fn bases(&self, cible: acquits::Cible) -> Option<Bases>;
+        // Effets représentés du mot déjà déposé ou lu par le Port. Aucune
+        // valeur de relecture ne peut être fournie par ces rappels.
+        fn apres_depot(&self, cible: acquits::Cible, mot: anneaux::MotAnneau) -> Option<()>;
+        fn apres_lecture(&self, cible: acquits::Cible, offset: u16, valeur: u32) -> Option<()>;
+        fn charge_alx(&self, cible: acquits::Cible) -> Option<[u32; 9]>;
         fn verifier_programmation(
             &self,
             cle: &K,
@@ -1340,19 +1344,32 @@ pub(in crate::hardware) mod reservation {
     // Après la dernière borne du dépôt, ne plus appeler le fournisseur
     // pour recalculer une base avant l'accès. Les adresses effectives
     // proviennent des feuilles contrôlées et restent figées sous UNITES.
-    struct CanalEpingle<'a, A>(&'a A, acquits::Cible, Bases);
-    impl<A: CanalAnneaux<acquits::Cible>> CanalAnneaux<acquits::Cible> for CanalEpingle<'_, A> {
+    struct CanalEpingle<'a, 'p, K, A> {
+        regie: &'a A,
+        cible: acquits::Cible,
+        bases: Bases,
+        mots: super::super::port_oem::RegistresAnneaux<'a, 'p, K>,
+    }
+    impl<K: Eq, A: ProgrammationAnneaux<K>> CanalAnneaux<acquits::Cible>
+        for CanalEpingle<'_, '_, K, A>
+    {
         fn bases(&self, c: acquits::Cible) -> Option<Bases> {
-            (c == self.1).then_some(self.2)
+            (c == self.cible).then_some(self.bases)
         }
         fn deposer(&self, c: acquits::Cible, m: anneaux::MotAnneau) -> Option<()> {
-            self.0.deposer(c, m)
+            (c == self.cible).then_some(())?;
+            self.mots.deposer(m)?;
+            self.regie.apres_depot(c, m)
         }
         fn observer(&self, c: acquits::Cible, o: u16) -> Option<u32> {
-            self.0.observer(c, o)
+            (c == self.cible).then_some(())?;
+            let valeur = self.mots.observer(o)?;
+            self.regie.apres_lecture(c, o, valeur)?;
+            Some(valeur)
         }
         fn charge_alx(&self, c: acquits::Cible) -> Option<[u32; 9]> {
-            self.0.charge_alx(c)
+            (c == self.cible).then_some(())?;
+            self.regie.charge_alx(c)
         }
     }
 
@@ -1490,7 +1507,12 @@ pub(in crate::hardware) mod reservation {
         r.irq().ouvrir_pour_prise().then_some(())?;
         controle(Detention, Some(port))?;
         let mut indice = 0u8;
-        let canal = CanalEpingle(r, c, bases);
+        let canal = CanalEpingle {
+            regie: r,
+            cible: c,
+            bases,
+            mots: port.registres_anneaux(cle, c.pci, vue.bar, bases)?,
+        };
         anneaux::programmer(famille, c, vue.bar.1, &canal, plan, || {
             indice = indice.checked_add(1)?;
             controle(Acces(indice), Some(port))
@@ -2009,7 +2031,16 @@ pub(in crate::hardware) mod reservation {
         fn armer_modele(&mut self, cible: acquits::Cible) -> Option<()>;
         fn exposer_case(&mut self, cible: acquits::Cible, rx: bool) -> Option<()>;
         fn carte(&self) -> Option<EtatCarte>;
-        fn acquitter_avis(&mut self, cible: acquits::Cible, cause: u32) -> Option<()>;
+        fn acquitter_avis(
+            &mut self,
+            cle: &K,
+            lot: &Self::Lot,
+            temoin: &Self::Temoin,
+            vue: &VuePubliee<'_>,
+            origine: OrigineCause,
+            capture: &mut Option<CaptureCause>,
+            ouvert: &mut dyn FnMut() -> bool,
+        ) -> Option<()>;
         fn prendre_actif(&mut self) -> Option<Port<'p, K>>;
         fn immobiliser(
             &mut self,
@@ -2023,6 +2054,7 @@ pub(in crate::hardware) mod reservation {
     // dans l'oracle RAM. Aucun bit du descripteur n'encode un tour.
     struct Flux {
         journal: Journal<acquits::Cible>,
+        capture: Option<CaptureCause>,
         annonces: [u64; 2],
         vues: [u64; 2],
         // Les longueurs des cases soldées sont remplacées uniquement au solde
@@ -2750,6 +2782,7 @@ pub(in crate::hardware) mod reservation {
                 }
                 let mut f = Flux {
                     journal: Journal::neuf(c),
+                    capture: None,
                     annonces: [0; 2],
                     vues: [0; 2],
                     soldes: [[0; 256]; 2],
@@ -2802,7 +2835,32 @@ pub(in crate::hardware) mod reservation {
                             return refus;
                         }
                         (e.causes == cause && e.fins[i] == q.rang).then_some(())?;
-                        r.acquitter_avis(c, cause)?;
+                        let origine = OrigineCause {
+                            cible: c,
+                            destination: vue.destination,
+                            rang: q.rang,
+                            rx: q.rx,
+                        };
+                        let mut ouvert = || {
+                            borne(Phase::Reprise)
+                                && d.token == Some(recu.token)
+                                && d.alias.as_slice() == [c.sid]
+                                && d.did_present
+                                && d.irq == Some((usize::from(c.index), c.vecteur))
+                                && d.route == Some((c.vecteur, vue.destination))
+                                && crate::boot_id::current() == Some(c.boot)
+                                && u.verifier().is_ok()
+                        };
+                        r.acquitter_avis(
+                            cle,
+                            lot,
+                            temoin,
+                            &vue,
+                            origine,
+                            &mut f.capture,
+                            &mut ouvert,
+                        )?;
+                        ouvert().then_some(())?;
                         (f.carte(c, r.carte()?)?.causes == 0).then_some(())?;
                         f.encours(d, alx)?;
                         r.irq().signaler(e.causes == cause && e.fins[i] == q.rang);

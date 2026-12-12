@@ -487,6 +487,183 @@ pub mod partage {
         pub garde: [u8; 32],
     }
 
+    /// Veto de préservation pour un voisin explicitement désigné. Les données
+    /// de l'observateur sont épinglées sous garde, sans appel au stockage.
+    /// Ce profil de lecture témoin couvre un seul bloc logique de 512 octets.
+    pub mod voisin {
+        use super::*;
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub enum Commande {
+            Nvme { nsid: u32, sqid: u16, cid: u16 },
+            Ahci { port: u8, slot: u8 },
+        }
+        impl Commande {
+            fn classe(self) -> Option<u32> {
+                match self {
+                    Self::Nvme { nsid, sqid, .. } if nsid != 0 && nsid != u32::MAX && sqid != 0 => {
+                        Some(0x010802)
+                    }
+                    Self::Ahci { port, slot } if port < 32 && slot < 32 => Some(0x010601),
+                    _ => None,
+                }
+            }
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub struct Ressources {
+            pub adresse: Adresse,
+            pub unite: u64,
+            pub did: u16,
+            pub bar: Plage,
+            pub index: u16,
+            pub vecteur: u8,
+            pub destination: u32,
+            pub generation: u64,
+        }
+        #[derive(Clone, Copy)]
+        pub struct Reference<'a> {
+            pub bail: Bail,
+            pub ressources: Ressources,
+            pub producteur: [u8; 32],
+            pub commande: Commande,
+            pub lba: u64,
+            pub donnees: &'a [u8; 512],
+            // Lectures, écritures, FLUSH à l'ouverture de l'intervalle.
+            pub compteurs: [u64; 3],
+        }
+        #[derive(Clone, Copy)]
+        pub struct Lecture {
+            pub commande: Commande,
+            pub lba: u64,
+            pub nombre_blocs: u32,
+            // Opcode observé sur la soumission (NVMe Read ou ATA READ DMA EXT).
+            pub opcode: u8,
+            pub soumise: u64,
+            pub terminee: u64,
+            pub retour: Commande,
+            pub statut: u16, // statut normalisé par le producteur indépendant
+            pub donnees: [u8; 512],
+        }
+        pub struct Observation {
+            pub origine: Liaison,
+            pub bail: Bail,
+            pub producteur: [u8; 32],
+            pub ressources: Ressources,
+            pub classe: u32,
+            pub debut: u64,
+            pub fin: u64,
+            pub pertes: u64,
+            pub compteurs: [u64; 3],
+            pub lecture: Lecture,
+        }
+        // L'observateur couvre sans trou le préfixe [debut,fin), y compris
+        // réinitialisation des compteurs et remplacement suivi de restauration.
+        // La mesure n'est jamais construite par le code de décision.
+        pub trait Observateur {
+            fn constater(&self) -> Option<Observation>;
+        }
+        pub struct Suivi<'a> {
+            reference: Reference<'a>,
+            source: &'a dyn Observateur,
+            derniere: core::cell::Cell<Option<(u64, u64, u64, u64)>>,
+            debut_retrait: Option<u64>,
+        }
+        impl<'a> Suivi<'a> {
+            pub fn nouveau(reference: Reference<'a>, source: &'a dyn Observateur) -> Self {
+                Self {
+                    reference,
+                    source,
+                    derniere: core::cell::Cell::new(None),
+                    debut_retrait: None,
+                }
+            }
+            pub(super) fn attribue(
+                &self,
+                inv: &Inventaire<'_>,
+                p: Patrimoine<'_>,
+                b: Bail,
+            ) -> Option<()> {
+                let r = self.reference.ressources;
+                let l = p.vue.lien;
+                let c = self.reference.commande.classe()?;
+                (self.reference.bail == b
+                    && self.reference.producteur != [0; 32]
+                    && r.adresse != b.source
+                    && r.adresse.segment == l.segment
+                    && r.unite == l.unite
+                    && r.generation != 0
+                    && r.did != b.did
+                    && r.destination != u32::MAX
+                    && inv.classe(r.adresse).ok()? == c
+                    && inv.unite(r.adresse).ok()? == r.unite
+                    && p.vue
+                        .consommateurs
+                        .iter()
+                        .any(|a| a.sid == r.adresse.rid && a.domaine == r.did)
+                    && p.barres
+                        .iter()
+                        .any(|a| a.adresse == r.adresse && a.pci == r.bar)
+                    && p.routes.contains(&(r.adresse.rid, r.index, r.vecteur))
+                    && p.voisins
+                        .iter()
+                        .any(|m| m.domaine.unite == r.unite && m.domaine.did == r.did))
+                .then_some(())
+            }
+            pub(super) fn controler(&self, lien: Liaison, maintenant: u64) -> Option<()> {
+                let r = self.reference;
+                let o = self.source.constater()?;
+                let q = o.lecture;
+                let [n, e, f] = o.compteurs;
+                (o.origine == lien
+                    && o.bail == r.bail
+                    && o.producteur == r.producteur
+                    && o.ressources == r.ressources
+                    && o.classe == r.commande.classe()?
+                    && o.debut == 0
+                    && o.fin == maintenant
+                    && o.pertes == 0
+                    && e == r.compteurs[1]
+                    && f == r.compteurs[2]
+                    && n > r.compteurs[0]
+                    && q.commande == r.commande
+                    && q.retour == q.commande
+                    && q.lba == r.lba
+                    && q.opcode
+                        == match q.commande {
+                            Commande::Nvme { .. } => 0x02,
+                            Commande::Ahci { .. } => 0x25,
+                        }
+                    && q.nombre_blocs == 1
+                    && q.statut == 0
+                    && q.soumise < q.terminee
+                    && q.terminee <= o.fin
+                    && &q.donnees == r.donnees)
+                    .then_some(())?;
+                if let Some((fin, ancien, soumise, terminee)) = self.derniere.get() {
+                    (o.fin > fin
+                        && (if n == ancien {
+                            (q.soumise, q.terminee) == (soumise, terminee)
+                        } else {
+                            n > ancien && q.soumise >= terminee && q.terminee > terminee
+                        }))
+                    .then_some(())?;
+                }
+                self.derniere.set(Some((o.fin, n, q.soumise, q.terminee)));
+                Some(())
+            }
+            pub(super) fn commencer(&mut self) -> Option<()> {
+                let (fin, ..) = self.derniere.get()?;
+                self.debut_retrait.is_none().then_some(())?;
+                self.debut_retrait = Some(fin);
+                Some(())
+            }
+            pub(super) fn depuis_retrait(&self) -> Option<()> {
+                let apres = self.debut_retrait?;
+                let (fin, _, soumise, _) = self.derniere.get()?;
+                (apres > 0 && soumise >= apres && fin > apres).then_some(())
+            }
+        }
+    }
+
     /// Tous les domaines voisins, y compris ceux sans traduction de pages.
     /// Les témoins comprennent les droits CPU/IRQ, le stockage et ses compteurs.
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1211,6 +1388,7 @@ pub mod partage {
     #[must_use]
     pub struct Protegee<'a, P: Surveillance> {
         source: &'a mut P,
+        voisin: Option<voisin::Suivi<'a>>,
         attendu: Patrimoine<'a>,
         bail: Bail,
         lot: &'a [Mapping],
@@ -1285,11 +1463,57 @@ pub mod partage {
             if phase != Some(Noyau) || fin != o.maintenant {
                 return None;
             }
+            if let Some(voisin) = &self.voisin {
+                voisin.controler(l, fin)?;
+            }
             let suite = &o.intervalles[j.len()..];
             j.try_reserve_exact(suite.len()).ok()?;
             j.extend_from_slice(suite);
             Some(())
         }
+        /// Mémoriser sous la même garde la borne observée avant retrait.
+        pub fn commencer_retrait_stockage(
+            &mut self,
+            lien: Liaison,
+            b: Bail,
+            lot: &[Mapping],
+        ) -> Resultat<()> {
+            self.verifier_pour(Some(lien), b, lot)?;
+            if self
+                .voisin
+                .as_mut()
+                .and_then(voisin::Suivi::commencer)
+                .is_none()
+            {
+                self.perdue.set(true);
+                self.isoler();
+                return Err(Refus::Stockage);
+            }
+            Ok(())
+        }
+
+        /// Relecture terminale après la borne enregistrée. Le demandeur ne
+        /// fournit ni horodatage ni accord de restitution.
+        pub fn verifier_fin_stockage(
+            &mut self,
+            lien: Liaison,
+            b: Bail,
+            lot: &[Mapping],
+        ) -> Resultat<()> {
+            self.verifier_pour(Some(lien), b, lot)?;
+            if self
+                .voisin
+                .as_ref()
+                .and_then(voisin::Suivi::depuis_retrait)
+                .is_none()
+            {
+                self.perdue.set(true);
+                self.isoler();
+                return Err(Refus::Stockage);
+            }
+            Ok(())
+        }
+
         /// Veto aux bornes du bail, sous la même exclusion. Ne libère rien.
         pub fn verifier(&mut self, b: Bail, lot: &[Mapping]) -> Resultat<()> {
             self.verifier_pour(Some(self.attendu.vue.lien), b, lot)
@@ -1379,7 +1603,8 @@ pub mod partage {
             if attendu.commutation_ram.is_none() {
                 return Err(Issue::Refus);
             }
-            self.garder(p, attendu, bail, lot, &[], x2).map(GardeRam)
+            self.garder(p, attendu, bail, lot, &[], x2, None)
+                .map(GardeRam)
         }
 
         /// Origine réservée au modèle de racine active conservée. Le producteur
@@ -1399,7 +1624,25 @@ pub mod partage {
             if attendu.commutation_ram.is_some() {
                 return Err(Issue::Refus);
             }
-            self.garder(p, attendu, bail, lot, ponts, x2)
+            self.garder(p, attendu, bail, lot, ponts, x2, None)
+        }
+
+        /// Variante à choisir avant le gel. Un témoin absent ne permet aucun
+        /// repli vers une reprise générique pendant la même tentative.
+        pub fn reprendre_avec_stockage<'a, P: Surveillance>(
+            &self,
+            p: &'a mut P,
+            attendu: Patrimoine<'a>,
+            bail: Bail,
+            lot: &'a [Mapping],
+            ponts: &[PontIsole],
+            x2: bool,
+            voisin: voisin::Suivi<'a>,
+        ) -> core::result::Result<Protegee<'a, P>, Issue> {
+            if attendu.commutation_ram.is_some() || voisin.attribue(self, attendu, bail).is_none() {
+                return Err(Issue::Refus);
+            }
+            self.garder(p, attendu, bail, lot, ponts, x2, Some(voisin))
         }
 
         fn garder<'a, P: Surveillance>(
@@ -1410,11 +1653,13 @@ pub mod partage {
             lot: &'a [Mapping],
             ponts: &[PontIsole],
             x2: bool,
+            voisin: Option<voisin::Suivi<'a>>,
         ) -> core::result::Result<Protegee<'a, P>, Issue> {
             self.partage(attendu, bail, ponts, x2, lot)
                 .map_err(|_| Issue::Refus)?;
             let mut g = Protegee {
                 source: p,
+                voisin,
                 reserve: false,
                 attendu,
                 bail,
@@ -1839,6 +2084,7 @@ pub mod partage {
                     return Err(Issue::Quarantaine);
                 }
                 let mut g = Protegee {
+                    voisin: None,
                     source,
                     attendu,
                     bail,

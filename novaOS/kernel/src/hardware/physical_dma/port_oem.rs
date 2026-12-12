@@ -35,7 +35,181 @@ pub struct Port<'a, K> {
     etat: Etat,
     initial: u32,
 }
+/// Vue bornée par l'emprunt du Port pris. Seule la prescription du noyau
+/// construit la liste de mots. Aucun accès au PHY, aux causes ou aux moteurs.
+pub(super) struct RegistresAnneaux<'a, 'p, K> {
+    port: &'a Port<'p, K>,
+    plan: super::suivi_irq::files::anneaux::PlanAnneaux,
+}
+
+impl<K: Eq> RegistresAnneaux<'_, '_, K> {
+    fn adresse(&self, offset: u16) -> Option<*mut u32> {
+        self.port.prise_initiale()?;
+        let o = usize::from(offset);
+        (o % 4 == 0 && o.checked_add(4)? <= self.port.taille).then_some(())?;
+        Some(self.port.bar.checked_add(o)? as *mut u32)
+    }
+
+    pub(super) fn deposer(&self, mot: (u16, u8, u32)) -> Option<()> {
+        (mot.1 == 32 && self.plan.contains(&mot)).then_some(())?;
+        // Mapping UC/NX exclusif garanti pendant l'emprunt par Port::lier.
+        unsafe { self.adresse(mot.0)?.write_volatile(mot.2) };
+        Some(())
+    }
+
+    pub(super) fn observer(&self, offset: u16) -> Option<u32> {
+        // La dernière commande ALX est une impulsion, sans relecture par écho.
+        let n = if self.port.mac == Mac::Alx { 9 } else { 10 };
+        self.plan[..n].iter().find(|m| m.0 == offset && m.1 == 32)?;
+        Some(unsafe { self.adresse(offset)?.read_volatile() })
+    }
+}
+
+/// Origine construite sous UNITES depuis la route et le journal du lot.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct OrigineCause {
+    pub cible: acquits::Cible,
+    pub destination: u32,
+    pub rang: u64,
+    pub rx: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct CaptureCause {
+    pub origine: OrigineCause,
+    pub masque: u32,
+    pub brut: u32,
+    pub w1c: Option<u32>,
+    pub residu: Option<u32>,
+    pub terminee: bool,
+}
+
+/// L'autorisation porte uniquement sur la fenêtre interceptée du profil.
+/// Les implémentants de production n'ont pas accès au sceau.
+mod droit_causes {
+    pub trait Scelle {}
+}
+#[cfg(any(test, feature = "ethernet-oem-ram"))]
+pub(crate) use droit_causes::Scelle as SceauCauses;
+
+pub(crate) trait InterceptionCauses: droit_causes::Scelle {
+    /// Lie le titre et la source aux deux mots alignés du même BAR UC/NX.
+    /// Borné, sans allocation, emprunt utilisateur, IPC ni réentrée.
+    fn verifier(
+        &self,
+        origine: OrigineCause,
+        bus: u64,
+        va: usize,
+        delta_masque: usize,
+    ) -> Option<()>;
+    /// Effets du contrôleur RAM sur la valeur effectivement lue ou déposée.
+    fn lecture_destructive(&self, brut: u32);
+    fn ecriture_w1c(&self, brut: u32, mot: u32);
+    // Observation indépendante des causes en attente, sans relire un ICR destructif.
+    fn reste(&self) -> Option<u32>;
+}
+
 impl<'a, K: Eq> Port<'a, K> {
+    pub(super) fn traiter_cause(
+        &self,
+        cle: &K,
+        bar: (u64, usize),
+        origine: OrigineCause,
+        droit: &impl InterceptionCauses,
+        trace: &mut Option<CaptureCause>,
+        mut ouvert: impl FnMut() -> bool,
+    ) -> Option<()> {
+        self.prise_initiale()?;
+        let c = origine.cible;
+        (&self.cle == cle
+            && (self.id, self.cr) == c.pci
+            && (self.bus, self.taille) == bar
+            && origine.rang != 0
+            && trace.as_ref().is_none_or(|x| {
+                x.terminee
+                    && x.origine.cible == c
+                    && x.origine.destination == origine.destination
+                    && (x.origine.rx != origine.rx || x.origine.rang < origine.rang)
+            }))
+        .then_some(())?;
+        let (offset, delta, tx, rx): (usize, usize, u32, u32) = match self.mac {
+            Mac::Tgp => (0xc0, 0x10, 1, 0x80),
+            Mac::Alx => (0x1600, 4, 0x8000, 0x10000),
+        };
+        (offset.checked_add(delta)?.checked_add(4)? <= self.taille).then_some(())?;
+        let bus = self.bus.checked_add(u64::try_from(offset).ok()?)?;
+        let va = self.bar.checked_add(offset)?;
+        let ptr = va as *mut u32;
+        let masque_ptr = va.checked_add(delta)? as *const u32;
+        let attendu = if origine.rx { rx } else { tx };
+        let mut verifier = || {
+            ouvert().then_some(())?;
+            droit.verifier(origine, bus, va, delta)
+        };
+        verifier()?;
+        let masque = unsafe { masque_ptr.read_volatile() };
+        (masque == tx | rx).then_some(())?;
+        verifier()?;
+        let brut = unsafe { ptr.read_volatile() };
+        // Attribuer le mot à sa source avant toute borne faillible. Le domaine
+        // conserve cette capture en cas d'incertitude ; aucun second ICR.
+        *trace = Some(CaptureCause {
+            origine,
+            masque,
+            brut,
+            w1c: None,
+            residu: None,
+            terminee: false,
+        });
+        let capture = trace.as_mut()?;
+        if self.mac == Mac::Tgp {
+            droit.lecture_destructive(brut);
+        }
+        verifier()?;
+        (brut == attendu).then_some(())?;
+        if self.mac == Mac::Alx {
+            // Le plan de traitement ne couvre qu'une cause de cette file.
+            // Une cause étrangère est conservée et interdit cet acquittement.
+            (unsafe { masque_ptr.read_volatile() } == masque).then_some(())?;
+            verifier()?;
+            unsafe { ptr.write_volatile(attendu) };
+            capture.w1c = Some(attendu);
+            droit.ecriture_w1c(brut, attendu);
+            verifier()?;
+            let residu = unsafe { ptr.read_volatile() };
+            capture.residu = Some(residu);
+            (residu == 0 && droit.reste()? == residu).then_some(())?;
+        } else {
+            let residu = droit.reste()?;
+            capture.residu = Some(residu);
+            (residu == 0).then_some(())?;
+        }
+        verifier()?;
+        capture.terminee = true;
+        Some(())
+    }
+
+    pub(super) fn registres_anneaux(
+        &self,
+        cle: &K,
+        pci: (u32, u32),
+        bar: (u64, usize),
+        bases: super::suivi_irq::files::anneaux::Bases,
+    ) -> Option<RegistresAnneaux<'_, 'a, K>> {
+        use super::suivi_irq::files::anneaux;
+        self.prise_initiale()?;
+        (&self.cle == cle && (self.id, self.cr) == pci && (self.bus, self.taille) == bar)
+            .then_some(())?;
+        let mac = match self.mac {
+            Mac::Tgp => anneaux::Mac::Tgp,
+            Mac::Alx => anneaux::Mac::Alx,
+        };
+        Some(RegistresAnneaux {
+            port: self,
+            plan: anneaux::prescription(mac, bases)?,
+        })
+    }
+
     /// # Safety
     /// Uniquement sous garde de plateforme, après preuve indépendante des
     /// SID, ponts, IRQ, RMRR, D0, absence de gestion concurrente, remise
@@ -1421,6 +1595,167 @@ mod tests {
             )
         }
     }
+    #[test]
+    fn port_pris_borne_les_mots_du_plan() {
+        use super::super::suivi_irq::files::anneaux::Bases;
+        for tgp in [true, false] {
+            let (mut b, titres) = banc(tgp);
+            let mut p = unsafe { ouvrir(&raw mut *b, &titres) }.unwrap();
+            let pci = (titres[0].1, titres[2].1);
+            let bar = (0x8000, 32768);
+            let bases = Bases {
+                tx: 4096,
+                rx: 8192,
+                retour: (!tgp).then_some(12288),
+            };
+            assert!(p.registres_anneaux(&7, pci, bar, bases).is_none());
+            p.prendre_sous_garde(&7, &mut || Some(())).unwrap();
+            assert!(p.registres_anneaux(&8, pci, bar, bases).is_none());
+            let mots = p.registres_anneaux(&7, pci, bar, bases).unwrap();
+            let off = if tgp { 0x3800 } else { 0x1580 };
+            let avant = b.bar;
+            for mot in [
+                (off, 16, 4096),
+                (off, 32, 8192),
+                (off + 1, 32, 4096),
+                (0x20, 32, 4096),
+                (0x1600, 32, 1),
+            ] {
+                assert!(mots.deposer(mot).is_none());
+            }
+            assert_eq!(b.bar, avant);
+            assert!(mots.observer(0x1534).is_none());
+            mots.deposer((off, 32, 4096)).unwrap();
+            assert_eq!(b.bar[usize::from(off) / 4], 4096);
+            b.bar[usize::from(off) / 4] = 8192;
+            assert_eq!(mots.observer(off), Some(8192));
+        }
+    }
+
+    struct CauseRam {
+        origine: OrigineCause,
+        va: usize,
+        offset: usize,
+        delta: usize,
+        effets: core::cell::Cell<(u32, u32)>,
+        arrivee: u32,
+    }
+    impl SceauCauses for CauseRam {}
+    impl InterceptionCauses for CauseRam {
+        fn verifier(&self, o: OrigineCause, bus: u64, va: usize, delta: usize) -> Option<()> {
+            (o == self.origine
+                && va == self.va
+                && bus == 0x8000 + self.offset as u64
+                && delta == self.delta)
+                .then_some(())
+        }
+        fn lecture_destructive(&self, brut: u32) {
+            assert_eq!(self.effets.replace((1, brut)), (0, 0));
+            unsafe { (self.va as *mut u32).write_volatile(self.arrivee) }
+        }
+        fn ecriture_w1c(&self, brut: u32, mot: u32) {
+            let p = self.va as *mut u32;
+            assert_eq!(unsafe { p.read_volatile() }, mot);
+            assert_eq!(self.effets.replace((2, mot)), (0, 0));
+            unsafe { p.write_volatile((brut & !mot) | self.arrivee) }
+        }
+        fn reste(&self) -> Option<u32> {
+            Some(self.arrivee)
+        }
+    }
+
+    #[test]
+    fn causes_attribuees_et_conservees_aux_bornes() {
+        for tgp in [true, false] {
+            let (mut b, titres) = banc(tgp);
+            let mut p = unsafe { ouvrir(&raw mut *b, &titres) }.unwrap();
+            p.prendre_sous_garde(&7, &mut || Some(())).unwrap();
+            let c = acquits::Cible {
+                boot: [17; 16],
+                titulaire: 7,
+                incarnation: 2,
+                epoque: 3,
+                unite: 4096,
+                segment: 0,
+                sid: 31,
+                pci: (titres[0].1, titres[2].1),
+                did: 8,
+                index: 4,
+                vecteur: 72,
+                service: [4096, 8192, 12288, 16384],
+            };
+            let origine = OrigineCause {
+                cible: c,
+                destination: 1,
+                rang: 1,
+                rx: false,
+            };
+            let (offset, delta, tx, rx) = if tgp {
+                (0xc0, 16, 1, 128)
+            } else {
+                (0x1600, 4, 0x8000, 0x10000)
+            };
+            for cas in 0..9 {
+                let masque = if cas == 1 { rx } else { tx | rx };
+                let brut = if cas == 5 { tx | 4 } else { tx };
+                b.bar[offset / 4] = brut;
+                b.bar[(offset + delta) / 4] = masque;
+                let droit = CauseRam {
+                    origine,
+                    offset,
+                    delta,
+                    va: b.bar.as_mut_ptr() as usize + offset,
+                    effets: core::cell::Cell::new((0, 0)),
+                    arrivee: if cas == 6 { rx } else { 0 },
+                };
+                let mut o = origine;
+                if cas == 2 {
+                    o.cible.incarnation += 1;
+                }
+                if cas == 8 {
+                    o.destination += 1;
+                }
+                let mut trace = None;
+                let mut borne = 0;
+                let ok = p.traiter_cause(&7, (0x8000, 32768), o, &droit, &mut trace, || {
+                    borne += 1;
+                    !matches!((cas, borne), (3, 2) | (4, 3) | (7, 4))
+                });
+                if matches!(cas, 1 | 2 | 3 | 8) {
+                    assert!(ok.is_none() && trace.is_none());
+                    assert_eq!((b.bar[offset / 4], droit.effets.get()), (brut, (0, 0)));
+                    continue;
+                }
+                let preuve = trace.unwrap();
+                assert_eq!(
+                    (preuve.origine, preuve.masque, preuve.brut),
+                    (o, masque, brut)
+                );
+                if tgp {
+                    assert_eq!(droit.effets.get(), (1, brut));
+                    assert_eq!(b.bar[offset / 4], droit.arrivee);
+                    assert_eq!(preuve.w1c, None);
+                    assert_eq!(ok.is_some(), cas == 0);
+                } else if matches!(cas, 4 | 5 | 7) {
+                    assert!(ok.is_none() && preuve.w1c.is_none());
+                    assert_eq!(droit.effets.get(), (0, 0));
+                    assert_eq!(b.bar[offset / 4], brut);
+                } else {
+                    assert_eq!(droit.effets.get(), (2, tx));
+                    assert_eq!((preuve.w1c, preuve.residu), (Some(tx), Some(droit.arrivee)));
+                    assert_eq!(ok.is_some(), cas == 0);
+                }
+                assert_eq!(preuve.terminee, ok.is_some());
+                // Une tentative de réutiliser le même rang, ou une capture
+                // interrompue, est refusée avant un second effet.
+                assert!(
+                    p.traiter_cause(&7, (0x8000, 32768), o, &droit, &mut trace, || true)
+                        .is_none()
+                );
+            }
+        }
+    }
+
     #[test]
     fn traductions_exactes_sans_mapper_les_trous() {
         let pages = [(0, 0x20000), (0x5000, 0x25000)];

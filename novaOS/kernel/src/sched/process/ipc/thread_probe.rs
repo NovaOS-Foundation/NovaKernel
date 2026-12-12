@@ -1154,6 +1154,7 @@ pub(crate) mod ethernet {
                 .ok()
                 .expect("appel encore épinglé")
                 .join();
+            trace.rapporter_causes(pid.number);
             hal::log(format_args!(
                 "OEM collecte pid={} resultat={issue:?} comptes={:?} prises={}",
                 pid.number,
