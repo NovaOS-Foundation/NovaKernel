@@ -15,7 +15,7 @@ fn main() {
         assert_eq!(env::var("TARGET").unwrap(), "x86_64-unknown-none", "Registre NVMe réservé à Q35");
         for (nom, _) in env::vars_os() {
             if let Some(f) = nom.to_str().and_then(|n| n.strip_prefix("CARGO_FEATURE_")) {
-                assert!(matches!(f, "NVME_VUES_LAB" | "NVME_REGISTRE_LAB" | "NVME_LAB" | "VTD_LAB" | "MATERIEL_LAB"),
+                assert!(matches!(f, "NVME_TITULAIRE_LAB" | "NVME_VUES_LAB" | "NVME_REGISTRE_LAB" | "NVME_LAB" | "VTD_LAB" | "MATERIEL_LAB"),
                         "Registre NVMe incompatible avec {}", f);
             }
         }
@@ -219,6 +219,7 @@ fn main() {
         "nvme_rw_block",
         "nvme_client",
         "nvme_manager",
+        "nvme_titulaire",
         "nvme_block",
         "fp_probe",
         "ipc",
@@ -252,6 +253,9 @@ fn main() {
             continue;
         }
         if name == "edu" && env::var_os("CARGO_FEATURE_MATERIEL_LAB").is_none() {
+            continue;
+        }
+        if name == "nvme_titulaire" && env::var_os("CARGO_FEATURE_NVME_TITULAIRE_LAB").is_none() {
             continue;
         }
         if name.starts_with("nvme_") && !nvme_lab {

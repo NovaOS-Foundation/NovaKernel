@@ -130,6 +130,13 @@ pub(super) fn preparer_sonde_de_garde(token: Token) -> Result<()> {
 // et conservent leurs propres contextes, tables de traduction et routes.
 static UNITES: Mutex<Vec<Unite>> = Mutex::new(Vec::new());
 
+/// La sélection sans NIC ne possède même pas d'unité native inscrite.
+/// Ce constat instantané ne remplace ni une réservation ni une garde.
+#[cfg(feature = "nvme-titulaire-lab")]
+pub(crate) fn registre_reseau_vide() -> bool {
+    UNITES.lock().is_empty()
+}
+
 // Le fournisseur privilégié conserve le gel après EBS jusqu'au retour et
 // indéfiniment en cas d'échec après publication. Il exclut tout autre auteur,
 // y compris persistant, protège les pages depuis leur première dépendance,

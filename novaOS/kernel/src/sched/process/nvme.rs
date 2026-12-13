@@ -9,6 +9,309 @@ use crate::{
     },
 };
 mod broker;
+#[cfg(feature = "nvme-titulaire-lab")]
+mod coexistence {
+    use super::*;
+    use crate::hardware::physical_dma::natif::registre_reseau_vide;
+    use core::cell::Cell;
+    use ipc::depot_prive::{controler_froid, generation_froide, titre_froid};
+
+    pub(super) const PERTES: u64 = u64::MAX;
+    type Bail = (u64, u64);
+    type Verdict<T> = Result<T, &'static str>;
+
+    // N'emporte ni titre ni référence Ethernet. Le propriétaire du Domain
+    // en garde l'accès exclusif en dehors de chaque emprunt partagé.
+    pub(super) struct Controle<'a> {
+        enfant: Child,
+        canal: u64,
+        generation: u64,
+        pilote: &'a Child,
+        canal_nvme: u64,
+        precedent: Option<Bail>,
+        ancienne_generation: Option<u64>,
+        bail: Cell<Option<Bail>>,
+        racine_nvme: u64,
+        perte: &'static str,
+        collecte: Cell<bool>,
+    }
+
+    fn disponible(d: &Domain, bail: Bail) -> bool {
+        d.emprunter_voisin().is_some_and(|v| v.bail() == bail)
+            && d.registre_nvme().is_some_and(|r| r.bail() == bail)
+    }
+
+    impl<'a> Controle<'a> {
+        pub(super) fn creer(
+            pilote: &'a Child,
+            canal_nvme: u64,
+            pertes: bool,
+            precedent: Option<Bail>,
+            ancienne_generation: Option<u64>,
+        ) -> Verdict<Self> {
+            let racine_nvme =
+                generation_froide(pilote, canal_nvme).ok_or("pilote sans racine SEND")?;
+            let (enfant, canal) = {
+                let _g = Guard::new();
+                let c = create_image(
+                    include_bytes!(concat!(env!("OUT_DIR"), "/nvme_titulaire.bin")),
+                    &[],
+                    None,
+                    None,
+                )
+                .map_err(|_| "création du titulaire à froid")?;
+                match ipc::canal_titulaire(c.0) {
+                    Ok(k) => (c, k),
+                    Err(_) => {
+                        ipc::retire_unpublished(c);
+                        return Err("création de SEND à froid");
+                    }
+                }
+            };
+            let generation = generation_froide(&enfant, canal).unwrap_or(0);
+            let perte = match (pertes, precedent) {
+                (false, _) => "aucune",
+                (true, None) => "decision",
+                (true, Some(_)) => "retour",
+            };
+            let c = Self {
+                enfant,
+                canal,
+                generation,
+                pilote,
+                canal_nvme,
+                precedent,
+                ancienne_generation,
+                bail: Cell::new(None),
+                racine_nvme,
+                perte,
+                collecte: Cell::new(false),
+            };
+            let depuis = ticks();
+            while generation != 0 && ticks().wrapping_sub(depuis) < u64::from(HZ) * 4 {
+                match with(|s| s.ipc.lab_pop(c.pid(), canal)) {
+                    Ok(Some((1, p, 3))) if p == c.pid().number => {
+                        hal::log(format_args!(
+                            "COEX creation eth={p} generation={generation} pilote={} cpl=3 envoi=ok receive=refuse perte={perte}",
+                            pilote.0.number
+                        ));
+                        return Ok(c);
+                    }
+                    Ok(None) => sleep(1),
+                    _ => break,
+                }
+            }
+            if !c.fermer() {
+                return Err("collecte après échec du contact");
+            }
+            Err("contact du titulaire à froid")
+        }
+
+        pub(super) fn pid(&self) -> Pid {
+            self.enfant.0
+        }
+
+        fn revoquer(&self) -> bool {
+            with(|s| {
+                if s.processes.get(self.pid()).outcome.is_some()
+                    || !s.ipc.lab_can_submit(self.pid(), self.canal)
+                {
+                    return false;
+                }
+                s.ipc.lab_close_sender(self.pid(), self.canal);
+                s.flush_ipc();
+                !s.ipc.nvme_live(self.pid(), self.canal, abi::SEND)
+                    && s.processes.get(self.pid()).outcome.is_none()
+            })
+        }
+
+        fn collecter(&self) -> bool {
+            if self.collecte.get() {
+                return true;
+            }
+            self.revoquer();
+            let depuis = ticks();
+            while ticks().wrapping_sub(depuis) < u64::from(HZ) * 4 {
+                if let Some(issue) = self.enfant.try_result() {
+                    if issue != Outcome::Exit(0)
+                        || with(|s| s.ipc.nvme_live(self.pid(), self.canal, abi::SEND))
+                    {
+                        return false;
+                    }
+                    self.collecte.set(true);
+                    hal::log(format_args!(
+                        "COEX collecte eth={} send=false sortie=0",
+                        self.pid().number
+                    ));
+                    return true;
+                }
+                sleep(1);
+            }
+            false
+        }
+
+        pub(super) fn generation(&self) -> u64 {
+            self.generation
+        }
+
+        pub(super) fn fermer(self) -> bool {
+            self.collecter()
+        }
+
+        pub(super) fn verifier(&self, d: &Domain, bail: Bail, borne: &str) -> Verdict<()> {
+            let (pid, epoque) = bail;
+            let constat = observer(d).ok_or("voisin indisponible")?;
+            let voisin = constat.vue();
+            let completude = constat.completude();
+            let reference = completude.is_ok();
+            if completude
+                != Err(crate::hardware::physical_dma::superviseur_nvme::Motif::TitresAbsents)
+            {
+                return Err("verdict du dossier Ethernet inattendu");
+            }
+            let registre = d.registre_nvme().ok_or("réservation indisponible")?;
+            let meme_domaine = || voisin.bail() == bail && registre.bail() == bail;
+            if !meme_domaine()
+                || pid != self.pilote.0.number
+                || epoque == 0
+                || !registre_reseau_vide()
+                || self.collecte.get()
+            {
+                return Err("domaine ou titulaire étranger");
+            }
+            if borne == "prepare" {
+                if self.bail.replace(Some(bail)).is_some() {
+                    return Err("double préparation");
+                }
+                if let Some(ancien) = self.precedent {
+                    let ancienne = self
+                        .ancienne_generation
+                        .ok_or("génération précédente absente")?;
+                    if ancien.0 == pid
+                        || ancien.1 == epoque
+                        || disponible(d, ancien)
+                        || titre_froid(
+                            &self.enfant,
+                            self.canal,
+                            ancienne,
+                            self.pilote,
+                            self.canal_nvme,
+                            epoque,
+                        )
+                        .is_some()
+                    {
+                        return Err("ancien constat encore disponible");
+                    }
+                    hal::log(format_args!(
+                        "COEX ancien pilote={} epoque={} generation={ancienne} disponible=false",
+                        ancien.0, ancien.1
+                    ));
+                }
+            } else if self.bail.get() != Some(bail) {
+                return Err("changement de bail");
+            }
+
+            // Les deux racines sont lues dans une même section Core.
+            // Le retour de registre_reseau_vide libère UNITES. Sous Core,
+            // la garde n'interroge ensuite que les emprunts immuables.
+            let prendre = |generation| {
+                titre_froid(
+                    &self.enfant,
+                    self.canal,
+                    generation,
+                    self.pilote,
+                    self.canal_nvme,
+                    epoque,
+                )
+            };
+            let decision = Cell::new(false);
+            let retire = Cell::new(false);
+            let perte = if borne == "actif" {
+                self.perte
+            } else {
+                "aucune"
+            };
+            if prendre(self.generation ^ 1).is_some() {
+                return Err("génération SEND étrangère");
+            }
+            let retour = if let Some(t) = prendre(self.generation) {
+                let eth = t.titre();
+                let nvme = t.titre_nvme();
+                if nvme.titulaire != pid
+                    || nvme.incarnation != epoque
+                    || generation_froide(self.pilote, self.canal_nvme) != Some(self.racine_nvme)
+                {
+                    return Err("racine de stockage remplacée");
+                }
+                controler_froid(
+                    &self.enfant,
+                    t,
+                    |courant| {
+                        if courant != Some(eth) || !registre_reseau_vide() {
+                            return false;
+                        }
+                        if perte == "decision" {
+                            retire.set(self.revoquer());
+                        }
+                        true
+                    },
+                    meme_domaine,
+                    || {
+                        decision.set(true);
+                        if perte == "retour" {
+                            retire.set(self.revoquer());
+                        }
+                    },
+                )
+            } else {
+                false
+            };
+            let decision = decision.get();
+            let send_eth = generation_froide(&self.enfant, self.canal) == Some(self.generation);
+            let send_nvme =
+                generation_froide(self.pilote, self.canal_nvme) == Some(self.racine_nvme);
+            if !disponible(d, bail)
+                || !registre_reseau_vide()
+                || retour != (send_eth && send_nvme)
+                || (borne != "avant_fin" && !send_nvme)
+                || (perte != "aucune") != retire.get()
+                || send_eth != (self.perte == "aucune" || borne == "prepare")
+                || decision != (retour || perte == "retour")
+            {
+                return Err("revalidation des titulaires");
+            }
+            hal::log(format_args!(
+                "COEX {borne} eth={} generation={} pilote={pid} epoque={epoque} domaine=true vide=true send_eth={send_eth} send_nvme={send_nvme} decision={decision} retour={retour} reference={reference} retrait_vivant={}",
+                self.pid().number,
+                self.generation,
+                retire.get()
+            ));
+            Ok(())
+        }
+
+        pub(super) fn terminer(&self, d: &Domain, bail: Bail, quarantaine: bool) -> Verdict<()> {
+            if self.bail.take() != Some(bail)
+                || disponible(d, bail)
+                || d.emprunter_voisin().is_some()
+                || d.registre_nvme().is_some()
+                || !registre_reseau_vide()
+            {
+                return Err("constat survivant à la fin du bail");
+            }
+            let etat = if quarantaine { "quarantaine" } else { "retire" };
+            hal::log(format_args!(
+                "COEX fin eth={} generation={} pilote={} epoque={} etat={etat} domaine=false constat=false vide=true",
+                self.pid().number,
+                self.generation,
+                bail.0,
+                bail.1
+            ));
+            self.collecter()
+                .then_some(())
+                .ok_or("fin du titulaire Ethernet")
+        }
+    }
+}
 pub(in crate::sched::process) mod profile;
 #[allow(dead_code)]
 #[path = "../../../../user/nvme_protocol.rs"]
@@ -76,6 +379,10 @@ impl Peers {
 const PERMISSION_TEST: u64 = 5;
 const READ_PERMISSION_TEST: u64 = 6;
 pub(crate) fn mode(s: &[u8]) -> Option<u64> {
+    #[cfg(feature = "nvme-titulaire-lab")]
+    if s == b"nvme-lecture-pertes" {
+        return Some(coexistence::PERTES);
+    }
     #[cfg(feature = "nvme-registre-lab")]
     if !matches!(s, b"nvme-lecture" | b"nvme-client" | b"nvme-retrait") {
         return None;
@@ -354,6 +661,8 @@ fn session(
     origine: &Origine,
     mode: u64,
     #[cfg(feature = "nvme-vues-lab")] precedent: &mut Option<(u64, u64)>,
+    #[cfg(feature = "nvme-titulaire-lab")] pertes: bool,
+    #[cfg(feature = "nvme-titulaire-lab")] generation: &mut Option<u64>,
 ) -> Result<(), &'static str> {
     let base = crate::memory::pinned_dma_frames()
         .checked_sub(domain.witness_pages() as u64)
@@ -368,6 +677,7 @@ fn session(
         app,
     };
     measure("nvme_session");
+    #[cfg(not(feature = "nvme-titulaire-lab"))]
     let result = exercise(
         &actors,
         domain,
@@ -377,6 +687,25 @@ fn session(
         #[cfg(feature = "nvme-vues-lab")]
         precedent,
     );
+    // Le quatrième Child reste distinct du groupe de stockage. En cas
+    // d'échec, fermer aussi ses canaux avant la collecte commune.
+    #[cfg(feature = "nvme-titulaire-lab")]
+    let result = coexistence::Controle::creer(
+        &actors.children[0],
+        actors.peers.cfg[0][wire::BROKER_SEND],
+        pertes,
+        *precedent,
+        *generation,
+    )
+    .and_then(|controle| {
+        *generation = Some(controle.generation());
+        let resultat = exercise(&actors, domain, origine, mode, base, precedent, &controle);
+        let collecte = controle
+            .fermer()
+            .then_some(())
+            .ok_or("collecte du titulaire Ethernet non confirmée");
+        resultat.and(collecte)
+    });
     if !actors.close() {
         return Err("collecte des processus non confirmee");
     }
@@ -582,8 +911,21 @@ fn exercise(
     mode: u64,
     base: u64,
     #[cfg(feature = "nvme-vues-lab")] precedent: &mut Option<(u64, u64)>,
+    #[cfg(feature = "nvme-titulaire-lab")] controle: &coexistence::Controle<'_>,
 ) -> Result<(), &'static str> {
     let peers = &actors.peers;
+    #[cfg(feature = "nvme-titulaire-lab")]
+    let ethernet = controle.pid();
+    #[cfg(feature = "nvme-titulaire-lab")]
+    if ethernet.number == 0
+        || peers
+            .pids
+            .iter()
+            .chain(peers.app.iter())
+            .any(|p| p.number == ethernet.number || p.slot == ethernet.slot)
+    {
+        return Err("titulaire Ethernet confondu avec le stockage");
+    }
     let pid = peers.pids[0].number;
     let resources = domain.prepare(pid).map_err(|_| "preparation VT-d")?;
     let epoque = resources.epoch;
@@ -654,10 +996,14 @@ fn exercise(
         }
         test
     };
+    #[cfg(feature = "nvme-titulaire-lab")]
+    controle.verifier(domain, (pid, epoque), "prepare")?;
     let clore = |d: &mut Domain, suivi: Option<Suivi<'_>>, quarantaine| {
         fin_suivi(d, suivi, pid, epoque, quarantaine)?;
         #[cfg(feature = "nvme-registre-lab")]
         epreuve.terminer(d, quarantaine)?;
+        #[cfg(feature = "nvme-titulaire-lab")]
+        controle.terminer(d, (pid, epoque), quarantaine)?;
         Ok::<(), &'static str>(())
     };
     if matches!(
@@ -669,7 +1015,11 @@ fn exercise(
     let denied = domain.private_frames().ok_or("comptabilite des cadres")?;
     let isolated = with(|s| {
         heap::with_pages(|m| {
-            Ok(peers.pids.iter().chain(peers.app.iter()).try_for_each(|p| {
+            let acteurs = peers.pids.iter().chain(peers.app.iter());
+            #[cfg(feature = "nvme-titulaire-lab")]
+            let acteurs = acteurs.chain(core::iter::once(&ethernet));
+            let mut tables = acteurs;
+            Ok(tables.try_for_each(|p| {
                 let space = s
                     .processes
                     .get(*p)
@@ -697,6 +1047,11 @@ fn exercise(
         actors.all().count(),
         denied.iter().filter(|&&pa| pa != 0).count()
     ));
+    #[cfg(feature = "nvme-titulaire-lab")]
+    hal::log(format_args!(
+        "COEX isolation eth={} tables=1 alias=0",
+        ethernet.number
+    ));
     // Sûreté : le domaine conserve l'exclusivité, les pages et la BAR UC
     // pendant toute l'incarnation, y compris en cas de mise en quarantaine.
     let controller = match unsafe { Controller::prepare(resources) } {
@@ -715,6 +1070,8 @@ fn exercise(
             domain
                 .cancel_prepared()
                 .map_err(|_| "retrait de la preparation non confirme")?;
+            #[cfg(feature = "nvme-titulaire-lab")]
+            drop(guard);
             clore(domain, suivi, false)?;
             return Err("titulaire revoque avant ouverture PCI");
         }
@@ -728,6 +1085,8 @@ fn exercise(
         tracer_voisin("actif", domain, origine, pid, &resources);
         #[cfg(feature = "nvme-registre-lab")]
         epreuve.verifier(domain, "actif", crate::memory::PAGE)?;
+        #[cfg(feature = "nvme-titulaire-lab")]
+        controle.verifier(domain, (pid, epoque), "actif")?;
     }
     let mut b = Broker::new(controller, mode);
     hal::log(format_args!(
@@ -750,6 +1109,8 @@ fn exercise(
         tracer_voisin("avant_fin", domain, origine, pid, &resources);
         #[cfg(feature = "nvme-registre-lab")]
         epreuve.verifier(domain, "avant_fin", 2 * crate::memory::PAGE)?;
+        #[cfg(feature = "nvme-titulaire-lab")]
+        controle.verifier(domain, (pid, epoque), "avant_fin")?;
     }
     if let Err(reason) = resultat {
         // Plus aucune admission utilisateur ne sera examinée. Seules les
@@ -973,6 +1334,12 @@ fn exercise(
 }
 
 pub(crate) fn run(mode: u64, admission: Admission) -> bool {
+    #[cfg(feature = "nvme-titulaire-lab")]
+    let (mode, pertes) = if mode == coexistence::PERTES {
+        (wire::NORMAL, true)
+    } else {
+        (mode, false)
+    };
     if set_affinity(1).is_err() {
         return false;
     }
@@ -1019,9 +1386,20 @@ pub(crate) fn run(mode: u64, admission: Admission) -> bool {
     let service_pages = crate::memory::pinned_dma_frames();
     #[cfg(feature = "nvme-vues-lab")]
     let mut precedent = None;
+    #[cfg(feature = "nvme-titulaire-lab")]
+    let mut generation = None;
     #[cfg(feature = "nvme-vues-lab")]
     let mut session = |domain: &mut Domain, origine: &Origine, mode| {
-        session(domain, origine, mode, &mut precedent)
+        session(
+            domain,
+            origine,
+            mode,
+            &mut precedent,
+            #[cfg(feature = "nvme-titulaire-lab")]
+            pertes,
+            #[cfg(feature = "nvme-titulaire-lab")]
+            &mut generation,
+        )
     };
     let result = (|| {
         if mode == profile::REUSE {

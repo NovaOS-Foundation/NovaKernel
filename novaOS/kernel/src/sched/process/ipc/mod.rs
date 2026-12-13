@@ -452,66 +452,138 @@ pub(super) mod depot_prive {
     }
 
     #[cfg(all(
-        feature = "ethernet-oem-froid-ram",
+        any(feature = "ethernet-oem-froid-ram", feature = "nvme-titulaire-lab"),
         target_os = "none",
         target_arch = "x86_64"
     ))]
     pub(in crate::sched::process) use froid::{controler_froid, titre_froid};
+    #[cfg(all(feature = "nvme-titulaire-lab", target_os = "none", target_arch = "x86_64"))]
+    pub(in crate::sched::process) use froid::generation_froide;
 
     #[cfg(all(
-        feature = "ethernet-oem-froid-ram",
+        any(feature = "ethernet-oem-froid-ram", feature = "nvme-titulaire-lab"),
         target_os = "none",
         target_arch = "x86_64"
     ))]
     mod froid {
         use super::*;
+        #[cfg(feature = "ethernet-oem-froid-ram")]
         use crate::hardware::physical_dma::remise_froide::TitreTardif;
+
+        // Le profil NVMe n'importe ni la remise OEM ni son fournisseur.
+        // Le constat vient exclusivement de lire. Les clés restent privées.
+        #[cfg(not(feature = "ethernet-oem-froid-ram"))]
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub(in crate::sched::process) struct TitreTardif {
+            pub titulaire: u64,
+            pub incarnation: u64,
+            pub canal: u64,
+            pub noeud: u64,
+            pub endpoint: u64,
+            _table: (),
+        }
 
         // Une désignation de contrôle, jamais un bail. L'emprunt du Child
         // empêche la collecte du PID avant le dernier examen sous Core.
         pub(in crate::sched::process) struct TemoinFroid<'a> {
             enfant: &'a Child,
             titre: TitreTardif,
+            #[cfg(feature = "nvme-titulaire-lab")]
+            voisin: (&'a Child, TitreTardif),
         }
 
         impl TemoinFroid<'_> {
             pub(in crate::sched::process) fn titre(&self) -> TitreTardif {
                 self.titre
             }
+
+            #[cfg(feature = "nvme-titulaire-lab")]
+            pub(in crate::sched::process) fn titre_nvme(&self) -> TitreTardif {
+                self.voisin.1
+            }
         }
 
-        fn lire(s: &Core, pid: Pid, canal: u64, incarnation: u64) -> Option<TitreTardif> {
+        fn racine(s: &Core, pid: Pid, canal: u64) -> Option<Node> {
             let p = s.processes.slots.get(pid.slot)?.as_ref()?;
-            if p.pid != pid
-                || p.outcome.is_some()
-                || p.space.is_none()
-                || s.ipc.oem.is_some()
-                || s.ipc.epingle_oem.is_some()
-                || s.ipc.livraison_oem.is_some()
-                || incarnation == 0
-            {
+            if p.pid != pid || p.outcome.is_some() || p.space.is_none() || s.ipc.oem.is_some() {
+                return None;
+            }
+            #[cfg(feature = "ethernet-oem-ram")]
+            if s.ipc.epingle_oem.is_some() || s.ipc.livraison_oem.is_some() {
                 return None;
             }
             // titre_prive vérifie la racine, son propriétaire et le seul droit SEND.
             // Le même verrou protège la lecture de la génération de l'endpoint.
             let titre = s.ipc.titre_prive(pid, canal)?;
             let n = s.ipc.lookup(pid, canal, SEND).ok()?;
-            (n.id == titre.noeud && n.endpoint.0 != 0).then_some(TitreTardif {
+            (n.id == titre.noeud && n.endpoint.0 != 0).then_some(n)
+        }
+
+        // Domain::reference réserve les huit bits faibles à Reference::slot.
+        #[cfg(feature = "nvme-titulaire-lab")]
+        fn generation(noeud: u64) -> Option<u64> {
+            let compteur = noeud >> 8;
+            (compteur != 0).then_some(compteur)
+        }
+
+        #[cfg(feature = "nvme-titulaire-lab")]
+        pub(in crate::sched::process) fn generation_froide(
+            enfant: &Child,
+            canal: u64,
+        ) -> Option<u64> {
+            with(|s| generation(racine(s, enfant.0, canal)?.id.0))
+        }
+
+        fn lire(s: &Core, pid: Pid, canal: u64, incarnation: u64) -> Option<TitreTardif> {
+            if incarnation == 0 {
+                return None;
+            }
+            let n = racine(s, pid, canal)?;
+            Some(TitreTardif {
                 titulaire: pid.number,
                 incarnation,
                 canal,
                 noeud: n.id.0,
                 endpoint: n.endpoint.0,
+                #[cfg(not(feature = "ethernet-oem-froid-ram"))]
+                _table: (),
             })
         }
 
-        pub(in crate::sched::process) fn titre_froid(
-            enfant: &Child,
+        pub(in crate::sched::process) fn titre_froid<'a>(
+            enfant: &'a Child,
             canal: u64,
             incarnation: u64,
-        ) -> Option<TemoinFroid<'_>> {
-            let titre = with(|s| lire(s, enfant.0, canal, incarnation))?;
-            Some(TemoinFroid { enfant, titre })
+            #[cfg(feature = "nvme-titulaire-lab")] pilote_nvme: &'a Child,
+            #[cfg(feature = "nvme-titulaire-lab")] canal_nvme: u64,
+            #[cfg(feature = "nvme-titulaire-lab")] epoque_nvme: u64,
+        ) -> Option<TemoinFroid<'a>> {
+            with(|s| {
+                let titre = lire(s, enfant.0, canal, incarnation)?;
+                #[cfg(feature = "nvme-titulaire-lab")]
+                let voisin = {
+                    // Seul le NVMe apporte une époque de domaine. Le second
+                    // Child est identifié par la génération de sa racine SEND.
+                    if generation(titre.noeud)? != incarnation {
+                        return None;
+                    }
+                    let nvme = lire(s, pilote_nvme.0, canal_nvme, epoque_nvme)?;
+                    if nvme.titulaire == titre.titulaire
+                        || nvme.canal == titre.canal
+                        || nvme.noeud == titre.noeud
+                        || nvme.endpoint == titre.endpoint
+                    {
+                        return None;
+                    }
+                    (pilote_nvme, nvme)
+                };
+                Some(TemoinFroid {
+                    enfant,
+                    titre,
+                    #[cfg(feature = "nvme-titulaire-lab")]
+                    voisin,
+                })
+            })
         }
 
         // Le superviseur appelle hors verrous. Sous Core, garde ne consulte
@@ -525,8 +597,14 @@ pub(super) mod depot_prive {
         ) -> bool {
             let t = temoin.titre;
             let meme_titre = |s: &Core| {
-                enfant.0 == temoin.enfant.0
-                    && lire(s, enfant.0, t.canal, t.incarnation) == Some(t)
+                let courant = enfant.0 == temoin.enfant.0
+                    && lire(s, enfant.0, t.canal, t.incarnation) == Some(t);
+                #[cfg(feature = "nvme-titulaire-lab")]
+                let courant = {
+                    let (pilote, nvme) = temoin.voisin;
+                    lire(s, pilote.0, nvme.canal, nvme.incarnation) == Some(nvme) && courant
+                };
+                courant
             };
             // Même sans titre valide, le superviseur consomme sa pièce une fois.
             // La décision sous Core suit la libération d'UNITES par verifier.
@@ -1642,6 +1720,20 @@ impl Service {
             s.ipc.collect();
         });
     }
+}
+
+// Une seule racine SEND dans la table neuve. La désignation d'amorçage
+// disparaît avec cette racine, sans page IPC ou canal de commande en plus.
+#[cfg(feature = "nvme-titulaire-lab")]
+pub(super) fn canal_titulaire(pid: Pid) -> Res<u64> {
+    with(|s| {
+        if s.ipc.caps(pid).is_some() {
+            return Err(BAD_ARGUMENT);
+        }
+        let cle = s.ipc.lab_sender(pid)?;
+        s.ipc.locals.get_mut(pid.slot).bootstrap = cle;
+        Ok(cle)
+    })
 }
 
 pub(super) fn retire_unpublished(child: Child) {
