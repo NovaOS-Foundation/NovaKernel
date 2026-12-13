@@ -1163,6 +1163,33 @@ pub mod partage {
         }
     }
 
+    /// Rapprochement ciblé du BAR0 d'une fonction terminale déjà identifiée.
+    /// Les six mots PCI sont exigés, y compris le mot haut d'un BAR 64 bits.
+    /// Une autre base mémoire nécessiterait une autre affectation. Cette vue
+    /// ne prouve ni l'inventaire du bus ni les titres des pages du stockage.
+    #[cfg(target_os = "macos")]
+    pub fn verifier_affectation_nvme(
+        adresse: Adresse,
+        bar: Plage,
+        largeur: u8,
+        registres: RegistresBar<'_>,
+        affectation: AffectationBar,
+        zones: &[Fenetre],
+    ) -> bool {
+        let Ok(exclusions) = Exclusions::verifier(zones, largeur, bar) else {
+            return false;
+        };
+        exclusions
+            .rapprocher_barres(
+                core::iter::once((adresse, 6)),
+                &[registres],
+                &[affectation],
+                adresse,
+                bar,
+            )
+            .is_ok()
+    }
+
     impl Exclusions<'_> {
         /// Vérifier les deux inventaires sous la même garde. L'ordre des fonctions
         /// est celui de l'inventaire déjà unique. Les attributions mémoire sont
@@ -1170,6 +1197,28 @@ pub mod partage {
         pub fn confronter(
             &self,
             fonctions: &[Fonction],
+            registres: &[RegistresBar<'_>],
+            barres: &[AffectationBar],
+            cible: Adresse,
+            bar0: Plage,
+        ) -> Resultat<()> {
+            self.rapprocher_barres(
+                fonctions
+                    .iter()
+                    .map(|f| (f.adresse, if f.pont.is_some() { 2 } else { 6 })),
+                registres,
+                barres,
+                cible,
+                bar0,
+            )
+        }
+
+        // L'appelant fixe le nombre de mots de chaque fonction attendue
+        // indépendamment des mots reçus. Couvrir chaque affectation et
+        // retrouver le BAR physique d'indice zéro de la fonction cible.
+        fn rapprocher_barres(
+            &self,
+            fonctions: impl ExactSizeIterator<Item = (Adresse, usize)>,
             registres: &[RegistresBar<'_>],
             barres: &[AffectationBar],
             cible: Adresse,
@@ -1197,8 +1246,8 @@ pub mod partage {
             }
             let mut trouve = false;
             let mut n = 0usize;
-            for (f, r) in fonctions.iter().zip(registres) {
-                if r.adresse != f.adresse || r.mots.len() != if f.pont.is_some() { 2 } else { 6 } {
+            for ((adresse, mots), r) in fonctions.zip(registres) {
+                if r.adresse != adresse || r.mots.len() != mots {
                     return Err(Refus::Portee);
                 }
                 for (i, base) in r.bases()?.into_iter().enumerate() {
@@ -1207,13 +1256,13 @@ pub mod partage {
                         .binary_search_by_key(&a, |x| x.pci.debut)
                         .map_err(|_| Refus::Couverture)?;
                     let x = barres[j];
-                    if x.adresse != f.adresse {
+                    if x.adresse != adresse {
                         return Err(Refus::Permission);
                     }
                     if r.mots[i] & 6 == 0 && a + (x.pci.octets - 1) > u64::from(u32::MAX) {
                         return Err(Refus::Plage);
                     }
-                    if f.adresse == cible && i == 0 {
+                    if adresse == cible && i == 0 {
                         if trouve || x.pci != bar0 {
                             return Err(Refus::Ambigu);
                         }

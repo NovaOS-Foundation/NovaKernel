@@ -719,7 +719,8 @@ mod controle_froid {
                 remise_plateforme::{
                     Liaison, Vue,
                     partage::{
-                        Chronique, Evenement, Mesure,
+                        AffectationBar, Chronique, Evenement, Fenetre, Mesure, RegistresBar,
+                        verifier_affectation_nvme,
                         voisin::{CouvertureBar, Detention, Ressources, TitreBar, couverture_bar},
                     },
                 },
@@ -744,6 +745,19 @@ mod controle_froid {
                 fn observer(&self) -> Option<Detention<'_>>;
             }
 
+            // Le gestionnaire fournit son propre relevé de la fonction et
+            // de ses ressources. L'emprunt ne complète aucun de ces champs
+            // à partir du BAR annoncé, des titres ou du préfixe CPU.
+            #[derive(Clone, Copy)]
+            pub(crate) struct PreuveBar<'a> {
+                pub mots: [u32; 6],
+                pub fonction: Adresse,
+                pub affectation: AffectationBar,
+                pub zones: &'a [Fenetre],
+                pub bail: (u64, u64),
+                pub origine: ([u8; 32], [u8; 32]),
+            }
+
             // Les deux sources de la projection suivent la même règle de
             // complétude. L'époque du bail local n'est pas, à elle seule,
             // l'attribution des pages de la fonction.
@@ -757,6 +771,7 @@ mod controle_froid {
                 pub mapping: novaos_vtd_multi::Plage,
                 pub route: Option<(u16, u8, u32)>,
                 pub titres: Option<&'a [TitreBar]>,
+                pub preuve_bar: Option<PreuveBar<'a>>,
                 pub origine: Option<([u8; 32], [u8; 32])>,
             }
 
@@ -764,8 +779,11 @@ mod controle_froid {
             pub(crate) enum MotifAttribution {
                 Domaine,
                 Titres(CouvertureBar),
-                Route,
+                SansAffectation,
                 Origine,
+                Periode,
+                Affectation,
+                Route,
             }
 
             impl<'a> Attribution<'a> {
@@ -794,9 +812,33 @@ mod controle_froid {
                         (Some(titres), CouvertureBar::Complete) => titres,
                         (_, motif) => return Err(MotifAttribution::Titres(motif)),
                     };
+                    let preuve = self
+                        .preuve_bar
+                        .as_ref()
+                        .ok_or(MotifAttribution::SansAffectation)?;
+                    let (boot, producteur) = self
+                        .origine
+                        .filter(|(b, p)| *b != [0; 32] && *p != [0; 32])
+                        .ok_or(MotifAttribution::Origine)?;
+                    if preuve.bail != self.bail || preuve.origine != (boot, producteur) {
+                        return Err(MotifAttribution::Periode);
+                    }
+                    let registres = RegistresBar {
+                        adresse: preuve.fonction,
+                        mots: &preuve.mots,
+                    };
+                    if !verifier_affectation_nvme(
+                        self.adresse,
+                        self.bar,
+                        largeur,
+                        registres,
+                        preuve.affectation,
+                        preuve.zones,
+                    ) {
+                        return Err(MotifAttribution::Affectation);
+                    }
                     let (index, vecteur, destination) =
                         self.route.ok_or(MotifAttribution::Route)?;
-                    let (boot, producteur) = self.origine.ok_or(MotifAttribution::Origine)?;
                     Ok(Detention {
                         ressources: Ressources {
                             adresse: self.adresse,
@@ -843,9 +885,10 @@ mod controle_froid {
                             octets: vue.mapping().1,
                         },
                         route: vue.route(),
-                        // Ni délégation page par page ni source de la période
-                        // dans le moteur. Aucun appoint du registre réseau.
+                        // Le moteur connaît le BAR d'admission, sans relevé
+                        // indépendant du gestionnaire, titres ni origine.
                         titres: None,
+                        preuve_bar: None,
                         origine: None,
                     })
                 }
