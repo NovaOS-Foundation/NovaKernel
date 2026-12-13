@@ -519,6 +519,135 @@ pub mod partage {
             pub destination: u32,
             pub generation: u64,
         }
+        impl Ressources {
+            // Le partage décrit le consommateur même avant qu'un bail réseau
+            // existe. Cette comparaison ne prouve ni garde ni droit d'accès.
+            fn decrit(self, inv: &Inventaire<'_>, vue: Vue<'_>, classe: u32) -> bool {
+                self.adresse.segment == vue.lien.segment
+                    && self.unite == vue.lien.unite
+                    && self.generation != 0
+                    && self.destination != u32::MAX
+                    && inv.classe(self.adresse) == Ok(classe)
+                    && inv.unite(self.adresse) == Ok(self.unite)
+                    && vue
+                        .consommateurs
+                        .iter()
+                        .any(|a| a.sid == self.adresse.rid && a.domaine == self.did)
+            }
+        }
+
+        /// Emprunt de titres MMIO sous la garde du stockage. Un titre peut
+        /// couvrir plusieurs pages contiguës du même détenteur. Les plages
+        /// sont en coordonnées PCI, sans translation CPU dans ce profil.
+        #[cfg(target_os = "macos")]
+        #[derive(Clone, Copy)]
+        pub struct TitreBar {
+            pub adresse: Adresse,
+            pub did: u16,
+            pub plage: Plage,
+            pub proprietaire: u64,
+            pub generation: u64,
+        }
+
+        /// Projection privée hôte. Le superviseur fournit l'affectation PCI
+        /// intégrale et, séparément, le préfixe mappé depuis la même base.
+        /// Ni une longueur de mapping ni la liste des titres ne donnent à
+        /// elles seules la taille du BAR. L'exhaustivité des titres ordonnés,
+        /// leur provenance et leur maintien restent à la charge du fournisseur.
+        #[cfg(target_os = "macos")]
+        pub struct Detention<'a> {
+            pub ressources: Ressources,
+            pub proprietaire: u64,
+            pub largeur: u8,
+            pub titres: &'a [TitreBar],
+            pub producteur: [u8; 32],
+            pub boot: [u8; 32],
+            pub mapping: Plage,
+        }
+
+        #[cfg(target_os = "macos")]
+        impl Detention<'_> {
+            /// Veto descriptif NVMe seul. L'appelant confronte le producteur
+            /// et la période aux pièces indépendantes de la garde en cours.
+            pub fn confronter(
+                &self,
+                inv: &Inventaire<'_>,
+                vue: Vue<'_>,
+                attendu: Ressources,
+                proprietaire: u64,
+            ) -> bool {
+                let r = self.ressources;
+                let bar = r.bar;
+                if self.boot == [0; 32]
+                    || self.boot != vue.lien.boot
+                    || self.producteur == [0; 32]
+                    || proprietaire == 0
+                    || self.proprietaire != proprietaire
+                    || self.largeur != inv.bits
+                    || r != attendu
+                    || r.adresse.rid == vue.lien.cible
+                    || r.did == 0
+                    || !(32..255).contains(&r.vecteur)
+                    || !r.decrit(inv, vue, 0x010802)
+                    || !bar.octets.is_power_of_two()
+                    || bar.debut % bar.octets != 0
+                    || self.mapping.debut != bar.debut
+                {
+                    return false;
+                }
+                let Ok(dernier) = fin(bar, self.largeur) else {
+                    return false;
+                };
+                // La fenêtre utilisée peut être plus courte que le BAR.
+                // L'exclusion porte en revanche sur toute l'affectation PCI.
+                let pages = inv
+                    .unites
+                    .iter()
+                    .copied()
+                    .chain((vue.lien.rtaddr != 0).then_some(vue.lien.rtaddr));
+                let mut exclues = pages
+                    .map(|debut| Plage {
+                        debut,
+                        octets: 4096,
+                    })
+                    .chain(inv.reservations.iter().map(|(_, p)| *p));
+                if !fin(self.mapping, self.largeur).is_ok_and(|f| f <= dernier)
+                    || exclues.any(|p| croise(p, bar, self.largeur) != Ok(false))
+                {
+                    return false;
+                }
+
+                // Bornes inclusives comme Exclusions. Ne pas former la borne
+                // exclusive au-delà de u64::MAX. Une affectation adjacente
+                // est permise, aucune superposition même sur une seule page.
+                let mut precedent = None;
+                let mut couvert: Option<u64> = None;
+                for t in self.titres {
+                    let p = t.plage;
+                    let Ok(borne) = fin(p, self.largeur) else {
+                        return false;
+                    };
+                    if precedent.is_some_and(|x| x >= p.debut) {
+                        return false;
+                    }
+                    precedent = Some(borne);
+                    if borne < bar.debut || p.debut > dernier {
+                        continue;
+                    }
+                    if t.adresse != r.adresse
+                        || t.did != r.did
+                        || t.proprietaire != proprietaire
+                        || t.generation != r.generation
+                        || borne > dernier
+                        || Some(p.debut) != couvert.map_or(Some(bar.debut), |x| x.checked_add(1))
+                    {
+                        return false;
+                    }
+                    couvert = Some(borne);
+                }
+                couvert == Some(dernier)
+            }
+        }
         #[derive(Clone, Copy)]
         pub struct Reference<'a> {
             pub bail: Bail,
@@ -593,22 +722,12 @@ pub mod partage {
                 b: Bail,
             ) -> Option<()> {
                 let r = self.reference.ressources;
-                let l = p.vue.lien;
                 let c = self.reference.commande.classe()?;
                 (self.reference.bail == b
                     && self.reference.producteur != [0; 32]
                     && r.adresse != b.source
-                    && r.adresse.segment == l.segment
-                    && r.unite == l.unite
-                    && r.generation != 0
                     && r.did != b.did
-                    && r.destination != u32::MAX
-                    && inv.classe(r.adresse).ok()? == c
-                    && inv.unite(r.adresse).ok()? == r.unite
-                    && p.vue
-                        .consommateurs
-                        .iter()
-                        .any(|a| a.sid == r.adresse.rid && a.domaine == r.did)
+                    && r.decrit(inv, p.vue, c)
                     && p.barres
                         .iter()
                         .any(|a| a.adresse == r.adresse && a.pci == r.bar)

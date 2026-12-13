@@ -718,7 +718,10 @@ mod controle_froid {
                 Adresse, Inventaire, Perimetre, ProfilUnite,
                 remise_plateforme::{
                     Liaison, Vue,
-                    partage::{Chronique, Evenement, Mesure, voisin::Ressources},
+                    partage::{
+                        Chronique, Evenement, Mesure,
+                        voisin::{Detention, Ressources},
+                    },
                 },
             };
 
@@ -733,11 +736,24 @@ mod controle_froid {
                 pub ancienne: Option<u64>,
             }
 
+            // Emprunt de la détention déjà acquise par le stockage, sans
+            // installation ni accès au contrôleur. Aucune implémentation PC.
+            // Le registre UNITES seul ne connaît ni la longueur PCI du BAR
+            // ni les titres de ses pages. Une vue partielle reste absente.
+            pub(crate) trait Superviseur {
+                fn observer(&self) -> Option<Detention<'_>>;
+            }
+
             // Une lecture ponctuelle de l'identité du voisin ne prouve rien
             // sur le maintien de ses ressources. L'observateur du stockage
             // répond sur tout [0, maintenant), y compris les incidents passés.
             pub(crate) struct Nvme {
                 pub epoque: Epoque,
+                // Identité couverte par la mesure, distincte du producteur
+                // de cette mesure, du RID et du futur titulaire réseau.
+                pub proprietaire: u64,
+                // Le mapping détenu peut rester plus court que le BAR PCI.
+                pub longueur_mappee: u64,
                 pub stockage: [u8; 32],
                 pub voisin: Ressources,
                 pub mesure: Mesure,
@@ -765,17 +781,17 @@ mod controle_froid {
             impl Entree<'_> {
                 fn verifier(
                     &self,
-                    releve: &Releve<'_>,
+                    inventaire: &Inventaire<'_>,
+                    cible: Adresse,
                     source: &Source<'_>,
                     periode: &Periode,
                     d: impl FnMut(usize) -> u32,
                     q: impl FnMut(usize) -> u64,
                 ) -> Controle<()> {
                     let l = source.vue.lien;
-                    let (unite, largeur, _) =
-                        Inventaire::decouvrir_groupes(&[releve.dmar], releve.fonctions)
-                            .and_then(|i| i.groupe_dma(releve.cible, self.x2apic))
-                            .map_err(|_| "groupe d'entree inconnu")?;
+                    let (unite, largeur, _) = inventaire
+                        .groupe_dma(cible, self.x2apic)
+                        .map_err(|_| "groupe d'entree inconnu")?;
                     if unite != l.unite
                         || unite != self.unite
                         || largeur != self.largeur
@@ -929,6 +945,11 @@ mod controle_froid {
             struct PeriodeSuivie<'a> {
                 periode: &'a Periode,
                 origine: &'a Source<'a>,
+                inventaire: Inventaire<'a>,
+                courant: &'a Source<'a>,
+                superviseur: &'a dyn Superviseur,
+                proprietaire: u64,
+                longueur_mappee: u64,
                 journal: &'a mut Chronique,
                 maintenant: u64,
                 preuves: [[u8; 32]; 5],
@@ -970,6 +991,26 @@ mod controle_froid {
                     if !self.origine.continuite(self.origine.voisin.adresse, &c) {
                         return Err("continuite NVMe inconnue ou discordante");
                     }
+                    // À chaque borne, hors UNITES, confronter le constat
+                    // cumulatif à un nouvel emprunt du même superviseur.
+                    // Le périmètre initial reste la référence du suivi, son
+                    // équivalence après transition est vérifiée par proteger.
+                    let d = self.superviseur.observer().ok_or("reference NVMe absente")?;
+                    self.periode.verifier()?;
+                    if n.proprietaire != self.proprietaire
+                        || n.longueur_mappee != self.longueur_mappee
+                        || d.mapping.octets != self.longueur_mappee
+                        || d.producteur != self.origine.stockage
+                        || d.largeur != self.profil.1
+                        || !d.confronter(
+                            &self.inventaire,
+                            self.courant.vue,
+                            self.origine.voisin,
+                            self.proprietaire,
+                        )
+                    {
+                        return Err("detention NVMe discordante");
+                    }
                     Ok(c)
                 }
 
@@ -1006,7 +1047,7 @@ mod controle_froid {
             impl<'a> Avant<'a> {
                 pub(crate) fn verifier(
                     prise: Prise<'a>,
-                    releve: &Releve<'_>,
+                    releve: &Releve<'a>,
                     source: Option<&'a Source<'a>>,
                     attendu: Option<&'a Perimetre>,
                     entree: &Entree<'_>,
@@ -1015,6 +1056,7 @@ mod controle_froid {
                     journal: &'a mut Chronique,
                     maintenant: u64,
                     nvme: Option<Nvme>,
+                    superviseur: Option<&'a dyn Superviseur>,
                 ) -> Controle<Self> {
                     let periode = prise.0.periode;
                     periode.verifier()?;
@@ -1036,16 +1078,25 @@ mod controle_froid {
                     {
                         return Err("origine hors perimetre partage");
                     }
+                    let n = nvme.ok_or("continuite NVMe inconnue ou discordante")?;
+                    let inventaire = Inventaire::decouvrir_groupes(&[releve.dmar], releve.fonctions)
+                        .map_err(|_| "groupe d'entree inconnu")?;
                     let mut suivi = PeriodeSuivie {
                         periode,
                         origine,
+                        inventaire,
+                        courant: origine,
+                        superviseur: superviseur.ok_or("reference NVMe absente")?,
+                        proprietaire: n.proprietaire,
+                        longueur_mappee: n.longueur_mappee,
                         journal,
                         maintenant,
                         preuves: [[0; 32]; 5],
                         profil: (entree.profil, entree.largeur, entree.x2apic),
                     };
-                    suivi.couvrir(nvme)?;
-                    entree.verifier(releve, origine, periode, d, q)?;
+                    suivi.couvrir(Some(n))?;
+                    origine.verifier_barres(o.enfant.bar)?;
+                    entree.verifier(&suivi.inventaire, releve.cible, origine, periode, d, q)?;
                     Ok(Self {
                         prise,
                         attendu,
@@ -1091,6 +1142,9 @@ mod controle_froid {
                         return Err("recouvrement absent ou discordant");
                     }
                     self.suivi.retenir(r.mesure.piece)?;
+                    // Contrôler aussi les conflits de la racine qui prend le
+                    // relais, sans réécrire le lien du journal d'origine.
+                    self.suivi.courant = apres;
                     let c = self.suivi.avancer(lien, suite)?;
                     let passage = Passage {
                         initial: r.avant,
@@ -1150,6 +1204,10 @@ mod controle_froid {
             }
 
             impl Suivi<'_> {
+                pub(crate) fn proprietaire(&self) -> u64 {
+                    self.suivi.proprietaire
+                }
+
                 pub(crate) fn profil(&self) -> (ProfilUnite, u8, bool) {
                     self.suivi.profil
                 }
@@ -1165,6 +1223,7 @@ mod controle_froid {
                         return Err("rapprochement deja consomme");
                     };
                     if did != self.did
+                        || token.owner == self.suivi.proprietaire
                         || token.group.group
                             != (u32::from(self.lien.segment) << 16 | u32::from(self.lien.cible))
                     {
@@ -1735,6 +1794,15 @@ mod controle_froid {
             }
 
             impl Source<'_> {
+                pub(super) fn verifier_barres(&self, (debut, octets): (u64, u64)) -> Controle<()> {
+                    let v = self.voisin.bar;
+                    derniere_adresse(debut, octets)
+                        .zip(derniere_adresse(v.debut, v.octets))
+                        .is_some_and(|(fin, fin_v)| fin < v.debut || fin_v < debut)
+                        .then_some(())
+                        .ok_or("barres du partage incompatibles")
+                }
+
                 fn couvre(&self, f: &Fonction, nvme: Adresse) -> bool {
                     let sid = f.adresse.rid;
                     let v = self.vue;
@@ -2021,14 +2089,9 @@ mod controle_froid {
                     // Seuls le périmètre et le chevauchement sont vérifiés
                     // ici. Les détenteurs et attributs de chaque page restent
                     // à établir par la délégation sous gel.
-                    let (debut, octets) = o.enfant.bar;
-                    let v = source.ok_or("source de perimetre absente")?.voisin.bar;
-                    let disjoints = derniere_adresse(debut, octets)
-                        .zip(derniere_adresse(v.debut, v.octets))
-                        .is_some_and(|(fin, fin_v)| fin < v.debut || fin_v < debut);
-                    if !disjoints {
-                        return Err("barres du partage incompatibles");
-                    }
+                    source
+                        .ok_or("source de perimetre absente")?
+                        .verifier_barres(o.enfant.bar)?;
                     self.0.periode.verifier()?;
                     Ok(Confronte(self.0))
                 }
