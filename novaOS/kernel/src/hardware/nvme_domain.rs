@@ -39,6 +39,14 @@ struct Bar {
     identity: (u16, u16, u32, u32),
     mapped: usize,
     command: u16,
+    #[cfg(feature = "nvme-registre-lab")]
+    cle: Option<lab::CleAdmission>,
+    #[cfg(feature = "nvme-registre-lab")]
+    alias: EtatAlias,
+    #[cfg(feature = "nvme-registre-lab")]
+    poses: [Option<(u64, u64)>; 2],
+    #[cfg(feature = "nvme-registre-lab")]
+    retrait_incertain: bool,
 }
 impl Bar {
     fn va(i: usize) -> u64 {
@@ -59,6 +67,7 @@ impl Bar {
             && cfg(0x10,4) == (self.physical as u32 | 4)
             && cfg(0x14,4) == (self.physical >> 32) as u32
     }
+    #[cfg(not(feature = "nvme-registre-lab"))]
     fn map(&mut self) -> Result<()> {
         for i in 0..2 {
             memory::map_io(self.physical + i * memory::PAGE, Self::va(i as usize))
@@ -67,6 +76,7 @@ impl Bar {
         }
         Ok(())
     }
+    #[cfg(not(feature = "nvme-registre-lab"))]
     fn unmap(&mut self) -> Result<()> {
         while self.mapped != 0 {
             let i = self.mapped - 1;
@@ -76,6 +86,31 @@ impl Bar {
         }
         Ok(())
     }
+    #[cfg(feature = "nvme-registre-lab")]
+    fn map(&mut self, registre: &mut lab::Registre, phase: PhaseAlias) -> Result<()> {
+        // La variante exclusive refuse aussi une feuille identique préexistante.
+        self.mapper_avec(registre, phase, |pa, va| {
+            memory::map_io_nvme_exclusif(pa, va).is_ok()
+        })
+        .map_err(|_| Error::Memory)
+    }
+
+    #[cfg(feature = "nvme-registre-lab")]
+    fn unmap(
+        &mut self,
+        registre: &mut lab::Registre,
+        phase: PhaseAlias,
+        abandon: bool,
+    ) -> Result<()> {
+        let retirer = |pa, va| memory::unmap_lab_io(pa, va).is_ok();
+        if abandon {
+            self.abandonner_avec(registre, phase, retirer)
+        } else {
+            self.retirer_avec(registre, phase, retirer)
+        }
+        .map_err(|_| Error::Quarantine)
+    }
+
     fn prepared_queues(&self, memory: &Memory) -> bool {
         if self.mapped != 2 {
             return false;
@@ -234,7 +269,7 @@ pub(crate) fn discover() -> Option<Admission> {
     // Domain, conserver cet inventaire unique jusqu'à l'arrêt du banc.
     // DISCOVERED interdit définitivement une seconde acquisition.
     #[cfg(feature = "nvme-registre-lab")]
-    let registre = ManuallyDrop::new(registre);
+    let mut registre = ManuallyDrop::new(registre);
     let physical = bar.physical;
     let drhd = vtd::q35_drhd(lab::Q35_LAB_SLOT)?;
     if drhd.sid() != SID || !memory::firmware::unlisted_extent(physical, bar.extent) {
@@ -255,14 +290,22 @@ pub(crate) fn discover() -> Option<Admission> {
         return None;
     }
     // Si le BAR ou le domaine est incertain, aucune autre adoption dans ce boot.
-    let ok = bar.map().is_ok() && bar.virgin() && bar.snapshot(old);
-    if !ok {
-        let _ = bar.unmap();
+    #[cfg(not(feature = "nvme-registre-lab"))]
+    let pose = bar.map();
+    #[cfg(feature = "nvme-registre-lab")]
+    let pose = bar.map(&mut registre, PhaseAlias::Admission);
+    #[cfg(not(feature = "nvme-registre-lab"))]
+    let retrait = |bar: &mut Bar, _| bar.unmap();
+    #[cfg(feature = "nvme-registre-lab")]
+    let mut retrait =
+        |bar: &mut Bar, abandon| bar.unmap(&mut registre, PhaseAlias::Admission, abandon);
+    if pose.is_err() || !bar.virgin() || !bar.snapshot(old) {
+        let _ = retrait(&mut bar, true);
         return None;
     }
     write_command(bar.command);
     if !bar.fenced() || !vtd::quiesce_peers(&functions, lab::Q35_LAB_SLOT) {
-        let _ = bar.unmap();
+        let _ = retrait(&mut bar, true);
         return None;
     }
     log(format_args!(
@@ -270,7 +313,7 @@ pub(crate) fn discover() -> Option<Admission> {
     ));
     // L'admission ne possède aucun alias MMIO. Un refus du gestionnaire Ring 3
     // avant la création du domaine peut la laisser tomber sans ressource à rendre.
-    bar.unmap().ok()?;
+    retrait(&mut bar, false).ok()?;
     let scenario = crate::boot::scenario();
     Some(Admission {
         bar,
@@ -348,10 +391,11 @@ impl Bar {
     fn admettre_registre(
         functions: &[(pci::Address, pci::Function)],
     ) -> Option<(Self, u16, lab::Registre)> {
-        let (registre, physical, old) = lab::Registre::admettre_nvme(functions)
+        let (mut registre, physical, old) = lab::Registre::admettre_nvme(functions)
             .map_err(|e| log(format_args!("NVME admission PCI refusee {e:?}")))
             .ok()?;
-        let (bar, old) = Self::decrire(functions, physical, old)?;
+        let (mut bar, old) = Self::decrire(functions, physical, old)?;
+        bar.cle = Some(registre.cle_admission(Self::va(0)).ok()?);
         Some((bar, old, registre))
     }
 
@@ -372,11 +416,202 @@ impl Bar {
                 identity: (a.segment, rid, id, class),
                 mapped: 0,
                 command: (old & !4) | 0x400,
+                #[cfg(feature = "nvme-registre-lab")]
+                cle: None,
+                #[cfg(feature = "nvme-registre-lab")]
+                alias: EtatAlias::Attente(PhaseAlias::Admission),
+                #[cfg(feature = "nvme-registre-lab")]
+                poses: [None; 2],
+                #[cfg(feature = "nvme-registre-lab")]
+                retrait_incertain: false,
             },
             old,
         ))
     }
 }
+
+// Debut alias NVMe.
+#[cfg(feature = "nvme-registre-lab")]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum PhaseAlias {
+    Admission,
+    Domaine,
+}
+
+#[cfg(feature = "nvme-registre-lab")]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum EtatAlias {
+    Attente(PhaseAlias),
+    Pose(PhaseAlias),
+    Repli(PhaseAlias),
+    Ferme,
+    Retenu,
+}
+
+#[cfg(feature = "nvme-registre-lab")]
+impl Bar {
+    fn incertain(&self) -> bool {
+        self.retrait_incertain
+    }
+
+    // Deux pages du profil (registres et doorbells). La table MSI-X et
+    // son PBA restent hors de ce préfixe et dans la réservation PCI.
+    fn pages_alias(&self) -> Option<[(u64, u64); 2]> {
+        Some([
+            (self.physical, Self::va(0)),
+            (self.physical.checked_add(memory::PAGE)?, Self::va(1)),
+        ])
+    }
+
+    fn concorde_alias(&self, pages: &[(u64, u64); 2]) -> bool {
+        !self.incertain()
+            && self.mapped <= pages.len()
+            && self
+                .poses
+                .iter()
+                .enumerate()
+                .all(|(i, recu)| *recu == (i < self.mapped).then_some(pages[i]))
+    }
+
+    fn alias_domaine(&self, registre: &lab::Registre) -> bool {
+        self.alias == EtatAlias::Pose(PhaseAlias::Domaine)
+            && self.mapped == self.poses.len()
+            && self.cle.as_ref().is_some_and(|c| registre.meme_cle(c))
+            && self.pages_alias().is_some_and(|p| self.concorde_alias(&p))
+    }
+
+    fn verifier_pages(
+        &self,
+        registre: &lab::Registre,
+        pose: bool,
+    ) -> core::result::Result<[(u64, u64); 2], ErreurRegistre> {
+        let cle = self.cle.as_ref().ok_or(ErreurRegistre::Identity)?;
+        let pages = self.pages_alias().ok_or(ErreurRegistre::Range)?;
+        if !self.concorde_alias(&pages) {
+            return Err(ErreurRegistre::Identity);
+        }
+        let bar = (self.physical, self.extent);
+        if pose {
+            registre.verifier_alias(cle, self.identity, 0, bar, &pages)?;
+        } else {
+            registre.verifier_retrait(cle, self.identity, 0, bar, &pages)?;
+        }
+        Ok(pages)
+    }
+
+    fn retenir_alias(&mut self, registre: &mut lab::Registre) {
+        self.alias = EtatAlias::Retenu;
+        if self.cle.as_ref().is_some_and(|c| registre.meme_cle(c)) {
+            registre.conserver();
+        }
+    }
+
+    fn mapper_avec(
+        &mut self,
+        registre: &mut lab::Registre,
+        phase: PhaseAlias,
+        mut poser: impl FnMut(u64, u64) -> bool,
+    ) -> core::result::Result<(), ErreurRegistre> {
+        if self.alias != EtatAlias::Attente(phase) || self.mapped != 0 {
+            return Err(ErreurRegistre::Identity);
+        }
+        let pages = self.verifier_pages(registre, true).inspect_err(|_| {
+            self.retenir_alias(registre);
+        })?;
+        // Une erreur de pose exclusive n'a publié aucune nouvelle feuille.
+        // Le seul repli possible porte sur les poses déjà confirmées.
+        self.alias = EtatAlias::Repli(phase);
+        for (page, (pa, va)) in pages.into_iter().enumerate() {
+            let confirme = poser(pa, va);
+            if confirme {
+                self.poses[page] = Some((pa, va));
+                self.mapped += 1;
+            }
+            #[cfg(target_os = "none")]
+            self.tracer_alias(phase, "map", page, pa, confirme);
+            if !confirme {
+                return Err(ErreurRegistre::NotReady);
+            }
+        }
+        self.alias = EtatAlias::Pose(phase);
+        Ok(())
+    }
+
+    // Échec d'une vérification après les poses, notamment avant la création
+    // du moteur. Même un repli intégral ne permet aucune reprise.
+    fn abandonner_avec(
+        &mut self,
+        registre: &mut lab::Registre,
+        phase: PhaseAlias,
+        retirer: impl FnMut(u64, u64) -> bool,
+    ) -> core::result::Result<(), ErreurRegistre> {
+        if self.alias == EtatAlias::Pose(phase) {
+            self.alias = EtatAlias::Repli(phase);
+        }
+        self.retirer_avec(registre, phase, retirer)
+    }
+
+    fn retirer_avec(
+        &mut self,
+        registre: &mut lab::Registre,
+        phase: PhaseAlias,
+        mut retirer: impl FnMut(u64, u64) -> bool,
+    ) -> core::result::Result<(), ErreurRegistre> {
+        let repli = self.alias == EtatAlias::Repli(phase);
+        if !repli && self.alias != EtatAlias::Pose(phase) {
+            return Err(ErreurRegistre::Identity);
+        }
+        let pages = self.verifier_pages(registre, false).inspect_err(|_| {
+            self.retenir_alias(registre);
+        })?;
+        if !repli && self.mapped != pages.len() {
+            self.retenir_alias(registre);
+            return Err(ErreurRegistre::Identity);
+        }
+        while self.mapped > 0 {
+            let page = self.mapped - 1;
+            let (pa, va) = pages[page];
+            // Une invalidation sans acquittement peut arrêter le noyau
+            // après suppression de la feuille. Seul le retour positif
+            // acquitte la page et autorise le retrait de la précédente.
+            self.retrait_incertain = true;
+            let confirme = retirer(pa, va);
+            if confirme {
+                self.retrait_incertain = false;
+                self.poses[page] = None;
+                self.mapped = page;
+            } else {
+                self.retenir_alias(registre);
+            }
+            #[cfg(target_os = "none")]
+            self.tracer_alias(phase, "unmap", page, pa, confirme);
+            if !confirme {
+                return Err(ErreurRegistre::NotReady);
+            }
+        }
+        if repli {
+            self.retenir_alias(registre);
+        } else if phase == PhaseAlias::Admission {
+            self.alias = EtatAlias::Attente(PhaseAlias::Domaine);
+        } else {
+            self.alias = EtatAlias::Ferme;
+            registre.conserver();
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "none")]
+    fn tracer_alias(&self, phase: PhaseAlias, geste: &str, page: usize, pa: u64, confirme: bool) {
+        log(format_args!(
+            "ALIAS NVME phase={phase:?} geste={geste} sid={} index=0 page={page} pa={pa:#x} octets={} confirme={confirme} maintien={} incertain={}",
+            self.identity.1,
+            memory::PAGE,
+            self.mapped,
+            self.incertain()
+        ));
+    }
+}
+// Fin alias NVMe.
 
 /// Données descriptives de l'admission. Ni propriétaire futur ni époque
 /// anticipée. La copie des valeurs ne confère aucun droit d'accès.
@@ -426,7 +661,11 @@ impl Domain {
     // L'inventaire réserve le BAR PCI entier. Le préfixe UC et les
     // feuilles de traduction DMA ne donnent pas cette étendue.
     fn reservation_bar(&self, bail: (u64, u64)) -> Option<lab::ReservationNvme<'_>> {
-        let vue = self.registre.as_ref()?.observer(bail)?;
+        let registre = self.registre.as_ref()?;
+        if !self.bar.alias_domaine(registre) {
+            return None;
+        }
+        let vue = registre.observer(bail)?;
         let a = vue.adresse();
         let rid = u16::from_be_bytes([a.bus, (a.device << 3) | a.function]);
         let (id, classe) = vue.identite();
@@ -474,6 +713,10 @@ impl Domain {
         let bail = (lease.owner(), lease.epoch());
         matches!(self.state, State::Quarantine)
             && self.lease == Some(lease)
+            && self
+                .registre
+                .as_ref()
+                .is_some_and(|r| self.bar.alias_domaine(r))
             && self.registre.as_mut().is_some_and(|r| r.lier(bail).is_ok())
             && self.reservation_bar(bail).is_some()
     }
@@ -611,17 +854,35 @@ impl Domain {
         if !admission.bar.fenced() {
             return Err(Error::Denied);
         }
-        if let Err(e) = admission.bar.map() {
-            admission.bar.unmap()?;
+        #[cfg(not(feature = "nvme-registre-lab"))]
+        let pose = admission.bar.map();
+        #[cfg(feature = "nvme-registre-lab")]
+        let pose = admission
+            .bar
+            .map(&mut admission.registre, PhaseAlias::Domaine);
+        #[cfg(not(feature = "nvme-registre-lab"))]
+        let repli = Bar::unmap;
+        #[cfg(feature = "nvme-registre-lab")]
+        let mut repli =
+            |bar: &mut Bar| bar.unmap(&mut admission.registre, PhaseAlias::Domaine, true);
+        if let Err(e) = pose {
+            repli(&mut admission.bar)?;
             return Err(e);
         }
         if !admission.bar.virgin() || !admission.bar.fenced() {
-            admission.bar.unmap()?;
+            repli(&mut admission.bar)?;
             return Err(Error::Denied);
         }
-        let engine = Engine::initialize(admission.drhd).inspect_err(|_| {
-            let _ = admission.bar.unmap();
-        })?;
+        let engine = match Engine::initialize(admission.drhd) {
+            Ok(engine) => engine,
+            Err(e) => {
+                #[cfg(feature = "nvme-registre-lab")]
+                repli(&mut admission.bar)?;
+                #[cfg(not(feature = "nvme-registre-lab"))]
+                let _ = repli(&mut admission.bar);
+                return Err(e);
+            }
+        };
         Ok(Self {
             data_page: admission.data_page,
             source: admission.source,
@@ -925,7 +1186,18 @@ impl Domain {
         }
         self.state = State::Quarantine;
         #[cfg(feature = "nvme-registre-lab")]
-        self.conserver_registre();
+        {
+            self.conserver_registre();
+            if self.bar.alias != EtatAlias::Retenu {
+                self.bar.alias = EtatAlias::Retenu;
+                log(format_args!(
+                    "ALIAS NVME phase=Domaine geste=conserver sid={} index=0 maintien={} incertain={}",
+                    self.bar.identity.1,
+                    self.bar.mapped,
+                    self.bar.incertain()
+                ));
+            }
+        }
         let _guard = Guard::new();
         // Fermer le robinet PCI limite les nouvelles transactions. Même
         // confirmé, cet arrêt ne prouve pas que les transactions en vol sont finies.
@@ -975,13 +1247,29 @@ impl Domain {
         self.engine.pinned()
     }
     pub(crate) fn finish(&mut self) -> Result<()> {
-        if !matches!(self.state, State::Parked) || !self.engine.parked() || !self.bar.fenced() {
+        if !matches!(self.state, State::Parked) {
+            return Err(Error::Quarantine);
+        }
+        // Une tentative de fermeture privée exclut tout second retrait
+        // depuis Drop, même si la confirmation d'une seule page manque.
+        #[cfg(feature = "nvme-registre-lab")]
+        {
+            self.state = State::Quarantine;
+        }
+        if !self.engine.parked() || !self.bar.fenced() {
             return Err(Error::Quarantine);
         }
         if let Some(probe) = self.reuse.as_mut() {
             probe.finish()?;
         }
+        #[cfg(not(feature = "nvme-registre-lab"))]
         self.bar.unmap()?;
+        #[cfg(feature = "nvme-registre-lab")]
+        self.bar.unmap(
+            self.registre.as_mut().ok_or(Error::Quarantine)?,
+            PhaseAlias::Domaine,
+            false,
+        )?;
         self.state = State::Finished;
         Ok(())
     }
@@ -993,7 +1281,15 @@ impl Domain {
 #[cfg(not(feature = "nvme-registre-lab"))]
 type Retenus = (Engine, Option<reuse::Probe>);
 #[cfg(feature = "nvme-registre-lab")]
-type Retenus = (Engine, Option<reuse::Probe>, Option<lab::Registre>);
+type Retenus = (
+    Engine,
+    Option<reuse::Probe>,
+    Option<lab::Registre>,
+    Option<lab::CleAdmission>,
+    EtatAlias,
+    [Option<(u64, u64)>; 2],
+    bool,
+);
 static RETAINED: crate::sched::sync::Mutex<Option<Retenus>> = crate::sched::sync::Mutex::new(None);
 impl Drop for Domain {
     fn drop(&mut self) {
@@ -1007,7 +1303,13 @@ impl Drop for Domain {
             let _ = self.finish();
         }
         #[cfg(feature = "nvme-registre-lab")]
-        self.conserver_registre();
+        {
+            // Un abandon peut précéder la première tentative de retrait.
+            self.conserver_registre();
+            if self.bar.alias != EtatAlias::Ferme {
+                self.bar.alias = EtatAlias::Retenu;
+            }
+        }
         let mut retained = RETAINED.lock();
         debug_assert!(retained.is_none());
         // Sûreté : unique déplacement dans Drop, aucun Drop implicite d'Engine.
@@ -1016,6 +1318,14 @@ impl Drop for Domain {
             self.reuse.take(),
             #[cfg(feature = "nvme-registre-lab")]
             self.registre.take(),
+            #[cfg(feature = "nvme-registre-lab")]
+            self.bar.cle.take(),
+            #[cfg(feature = "nvme-registre-lab")]
+            self.bar.alias,
+            #[cfg(feature = "nvme-registre-lab")]
+            self.bar.poses,
+            #[cfg(feature = "nvme-registre-lab")]
+            self.bar.incertain(),
         ));
     }
 }

@@ -556,6 +556,30 @@ pub(crate) fn vue_io_exacte(pa: u64, va: usize) -> bool {
 }
 
 fn map_io_acces(pa: u64, va: u64, acces: Access) -> Result<()> {
+    projeter_io::<false>(pa, va, acces)
+}
+
+/// Seule une insertion neuve peut être imputée au registre privé NVMe.
+/// Le test et l'insertion restent sous le même emprunt des tables.
+#[cfg(all(target_arch = "x86_64", feature = "nvme-registre-lab"))]
+pub(crate) fn map_io_nvme_exclusif(pa: u64, va: u64) -> Result<()> {
+    projeter_io::<true>(pa, va, Access::ReadWrite)
+}
+
+fn installer_feuille_io<const EXCLUSIF: bool>(
+    actuelle: Result<u64>,
+    concorde: impl FnOnce(u64) -> bool,
+    inserer: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    match actuelle {
+        Ok(old) if !EXCLUSIF && concorde(old) => Ok(()),
+        Ok(_) => Err(Error::Occupied),
+        Err(Error::Missing) => inserer(),
+        Err(e) => Err(e),
+    }
+}
+
+fn projeter_io<const EXCLUSIF: bool>(pa: u64, va: u64, acces: Access) -> Result<()> {
     if (pa | va) % PAGE != 0
         || pa > frames::PHYS_MASK
         || !(IO_BASE..IO_BASE + 0x100_0000).contains(&va)
@@ -570,15 +594,15 @@ fn map_io_acces(pa: u64, va: u64, acces: Access) -> Result<()> {
             return Err(Error::Reserved);
         }
         let desc = paging::leaf(pa, acces, paging::device_cache()?);
-        match m.space.descriptor(&m.frames, va) {
-            Ok(old) if paging::matches(old, desc) => return Ok(()),
-            Ok(_) => return Err(Error::Occupied),
-            Err(Error::Missing) => (),
-            Err(e) => return Err(e),
-        }
-        m.space.insert(&mut m.frames, va, desc)?;
-        paging::invalidate(va);
-        Ok(())
+        installer_feuille_io::<EXCLUSIF>(
+            m.space.descriptor(&m.frames, va),
+            |old| paging::matches(old, desc),
+            || {
+                m.space.insert(&mut m.frames, va, desc)?;
+                paging::invalidate(va);
+                Ok(())
+            },
+        )
     })
 }
 

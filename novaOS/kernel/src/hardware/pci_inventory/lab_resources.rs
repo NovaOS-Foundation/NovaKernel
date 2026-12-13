@@ -282,11 +282,38 @@ fn admission_nvme(
     Ok((occupations, span.base, f.command))
 }
 
+// Une identité par admission dans ce noyau. Le compteur ne publie aucune
+// donnée du registre. Seule l'unicité de sa progression atomique est requise.
+#[cfg(feature = "nvme-registre-lab")]
+fn instance_suivante(compteur: &core::sync::atomic::AtomicU64) -> Result<u64, Error> {
+    use core::sync::atomic::Ordering::Relaxed;
+    compteur
+        .try_update(Relaxed, Relaxed, |n| n.checked_add(1))
+        .ok()
+        .and_then(|n| n.checked_add(1))
+        .ok_or(Error::Budget)
+}
+
+/// Déplacée avec le BAR. La clé identifie son registre, sans habilitation
+/// de mapping et sans anticiper le détenteur d'un futur bail.
+#[cfg(feature = "nvme-registre-lab")]
+pub(crate) struct CleAdmission(u64);
+
+#[cfg(feature = "nvme-registre-lab")]
+struct BarNvme {
+    adresse: Address,
+    index: usize,
+    identite: (u32, u32),
+    plage: (u64, u64),
+}
+
 /// Réservations du seul inventaire Q35 déjà qualifié par le superviseur.
 /// Le registre suit l'admission puis le domaine. Ni titre de page ni droit
 /// d'accès ne sont émis. Aucune opération ne cède un BAR de cette admission.
 #[cfg(feature = "nvme-registre-lab")]
 pub(crate) struct Registre {
+    instance: u64,
+    base_cpu: Option<u64>,
     occupations: Vec<Occupation>,
     bail: Option<(u64, u64)>,
     derniere_epoque: u64,
@@ -299,7 +326,10 @@ impl Registre {
         functions: &[(Address, Function)],
     ) -> Result<(Self, u64, u16), Error> {
         let (occupations, base, commande) = admission_nvme(functions)?;
+        static INSTANCES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
         let registre = Self {
+            instance: instance_suivante(&INSTANCES)?,
+            base_cpu: None,
             occupations,
             bail: None,
             derniere_epoque: 0,
@@ -366,28 +396,131 @@ impl Registre {
         self.conserve = true;
     }
 
+    // La fonction, l'emplacement physique et la totalité du BAR sont
+    // ceux retenus dans check_bars. Une autre réservation mémoire, même
+    // sur le suffixe hors préfixe CPU, empêcherait de conclure.
+    fn bar_nvme(occupations: &[Occupation]) -> Result<BarNvme, Error> {
+        let mut candidats = occupations.iter().enumerate().filter(|(_, o)| {
+            matches!(o.demandeur, Demandeur::Fonction(Q35_LAB_SLOT, 0, _))
+        });
+        let (i, o) = candidats.next().ok_or(Error::Identity)?;
+        if o.io
+            || candidats.next().is_some()
+            || occupations.iter().enumerate().any(|(j, autre)| {
+                i != j && !autre.io && o.plage.intersects(autre.plage)
+            })
+        {
+            return Err(Error::Bar);
+        }
+        let Demandeur::Fonction(adresse, index, identite) = o.demandeur else {
+            return Err(Error::Identity);
+        };
+        let octets = o
+            .plage
+            .last
+            .checked_sub(o.plage.base)
+            .and_then(|n| n.checked_add(1))
+            .ok_or(Error::Range)?;
+        Ok(BarNvme {
+            adresse,
+            index,
+            identite,
+            plage: (o.plage.base, octets),
+        })
+    }
+
+    /// Une seule émission, avant le premier bail. Le gestionnaire d'alias
+    /// donne la base de son arène dédiée avant de proposer les deux couples.
+    pub(crate) fn cle_admission(&mut self, base_cpu: u64) -> Result<CleAdmission, Error> {
+        if self.conserve || self.base_cpu.is_some() || self.derniere_epoque != 0 {
+            return Err(Error::Identity);
+        }
+        Self::fin_alignee(base_cpu, 2 * crate::memory::PAGE)?;
+        self.base_cpu = Some(base_cpu);
+        Ok(CleAdmission(self.instance))
+    }
+
+    pub(crate) fn meme_cle(&self, cle: &CleAdmission) -> bool {
+        self.base_cpu.is_some() && self.instance == cle.0
+    }
+
+    // Le retrait reste nécessaire au stationnement de fin, mais ne permet
+    // jamais une nouvelle pose une fois la première époque engagée.
+    pub(crate) fn retrait_alias_possible(&self, cle: &CleAdmission) -> bool {
+        self.meme_cle(cle) && !self.conserve && self.bail.is_none()
+    }
+
+    fn fin_alignee(base: u64, octets: u64) -> Result<u64, Error> {
+        if base == 0 || base % crate::memory::PAGE != 0 || octets % crate::memory::PAGE != 0 {
+            return Err(Error::Range);
+        }
+        octets
+            .checked_sub(1)
+            .and_then(|n| base.checked_add(n))
+            .ok_or(Error::Range)
+    }
+
+    /// Vérifier tout le plan avant la pose. Les deux feuilles UC du profil
+    /// sont celles des registres et des doorbells, dans cet ordre. Aucune
+    /// déduction sur la présence, l'origine ou les permissions d'une feuille.
+    pub(crate) fn verifier_alias(
+        &self,
+        cle: &CleAdmission,
+        fonction: (u16, u16, u32, u32),
+        index: usize,
+        bar: (u64, u64),
+        pages: &[(u64, u64)],
+    ) -> Result<(), Error> {
+        if self.derniere_epoque != 0 {
+            return Err(Error::Identity);
+        }
+        self.verifier_retrait(cle, fonction, index, bar, pages)
+    }
+
+    /// Le repli confronte le plan complet, même après échec de la seconde
+    /// pose. L'appelant reste tenu d'identifier chaque feuille acquise.
+    pub(crate) fn verifier_retrait(
+        &self,
+        cle: &CleAdmission,
+        fonction: (u16, u16, u32, u32),
+        index: usize,
+        bar: (u64, u64),
+        pages: &[(u64, u64)],
+    ) -> Result<(), Error> {
+        use crate::memory::PAGE;
+        if !self.retrait_alias_possible(cle) {
+            return Err(Error::Identity);
+        }
+        let cpu = self.base_cpu.ok_or(Error::Identity)?;
+        let r = Self::bar_nvme(&self.occupations)?;
+        let a = r.adresse;
+        let rid = u16::from_be_bytes([a.bus, (a.device << 3) | a.function]);
+        if index != r.index || fonction != (a.segment, rid, r.identite.0, r.identite.1) {
+            return Err(Error::Identity);
+        }
+        let dernier = Self::fin_alignee(bar.0, bar.1)?;
+        if bar != r.plage {
+            return Err(Error::Bar);
+        }
+        if pages.len() != 2 || Self::fin_alignee(bar.0, 2 * PAGE)? > dernier {
+            return Err(Error::Range);
+        }
+        for (&(pa, va), decalage) in pages.iter().zip([0, PAGE]) {
+            if bar.0.checked_add(decalage) != Some(pa) || cpu.checked_add(decalage) != Some(va) {
+                return Err(Error::Range);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn observer(&self, bail: (u64, u64)) -> Option<ReservationNvme<'_>> {
         let courant = self.bail.as_ref()?;
         if self.conserve || *courant != bail {
             return None;
         }
-        // check_bars a inscrit chaque emplacement de la fonction une seule
-        // fois. Les demandes postérieures ne peuvent pas ajouter de BAR.
-        self.occupations.iter().find_map(|o| {
-            let Demandeur::Fonction(adresse, index, identite) = o.demandeur else {
-                return None;
-            };
-            if o.io || adresse != Q35_LAB_SLOT || index != 0 {
-                return None;
-            }
-            let octets = o.plage.last.checked_sub(o.plage.base)?.checked_add(1)?;
-            Some(ReservationNvme {
-                adresse,
-                index,
-                identite,
-                plage: (o.plage.base, octets),
-                bail: courant,
-            })
+        Some(ReservationNvme {
+            bar: Self::bar_nvme(&self.occupations).ok()?,
+            bail: courant,
         })
     }
 }
@@ -395,32 +528,67 @@ impl Registre {
 /// Emprunt descriptif du registre. Sa disparition ne libère rien.
 #[cfg(feature = "nvme-registre-lab")]
 pub(crate) struct ReservationNvme<'a> {
-    adresse: Address,
-    index: usize,
-    identite: (u32, u32),
-    plage: (u64, u64),
+    bar: BarNvme,
     bail: &'a (u64, u64),
 }
 
 #[cfg(feature = "nvme-registre-lab")]
 impl ReservationNvme<'_> {
     pub(crate) fn adresse(&self) -> Address {
-        self.adresse
+        self.bar.adresse
     }
 
     pub(crate) fn index(&self) -> usize {
-        self.index
+        self.bar.index
     }
 
     pub(crate) fn identite(&self) -> (u32, u32) {
-        self.identite
+        self.bar.identite
     }
 
     pub(crate) fn plage(&self) -> (u64, u64) {
-        self.plage
+        self.bar.plage
     }
 
     pub(crate) fn bail(&self) -> (u64, u64) {
         *self.bail
     }
+}
+
+#[cfg(all(test, feature = "nvme-registre-lab"))]
+#[test]
+fn instance_nvme_sans_bouclage() {
+    // Une source locale à la limite, sans modifier la série des admissions.
+    let compteur = core::sync::atomic::AtomicU64::new(u64::MAX - 1);
+    assert_eq!(instance_suivante(&compteur), Ok(u64::MAX));
+    assert_eq!(instance_suivante(&compteur), Err(Error::Budget));
+    assert_eq!(instance_suivante(&compteur), Err(Error::Budget));
+}
+
+#[cfg(all(test, feature = "nvme-registre-lab"))]
+#[test]
+fn alias_nvme_unicite_et_conflit_hors_prefixe() {
+    // Entrées isolées du prédicat. Aucune admission, aucun bail et aucune
+    // mutation du registre utilisé par le superviseur.
+    let fonction = |base| Occupation {
+        io: false,
+        plage: Span { base, last: base + 0x3fff },
+        demandeur: Demandeur::Fonction(Q35_LAB_SLOT, 0, (0x0010_1b36, 0x010802)),
+    };
+    let demande = |base| Occupation {
+        io: false,
+        plage: Span { base, last: base },
+        demandeur: Demandeur::Processus(23),
+    };
+    assert!(Registre::bar_nvme(&[fonction(0x4000), demande(0x8000)]).is_ok());
+    // Même emplacement désigné deux fois, même sans chevauchement.
+    assert!(matches!(
+        Registre::bar_nvme(&[fonction(0x4000), fonction(0x8000)]),
+        Err(Error::Bar)
+    ));
+    // Seul le dernier octet est commun avec le demandeur étranger.
+    assert!(matches!(
+        Registre::bar_nvme(&[demande(0x7fff), fonction(0x4000)]),
+        Err(Error::Bar)
+    ));
 }
