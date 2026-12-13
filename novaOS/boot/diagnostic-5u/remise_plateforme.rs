@@ -549,6 +549,79 @@ pub mod partage {
             pub generation: u64,
         }
 
+        /// Constat sur les seuls titres fournis par le stockage. La route,
+        /// le mapping CPU et la continuité restent à vérifier séparément.
+        #[cfg(target_os = "macos")]
+        #[derive(Debug, Clone, Copy, Eq, PartialEq)]
+        pub enum CouvertureBar {
+            Absente,
+            Invalide,
+            Complete,
+        }
+
+        /// Le BAR vient de l'affectation PCI. La source indépendante des
+        /// titres fournit ses plages ordonnées, sans limite de taille fixe.
+        /// Une liste vide ne couvre aucune page, même si le BAR est mappé.
+        #[cfg(target_os = "macos")]
+        pub fn couverture_bar(
+            adresse: Adresse,
+            did: u16,
+            bar: Plage,
+            largeur: u8,
+            proprietaire: u64,
+            generation: u64,
+            titres: Option<&[TitreBar]>,
+        ) -> CouvertureBar {
+            let Some(titres) = titres else {
+                return CouvertureBar::Absente;
+            };
+            if did == 0
+                || proprietaire == 0
+                || generation == 0
+                || !(12..=64).contains(&largeur)
+                || !bar.octets.is_power_of_two()
+                || bar.debut % bar.octets != 0
+            {
+                return CouvertureBar::Invalide;
+            }
+            let Ok(dernier) = fin(bar, largeur) else {
+                return CouvertureBar::Invalide;
+            };
+            // Bornes inclusives comme Exclusions. Ne pas former la borne
+            // exclusive au-delà de u64::MAX. Une affectation adjacente
+            // est permise, aucune superposition même sur une seule page.
+            let mut precedent = None;
+            let mut couvert: Option<u64> = None;
+            for t in titres {
+                let p = t.plage;
+                let Ok(borne) = fin(p, largeur) else {
+                    return CouvertureBar::Invalide;
+                };
+                if precedent.is_some_and(|x| x >= p.debut) {
+                    return CouvertureBar::Invalide;
+                }
+                precedent = Some(borne);
+                if borne < bar.debut || p.debut > dernier {
+                    continue;
+                }
+                if t.adresse != adresse
+                    || t.did != did
+                    || t.proprietaire != proprietaire
+                    || t.generation != generation
+                    || borne > dernier
+                    || Some(p.debut) != couvert.map_or(Some(bar.debut), |x| x.checked_add(1))
+                {
+                    return CouvertureBar::Invalide;
+                }
+                couvert = Some(borne);
+            }
+            if couvert == Some(dernier) {
+                CouvertureBar::Complete
+            } else {
+                CouvertureBar::Invalide
+            }
+        }
+
         /// Projection privée hôte. Le superviseur fournit l'affectation PCI
         /// intégrale et, séparément, le préfixe mappé depuis la même base.
         /// Ni une longueur de mapping ni la liste des titres ne donnent à
@@ -581,23 +654,28 @@ pub mod partage {
                 if self.boot == [0; 32]
                     || self.boot != vue.lien.boot
                     || self.producteur == [0; 32]
-                    || proprietaire == 0
                     || self.proprietaire != proprietaire
                     || self.largeur != inv.bits
                     || r != attendu
                     || r.adresse.rid == vue.lien.cible
-                    || r.did == 0
                     || !(32..255).contains(&r.vecteur)
                     || !r.decrit(inv, vue, 0x010802)
-                    || !bar.octets.is_power_of_two()
-                    || bar.debut % bar.octets != 0
                     || self.mapping.debut != bar.debut
                 {
                     return false;
                 }
-                let Ok(dernier) = fin(bar, self.largeur) else {
+                if couverture_bar(
+                    r.adresse,
+                    r.did,
+                    bar,
+                    self.largeur,
+                    proprietaire,
+                    r.generation,
+                    Some(self.titres),
+                ) != CouvertureBar::Complete
+                {
                     return false;
-                };
+                }
                 // La fenêtre utilisée peut être plus courte que le BAR.
                 // L'exclusion porte en revanche sur toute l'affectation PCI.
                 let pages = inv
@@ -611,41 +689,9 @@ pub mod partage {
                         octets: 4096,
                     })
                     .chain(inv.reservations.iter().map(|(_, p)| *p));
-                if !fin(self.mapping, self.largeur).is_ok_and(|f| f <= dernier)
-                    || exclues.any(|p| croise(p, bar, self.largeur) != Ok(false))
-                {
-                    return false;
-                }
-
-                // Bornes inclusives comme Exclusions. Ne pas former la borne
-                // exclusive au-delà de u64::MAX. Une affectation adjacente
-                // est permise, aucune superposition même sur une seule page.
-                let mut precedent = None;
-                let mut couvert: Option<u64> = None;
-                for t in self.titres {
-                    let p = t.plage;
-                    let Ok(borne) = fin(p, self.largeur) else {
-                        return false;
-                    };
-                    if precedent.is_some_and(|x| x >= p.debut) {
-                        return false;
-                    }
-                    precedent = Some(borne);
-                    if borne < bar.debut || p.debut > dernier {
-                        continue;
-                    }
-                    if t.adresse != r.adresse
-                        || t.did != r.did
-                        || t.proprietaire != proprietaire
-                        || t.generation != r.generation
-                        || borne > dernier
-                        || Some(p.debut) != couvert.map_or(Some(bar.debut), |x| x.checked_add(1))
-                    {
-                        return false;
-                    }
-                    couvert = Some(borne);
-                }
-                couvert == Some(dernier)
+                self.mapping.octets <= bar.octets
+                    && fin(self.mapping, self.largeur).is_ok()
+                    && exclues.all(|p| croise(p, bar, self.largeur) == Ok(false))
             }
         }
         #[derive(Clone, Copy)]

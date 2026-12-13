@@ -720,7 +720,7 @@ mod controle_froid {
                     Liaison, Vue,
                     partage::{
                         Chronique, Evenement, Mesure,
-                        voisin::{Detention, Ressources},
+                        voisin::{CouvertureBar, Detention, Ressources, TitreBar, couverture_bar},
                     },
                 },
             };
@@ -756,22 +756,48 @@ mod controle_froid {
                 // Longueur du préfixe depuis la base PCI, jamais une VA.
                 pub mapping: novaos_vtd_multi::Plage,
                 pub route: Option<(u16, u8, u32)>,
-                pub titres:
-                    Option<&'a [novaos_vtd_multi::remise_plateforme::partage::voisin::TitreBar]>,
+                pub titres: Option<&'a [TitreBar]>,
                 pub origine: Option<([u8; 32], [u8; 32])>,
             }
 
+            #[derive(Debug, Clone, Copy, Eq, PartialEq)]
+            pub(crate) enum MotifAttribution {
+                Domaine,
+                Titres(CouvertureBar),
+                Route,
+                Origine,
+            }
+
             impl<'a> Attribution<'a> {
-                // Il reste à comparer tous ces champs et la couverture au
-                // périmètre indépendant dans Detention::confronter.
                 pub(crate) fn reference(self) -> Option<Detention<'a>> {
+                    self.examiner().ok()
+                }
+
+                // L'inventaire PCI fixe l'étendue, même si la fenêtre CPU est
+                // plus courte. Le gestionnaire doit fournir séparément les
+                // titres de toute cette étendue, même en l'absence de route.
+                // Detention::confronter reste obligatoire à chaque borne.
+                pub(crate) fn examiner(self) -> Result<Detention<'a>, MotifAttribution> {
                     let (proprietaire, generation) = self.bail;
                     let (unite, largeur) = self.unite;
-                    let did = self.did?;
-                    let (index, vecteur, destination) = self.route?;
-                    let titres = self.titres.filter(|t| !t.is_empty())?;
-                    let (boot, producteur) = self.origine?;
-                    Some(Detention {
+                    let did = self.did.ok_or(MotifAttribution::Domaine)?;
+                    let couverture = couverture_bar(
+                        self.adresse,
+                        did,
+                        self.bar,
+                        largeur,
+                        proprietaire,
+                        generation,
+                        self.titres,
+                    );
+                    let titres = match (self.titres, couverture) {
+                        (Some(titres), CouvertureBar::Complete) => titres,
+                        (_, motif) => return Err(MotifAttribution::Titres(motif)),
+                    };
+                    let (index, vecteur, destination) =
+                        self.route.ok_or(MotifAttribution::Route)?;
+                    let (boot, producteur) = self.origine.ok_or(MotifAttribution::Origine)?;
+                    Ok(Detention {
                         ressources: Ressources {
                             adresse: self.adresse,
                             unite,
@@ -797,7 +823,9 @@ mod controle_froid {
             // Aucune appartenance à UNITES n'en est déduite.
             #[cfg(feature = "nvme-lab")]
             impl<'a> Attribution<'a> {
-                fn du_domaine(d: &'a crate::hardware::nvme_domain::Domain) -> Option<Self> {
+                pub(crate) fn du_domaine(
+                    d: &'a crate::hardware::nvme_domain::Domain,
+                ) -> Option<Self> {
                     let vue = d.emprunter_voisin()?;
                     let (segment, rid, _, classe) = vue.identite();
                     if classe != 0x010802 {
