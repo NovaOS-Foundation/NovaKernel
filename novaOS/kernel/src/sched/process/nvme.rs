@@ -5,6 +5,7 @@ use crate::{
     hardware::{
         nvme::Controller,
         nvme_domain::{Admission, Domain, Origine},
+        physical_dma::superviseur_nvme::observer,
     },
 };
 mod broker;
@@ -371,6 +372,50 @@ fn session(domain: &mut Domain, origine: &Origine, mode: u64) -> Result<(), &'st
     result
 }
 
+/// Diagnostic du voisin aux seules bornes du suivi READ. Chaque constat
+/// reste emprunté au domaine de stockage jusqu'à la fin de cet appel.
+/// Le refus de référence Ethernet ne décide d'aucune opération NVMe.
+fn tracer_voisin(
+    borne: &str,
+    domaine: &Domain,
+    admission: &Origine,
+    pilote: u64,
+    ressources: &crate::hardware::nvme::Memory,
+) {
+    let Some(constat) = observer(domaine) else {
+        hal::log(format_args!("NVME voisin {borne} disponible=false"));
+        return;
+    };
+    let vue = constat.vue();
+    let decision = constat.completude();
+    let reference = decision.is_ok();
+    let Err(motif) = decision else {
+        hal::log(format_args!("NVME voisin {borne} reference={reference}"));
+        return;
+    };
+    let Some(did) = vue
+        .did()
+        .filter(|_| vue.concorde(admission, pilote, ressources))
+    else {
+        hal::log(format_args!(
+            "NVME voisin {borne} concordance=false motif={motif:?}"
+        ));
+        return;
+    };
+    let (pid, epoque) = vue.bail();
+    let (segment, sid, id, classe) = vue.identite();
+    let (bar, etendue) = vue.bar_pci();
+    let mapping = vue.mapping().1;
+    let (unite, largeur) = vue.unite();
+    // L'étendue PCI et le préfixe CPU ne prouvent aucun titre. Le
+    // masquage et la scrutation ne fournissent pas de route d'IRQ.
+    let (sans_titres, sans_affectation, sans_origine, sans_route) = constat.manques();
+    hal::log(format_args!(
+        "NVME voisin {borne} pid={pid} epoque={epoque} segment={segment} sid={sid} id={id:08x} classe={classe:06x} bar={bar:#x} etendue={etendue} mapping={mapping} unite={unite:#x} largeur={largeur} did={did} titres={} affectation={} origine={} route={} motif={motif:?} reference={reference}",
+        !sans_titres, !sans_affectation, !sans_origine, !sans_route
+    ));
+}
+
 fn fin_suivi(
     domaine: &Domain,
     suivi: Option<Suivi<'_>>,
@@ -386,6 +431,15 @@ fn fin_suivi(
         hal::log(format_args!(
             "NVME emprunt fin pid={pid} epoque={epoque} etat={etat} disponible=false"
         ));
+        if observer(domaine).is_none() {
+            hal::log(format_args!(
+                "NVME voisin fin pid={pid} epoque={epoque} etat={etat} disponible=false reference=false"
+            ));
+        } else {
+            hal::log(format_args!(
+                "NVME voisin fin pid={pid} epoque={epoque} etat={etat} disponible=true"
+            ));
+        }
     }
     Ok(())
 }
@@ -428,6 +482,7 @@ fn exercise(
         hal::log(format_args!(
             "NVME emprunt prepare pid={pid} epoque={epoque} segment={segment} sid={sid} id={id:08x} classe={classe:06x} bar={bar:#x} etendue={etendue} mapping={mapping} unite={unite:#x} largeur={largeur} did={did} route={route}"
         ));
+        tracer_voisin("prepare", domain, origine, pid, &resources);
         Some(suivi)
     } else {
         None
@@ -497,6 +552,7 @@ fn exercise(
             return Err("emprunt actif discordant");
         }
         hal::log(format_args!("NVME emprunt actif pid={pid} epoque={epoque}"));
+        tracer_voisin("actif", domain, origine, pid, &resources);
     }
     let mut b = Broker::new(controller, mode);
     hal::log(format_args!(
@@ -516,6 +572,7 @@ fn exercise(
         hal::log(format_args!(
             "NVME emprunt avant_fin pid={pid} epoque={epoque}"
         ));
+        tracer_voisin("avant_fin", domain, origine, pid, &resources);
     }
     if let Err(reason) = resultat {
         // Plus aucune admission utilisateur ne sera examinée. Seules les

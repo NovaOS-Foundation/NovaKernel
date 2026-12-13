@@ -670,6 +670,127 @@ pub(crate) use port_82574::{Source82574, source_ethernet, compteur_ethernet, sig
 #[cfg(all(target_os="none",target_arch="x86_64",feature="vtd-natif-q35"))]
 pub(crate) const VECTEUR_ETHERNET:u8=natif::VECTEUR;
 
+// Le produit nvme-lab partage seulement la lecture et les conditions de
+// complétude. La projection hôte reprend le même bloc, sans compiler le
+// relais des tests ni ses constructeurs dans le noyau invité.
+#[cfg(all(target_os = "none", target_arch = "x86_64", feature = "nvme-lab"))]
+// Debut superviseur NVMe.
+pub(crate) mod superviseur_nvme {
+    use novaos_vtd_multi::{Adresse, Plage};
+    #[cfg(feature = "nvme-lab")]
+    use crate::hardware::nvme_domain::{Domain, Emprunt};
+    #[cfg(feature = "nvme-lab")]
+    use core::convert::Infallible;
+
+    type Origine = ([u8; 32], [u8; 32]);
+    type Route = (u16, u8, u32);
+
+    #[derive(Debug, Clone, Copy, Eq, PartialEq)]
+    pub(crate) enum Motif {
+        Domaine,
+        TitresAbsents,
+        SansAffectation,
+        Origine,
+        Route,
+    }
+
+    // Les titres T et la preuve du gestionnaire P ne sont disponibles
+    // que dans la projection hôte. L'invité ne construit ni l'un ni l'autre.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) struct Dossier<T, P> {
+        pub adresse: Adresse,
+        pub unite: (u64, u8),
+        pub bail: (u64, u64),
+        pub did: Option<u16>,
+        pub bar: Plage,
+        // Longueur du préfixe depuis la base PCI, jamais une VA.
+        pub mapping: Plage,
+        pub route: Option<Route>,
+        pub titres: Option<T>,
+        pub preuve_bar: Option<P>,
+        pub origine: Option<Origine>,
+    }
+
+    impl<T, P> Dossier<T, P> {
+        // Garder le premier refus, même si plusieurs données manquent.
+        // La couverture intégrale précède la preuve d'affectation.
+        // La route n'est examinée qu'après la corroboration de la période.
+        pub(super) fn exiger<E: From<Motif>>(
+            &self,
+            couvrir: impl FnOnce(u16, &T) -> Result<(), E>,
+            corroborer: impl FnOnce(&P, Origine) -> Result<(), E>,
+        ) -> Result<(u16, &T, Origine, Route), E> {
+            let did = self.did.ok_or(Motif::Domaine)?;
+            let titres = self.titres.as_ref().ok_or(Motif::TitresAbsents)?;
+            couvrir(did, titres)?;
+            let preuve = self.preuve_bar.as_ref().ok_or(Motif::SansAffectation)?;
+            let origine = self.origine
+                .filter(|(b, p)| *b != [0; 32] && *p != [0; 32])
+                .ok_or(Motif::Origine)?;
+            corroborer(preuve, origine)?;
+            let route = self.route.ok_or(Motif::Route)?;
+            Ok((did, titres, origine, route))
+        }
+    }
+
+    // Le contexte appartient au moteur de stockage. Aucune appartenance
+    // au registre UNITES du réseau n'en découle.
+    #[cfg(feature = "nvme-lab")]
+    pub(crate) struct Constat<'a>(Emprunt<'a>);
+
+    #[cfg(feature = "nvme-lab")]
+    pub(crate) fn observer(d: &Domain) -> Option<Constat<'_>> {
+        let vue = d.emprunter_voisin()?;
+        (vue.identite().3 == 0x010802).then_some(Constat(vue))
+    }
+
+    #[cfg(feature = "nvme-lab")]
+    impl Constat<'_> {
+        pub(crate) fn vue(&self) -> &Emprunt<'_> {
+            &self.0
+        }
+
+        // Même emprunt pour l'identité, les deux étendues et le bail.
+        // Aucune affectation indépendante déduite des seules données PCI.
+        pub(super) fn dossier<T, P>(&self) -> Dossier<T, P> {
+            let vue = self.vue();
+            let (segment, rid, _, _) = vue.identite();
+            let (debut, octets) = vue.bar_pci();
+            Dossier {
+                adresse: Adresse { segment, rid },
+                unite: vue.unite(),
+                bail: vue.bail(),
+                did: vue.did(),
+                bar: Plage { debut, octets },
+                mapping: Plage { debut, octets: vue.mapping().1 },
+                route: vue.route(),
+                titres: None,
+                preuve_bar: None,
+                origine: None,
+            }
+        }
+
+        pub(crate) fn manques(&self) -> (bool, bool, bool, bool) {
+            let d = self.dossier::<Infallible, Infallible>();
+            (
+                d.titres.is_none(),
+                d.preuve_bar.is_none(),
+                d.origine.is_none(),
+                d.route.is_none(),
+            )
+        }
+
+        // Une pièce absente n'a pas de représentant favorable. Ni rappel
+        // fictif qui accepte une preuve, ni référence de détention en sortie.
+        pub(crate) fn completude(&self) -> Result<(), Motif> {
+            self.dossier::<Infallible, Infallible>()
+                .exiger::<Motif>(|_, t| match *t {}, |p, _| match *p {})
+                .map(|_| ())
+        }
+    }
+}
+// Fin superviseur NVMe.
+
 // Le banc Darwin extrait le bloc délimité ci-dessous dans sa projection
 // contrôlée. Dans le noyau, seul le laboratoire fermé voit ces types.
 #[cfg(all(
@@ -714,6 +835,7 @@ mod controle_froid {
                 Confronte, Controle, Epoque, Etat, Periode, Prise, TitreFroid, TitreTardif, Token,
                 partage_froid::{Continuite, Releve, Source},
             };
+            use crate::hardware::physical_dma::superviseur_nvme;
             #[cfg(emprunt_nvme)]
             use crate::rapport::natives;
             use novaos_vtd_multi::{
@@ -772,19 +894,8 @@ mod controle_froid {
             // Les deux sources de la projection suivent la même règle de
             // complétude. L'époque du bail local n'est pas, à elle seule,
             // l'attribution des pages de la fonction.
-            pub(crate) struct Attribution<'a> {
-                pub adresse: Adresse,
-                pub unite: (u64, u8),
-                pub bail: (u64, u64),
-                pub did: Option<u16>,
-                pub bar: novaos_vtd_multi::Plage,
-                // Longueur du préfixe depuis la base PCI, jamais une VA.
-                pub mapping: novaos_vtd_multi::Plage,
-                pub route: Option<(u16, u8, u32)>,
-                pub titres: Option<&'a [TitreBar]>,
-                pub preuve_bar: Option<PreuveBar<'a>>,
-                pub origine: Option<([u8; 32], [u8; 32])>,
-            }
+            pub(crate) type Attribution<'a> =
+                superviseur_nvme::Dossier<&'a [TitreBar], PreuveBar<'a>>;
 
             #[derive(Debug, Clone, Copy, Eq, PartialEq)]
             pub(crate) enum MotifAttribution {
@@ -803,6 +914,19 @@ mod controle_froid {
                 Incertitude,
                 #[cfg(emprunt_nvme)]
                 Projection,
+            }
+
+            impl From<superviseur_nvme::Motif> for MotifAttribution {
+                fn from(motif: superviseur_nvme::Motif) -> Self {
+                    use superviseur_nvme::Motif;
+                    match motif {
+                        Motif::Domaine => Self::Domaine,
+                        Motif::TitresAbsents => Self::Titres(CouvertureBar::Absente),
+                        Motif::SansAffectation => Self::SansAffectation,
+                        Motif::Origine => Self::Origine,
+                        Motif::Route => Self::Route,
+                    }
+                }
             }
 
             impl<'a> Attribution<'a> {
@@ -962,50 +1086,46 @@ mod controle_froid {
                     self,
                     corroborer: impl FnOnce(&PreuveBar<'_>) -> Result<(), MotifAttribution>,
                 ) -> Result<Detention<'a>, MotifAttribution> {
+                    use self::MotifAttribution::{Affectation, Periode, Titres};
                     let (proprietaire, generation) = self.bail;
                     let (unite, largeur) = self.unite;
-                    let did = self.did.ok_or(MotifAttribution::Domaine)?;
-                    let couverture = couverture_bar(
-                        self.adresse,
-                        did,
-                        self.bar,
-                        largeur,
-                        proprietaire,
-                        generation,
-                        self.titres,
-                    );
-                    let titres = match (self.titres, couverture) {
-                        (Some(titres), CouvertureBar::Complete) => titres,
-                        (_, motif) => return Err(MotifAttribution::Titres(motif)),
-                    };
-                    let preuve = self
-                        .preuve_bar
-                        .as_ref()
-                        .ok_or(MotifAttribution::SansAffectation)?;
-                    let (boot, producteur) = self
-                        .origine
-                        .filter(|(b, p)| *b != [0; 32] && *p != [0; 32])
-                        .ok_or(MotifAttribution::Origine)?;
-                    if preuve.bail != self.bail || preuve.origine != (boot, producteur) {
-                        return Err(MotifAttribution::Periode);
-                    }
-                    let registres = RegistresBar {
-                        adresse: preuve.fonction,
-                        mots: &preuve.mots,
-                    };
-                    if !verifier_affectation_nvme(
-                        self.adresse,
-                        self.bar,
-                        largeur,
-                        registres,
-                        preuve.affectation,
-                        preuve.zones,
-                    ) {
-                        return Err(MotifAttribution::Affectation);
-                    }
-                    corroborer(preuve)?;
-                    let (index, vecteur, destination) =
-                        self.route.ok_or(MotifAttribution::Route)?;
+                    let (did, &titres, (boot, producteur), (index, vecteur, destination)) =
+                        self.exiger::<MotifAttribution>(
+                            |did, titres| {
+                                match couverture_bar(
+                                    self.adresse,
+                                    did,
+                                    self.bar,
+                                    largeur,
+                                    proprietaire,
+                                    generation,
+                                    Some(*titres),
+                                ) {
+                                    CouvertureBar::Complete => Ok(()),
+                                    motif => Err(Titres(motif)),
+                                }
+                            },
+                            |preuve, origine| {
+                                if preuve.bail != self.bail || preuve.origine != origine {
+                                    return Err(Periode);
+                                }
+                                let registres = RegistresBar {
+                                    adresse: preuve.fonction,
+                                    mots: &preuve.mots,
+                                };
+                                if !verifier_affectation_nvme(
+                                    self.adresse,
+                                    self.bar,
+                                    largeur,
+                                    registres,
+                                    preuve.affectation,
+                                    preuve.zones,
+                                ) {
+                                    return Err(Affectation);
+                                }
+                                corroborer(preuve)
+                            },
+                        )?;
                     Ok(Detention {
                         ressources: Ressources {
                             adresse: self.adresse,
@@ -1027,45 +1147,20 @@ mod controle_froid {
                 }
             }
 
-            // Seule la projection privée compile les deux parcours ensemble.
-            // Le contexte du moteur est celui de son propre dernier publish.
-            // Aucune appartenance à UNITES n'en est déduite.
             #[cfg(feature = "nvme-lab")]
             impl<'a> Attribution<'a> {
                 pub(crate) fn du_domaine(
                     d: &'a crate::hardware::nvme_domain::Domain,
                 ) -> Option<Self> {
-                    let vue = d.emprunter_voisin()?;
-                    let (segment, rid, _, classe) = vue.identite();
-                    if classe != 0x010802 {
-                        return None;
-                    }
-                    let (debut, octets) = vue.bar_pci();
-                    Some(Self {
-                        adresse: Adresse { segment, rid },
-                        unite: vue.unite(),
-                        bail: vue.bail(),
-                        did: vue.did(),
-                        bar: novaos_vtd_multi::Plage { debut, octets },
-                        mapping: novaos_vtd_multi::Plage {
-                            debut,
-                            octets: vue.mapping().1,
-                        },
-                        route: vue.route(),
-                        // Le moteur connaît le BAR d'admission, sans relevé
-                        // indépendant du gestionnaire, titres ni origine.
-                        titres: None,
-                        preuve_bar: None,
-                        origine: None,
-                    })
+                    Some(superviseur_nvme::observer(d)?.dossier())
                 }
 
-                // Le diagnostic ne restitue aucun moyen de compléter la vue.
+                // Conserver l'ordre des trois indicateurs historiques.
                 pub(crate) fn manques(
                     d: &'a crate::hardware::nvme_domain::Domain,
                 ) -> Option<(bool, bool, bool)> {
-                    let v = Self::du_domaine(d)?;
-                    Some((v.titres.is_none(), v.route.is_none(), v.origine.is_none()))
+                    let (titres, _, origine, route) = superviseur_nvme::observer(d)?.manques();
+                    Some((titres, route, origine))
                 }
             }
 
