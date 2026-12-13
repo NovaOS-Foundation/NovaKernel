@@ -5288,6 +5288,90 @@ pub(in crate::hardware) fn quarantaine(token: Token) {
     }
 }
 
+// Sous UNITES, avant la prise ou pendant sa quarantaine locale. Seul
+// l'appelant qui vient d'établir cette quarantaine peut poursuivre le cycle.
+enum BorneFroide {
+    AvantPrise,
+    PendantPrise,
+}
+
+fn verifier_domaine_oem_vide(u: &Unite, k: usize, token: Token, borne: BorneFroide) -> Result<()> {
+    let d = &u.domaines[k];
+    exige(
+        u.disponible.get()
+            && d.quarantaine == matches!(borne, BorneFroide::PendantPrise)
+            && u.boot == token.demarrage
+            && u.boot != [0; 16]
+            && crate::boot_id::current() == Some(u.boot)
+            && u.base == token.group.unit
+            && d.groupe == token.group
+            && d.groupe.group == (u32::from(u.segment) << 16 | u32::from(d.sid))
+            && d.titulaire == token.owner
+            && token.owner != 0
+            && d.incarnation == token.incarnation
+            && token.incarnation != 0
+            && d.epoque == token.epoch
+            && token.epoch != 0
+            && d.token == Some(token)
+            && d.vecteur == VECTEUR
+            && d.did != 0
+            && d.identites.len() == 1
+            && d.identites[0].rid == d.sid
+            && d.alias.as_slice() == [d.sid],
+    )?;
+    // Une réservation privée sans contexte publié, une table résiduelle
+    // ou une destination non purgée ne constituent pas un domaine vide.
+    exige(
+        !d.emprunt
+            && !d.moteurs
+            && !d.did_present
+            && d.feuilles.is_empty()
+            && d.pages.is_empty()
+            && d.arbre.is_empty()
+            && d.traductions_attendues.is_empty()
+            && d.route.is_none()
+            && d.irq.is_none()
+            && d.destination_privee.is_none(),
+    )
+}
+
+fn domaine_oem_vide(slot: &mut [Unite], token: Token) -> Result<(&mut Unite, usize)> {
+    let (u, k) = chercher(slot, token.group)?;
+    verifier_domaine_oem_vide(u, k, token, BorneFroide::AvantPrise)?;
+    Ok((u, k))
+}
+
+/// Projection hôte. Comparer la désignation indépendante aux seules
+/// identités enregistrées, sans lire les registres ni créer de titre.
+/// Sous UNITES, le rappel confronte le profil mémorisé et confirme la
+/// garde, sans autre verrou, attente ou E/S. Aucun état matériel courant
+/// (GSTS notamment) ne se déduit de ces trois champs.
+/// Toute prise ultérieure repart du registre et refait ses propres contrôles.
+#[cfg(all(test, not(any(target_os = "none", target_os = "uefi"))))]
+pub(in crate::hardware) fn precontroler_oem_ferme(
+    token: Token,
+    segment: u16,
+    sid: u16,
+    id: u32,
+    classe_revision: u32,
+    did: u16,
+    conclure: impl FnOnce((u32, u64, u64)) -> bool,
+) -> Result<()> {
+    let mut slot = UNITES.lock();
+    let (u, k) = domaine_oem_vide(&mut slot, token)?;
+    let d = &u.domaines[k];
+    let nic = &d.identites[0];
+    exige(
+        u.segment == segment
+            && d.sid == sid
+            && d.did == did
+            && nic.id == id
+            && nic.classe_revision == classe_revision
+            && super::port_oem::lecture::profil(id, classe_revision).is_some(),
+    )?;
+    exige(conclure((u.profil.version, u.profil.cap, u.profil.ecap)))
+}
+
 /// Prise et arrêt à froid par le courtier matériel. Aucune nouvelle racine, aucune
 /// programmation DMA, aucune route IRQ et aucun octet émis. Ne rend aucun
 /// cadre. Le détenteur ne peut invoquer cette opération depuis Ring 3.
@@ -5309,35 +5393,7 @@ pub(in crate::hardware) unsafe fn prendre_et_rendre_oem_ferme(
 ) -> Result<()> {
     use super::port_oem::Port;
     let mut slot = UNITES.lock();
-    let (u, k) = chercher(&mut slot, token.group)?;
-    // Jamais de conversion d'une remise active en domaine fermé.
-    // Reprendre à chaque borne l'identité du registre, y compris le
-    // démarrage et le SID, sans lire les registres d'un autre titulaire.
-    let ferme = |u: &Unite| {
-        let d = &u.domaines[k];
-        exige(
-            u.disponible.get()
-                && u.boot == token.demarrage
-                && u.base == token.group.unit
-                && d.groupe == token.group
-                && d.titulaire == token.owner
-                && d.incarnation == token.incarnation
-                && d.epoque == token.epoch
-                && d.token == Some(token)
-                && !d.emprunt
-                && !d.moteurs
-                && !d.did_present
-                && d.feuilles.is_empty()
-                && d.pages.is_empty()
-                && d.route.is_none()
-                && d.irq.is_none()
-                && d.identites.len() == 1
-                && d.identites[0].rid == d.sid
-                && d.alias.as_slice() == [d.sid],
-        )
-    };
-    exige(!u.domaines[k].quarantaine)?;
-    ferme(u)?;
+    let (u, k) = domaine_oem_vide(&mut slot, token)?;
     u.domaines[k].quarantaine = true;
     u.verifier()?;
     let nic = &u.domaines[k].identites[0];
@@ -5376,7 +5432,7 @@ pub(in crate::hardware) unsafe fn prendre_et_rendre_oem_ferme(
     }
     .ok_or(Error::Quarantined)?;
     port.cycle_ferme(&token, || {
-        ferme(u).ok()?;
+        verifier_domaine_oem_vide(u, k, token, BorneFroide::PendantPrise).ok()?;
         u.verifier().ok()?;
         (verifier().ok()? == vue).then_some(())
     })

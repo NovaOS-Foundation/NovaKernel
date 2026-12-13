@@ -85,6 +85,57 @@ impl RemiseMac<'_> {
     }
 }
 
+// Le contrôle s'arrête avant le premier mot MAC. Ce type ne peut donc
+// jamais être présenté à la place du constat de lecture RemiseMac.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) struct TitreFroid<'a> {
+    lecture: delegation::Lecture<'a>,
+    observation: &'a Observation<'a>,
+    unite: u64,
+    pub(crate) capacites: lecture::Capacites,
+    refus: core::cell::Cell<Option<&'static str>>,
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[allow(dead_code)]
+impl TitreFroid<'_> {
+    pub(crate) fn confronter(
+        &self,
+        epoque: delegation::Epoque,
+        enfant: delegation::Enfant,
+        unite: u64,
+        carte: &[u8],
+        pas: usize,
+    ) -> Releve<()> {
+        self.verifier()?;
+        if self.lecture.epoque() != epoque
+            || self.lecture.enfant != enfant
+            || self.unite != unite
+            || self.observation.carte != carte
+            || self.observation.pas != pas
+        {
+            self.refus.set(Some("remise PI discordante"));
+            return Err("remise PI discordante");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verifier(&self) -> Releve<()> {
+        if let Some(e) = self.refus.get() {
+            return Err(e);
+        }
+        let r = self
+            .observation
+            .sans_veto_mac()
+            .and_then(|_| self.lecture.verifier(self.observation))
+            .and_then(|_| self.observation.sans_veto_mac());
+        if let Err(e) = r {
+            self.refus.set(Some(e));
+        }
+        r
+    }
+}
+
 impl Observation<'_> {
     fn sans_veto_mac(&self) -> Releve<()> {
         if self.traces.doute.get() {
@@ -150,6 +201,60 @@ impl Observation<'_> {
         remise.verifier()?;
         let resultat = action(&remise);
         remise.verifier()?;
+        resultat
+    }
+
+    // Projection Darwin du seul précontrôle. Le résultat ne signifie jamais
+    // que les mots de la MAC ont été observés. Aucun emprunt ne sort du rappel.
+    #[cfg(all(test, target_os = "macos"))]
+    #[allow(dead_code)]
+    pub(crate) fn avec_titre_froid<'a>(
+        &self,
+        h: &Pont,
+        d: Decodeurs,
+        photo: &Photo,
+        inventaire: bool,
+        etat: delegation::Etat<'a>,
+        affectations: &[u64],
+        registres: &[(u64, Releve<(&'static str, lecture::Capacites)>)],
+        donner: impl FnOnce(delegation::Etat<'a>) -> Releve<delegation::Gel<'a>>,
+        action: impl FnOnce(&TitreFroid<'_>) -> Releve<()>,
+    ) -> Releve<()> {
+        self.sans_veto_mac()?;
+        let enfant = etat.enfant;
+        let (f, unite, capacites) = self.cible_mac(enfant, inventaire, affectations, registres)?;
+        let mac = mac::profil(f.ident, f.classe).ok_or("cible hors profil")?;
+        let amont = self.amont_mac(f, |_, _| Ok(()))?;
+        let (base, n) = enfant.bar;
+        let r = self.natif.ok_or("registre absent")?;
+        if r.route_ethernet(enfant.adresse, &amont, base)? != (enfant.racine, n) {
+            return Err("affectation du gestionnaire discordante");
+        }
+        let mut gel = etat.transferer(self, donner)?;
+        // sonder_mac confronte l'ECAM, le registre du gestionnaire et chaque
+        // page de l'enfant avant la première fenêtre MAC, jamais ouverte ici.
+        let lecture = self.sonder_mac(
+            h,
+            Ok(d),
+            photo,
+            inventaire,
+            f,
+            mac,
+            &mut String::new(),
+            Some(&mut gel),
+            true,
+            true,
+        )?;
+        let titre = TitreFroid {
+            lecture,
+            observation: self,
+            unite,
+            capacites,
+            refus: core::cell::Cell::new(None),
+        };
+        titre.verifier()?;
+        let resultat = action(&titre);
+        titre.verifier()?;
         resultat
     }
 
@@ -262,7 +367,19 @@ impl Observation<'_> {
             if ferme && !cible {
                 continue;
             }
-            let resultat = self.sonder_mac(h, d, photo, inventaire, f, mac, &mut s, titre, ferme);
+            let resultat = self.sonder_mac(
+                h,
+                d,
+                photo,
+                inventaire,
+                f,
+                mac,
+                &mut s,
+                titre,
+                ferme,
+                #[cfg(all(test, target_os = "macos"))]
+                false,
+            );
             if let Err(e) = resultat {
                 let _ = write!(s, "\nBAR0 refuse | {e}");
             }
@@ -318,6 +435,7 @@ impl Observation<'_> {
         s: &mut String,
         remise: Option<&'a mut delegation::Gel<'_>>,
         ferme: bool,
+        #[cfg(all(test, target_os = "macos"))] sans_acces: bool,
     ) -> Releve<delegation::Lecture<'a>> {
         if self.traces.doute.get() {
             return Err("retrait incertain");
@@ -470,6 +588,11 @@ impl Observation<'_> {
             if !ok {
                 return Err("alias CPU ou Limine enfant");
             }
+        }
+        #[cfg(all(test, target_os = "macos"))]
+        if sans_acces {
+            verifier()?;
+            return Ok(titre);
         }
         let passage = || {
             let mut mots = [0; 8];
