@@ -4,7 +4,7 @@ use crate::{
     abi,
     hardware::{
         nvme::Controller,
-        nvme_domain::{Admission, Domain},
+        nvme_domain::{Admission, Domain, Origine},
     },
 };
 mod broker;
@@ -12,7 +12,7 @@ pub(in crate::sched::process) mod profile;
 #[allow(dead_code)]
 #[path = "../../../../user/nvme_protocol.rs"]
 pub(super) mod wire;
-use broker::Broker;
+use broker::{Broker, Suivi};
 
 const IMAGES: [&[u8]; 3] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nvme_driver.bin")),
@@ -344,7 +344,7 @@ impl Actors {
     }
 }
 
-fn session(domain: &mut Domain, mode: u64) -> Result<(), &'static str> {
+fn session(domain: &mut Domain, origine: &Origine, mode: u64) -> Result<(), &'static str> {
     let base = crate::memory::pinned_dma_frames()
         .checked_sub(domain.witness_pages() as u64)
         .ok_or("bilan initial des temoins")?;
@@ -358,7 +358,7 @@ fn session(domain: &mut Domain, mode: u64) -> Result<(), &'static str> {
         app,
     };
     measure("nvme_session");
-    let result = exercise(&actors, domain, mode, base);
+    let result = exercise(&actors, domain, origine, mode, base);
     if !actors.close() {
         return Err("collecte des processus non confirmee");
     }
@@ -371,15 +371,67 @@ fn session(domain: &mut Domain, mode: u64) -> Result<(), &'static str> {
     result
 }
 
+fn fin_suivi(
+    domaine: &Domain,
+    suivi: Option<Suivi<'_>>,
+    pid: u64,
+    epoque: u64,
+    quarantaine: bool,
+) -> Result<(), &'static str> {
+    if let Some(suivi) = suivi {
+        if !suivi.ferme(domaine, quarantaine) {
+            return Err("emprunt terminal discordant");
+        }
+        let etat = if quarantaine { "quarantaine" } else { "retire" };
+        hal::log(format_args!(
+            "NVME emprunt fin pid={pid} epoque={epoque} etat={etat} disponible=false"
+        ));
+    }
+    Ok(())
+}
+
 fn exercise(
     actors: &Actors,
     domain: &mut Domain,
+    origine: &Origine,
     mode: u64,
     base: u64,
 ) -> Result<(), &'static str> {
     let peers = &actors.peers;
     let pid = peers.pids[0].number;
     let resources = domain.prepare(pid).map_err(|_| "preparation VT-d")?;
+    let epoque = resources.epoch;
+    // Le profil en lecture seule place le numéro du pilote dans l'époque
+    // IPC. L'époque du domaine, elle, est délivrée par le moteur VT-d.
+    let suivi = if mode < profile::INIT {
+        let identique = actors.children[0].0 == peers.pids[0]
+            && peers.cfg.iter().all(|c| c[wire::EPOCH] == pid)
+            && with(|s| peers.authorized(s));
+        let Some(suivi) = Suivi::ouvrir(domain, origine, pid, &resources).filter(|_| identique)
+        else {
+            // Le chemin d'échec de run met le domaine en quarantaine.
+            return Err("titulaire ou ressources du domaine discordants");
+        };
+        let vue = domain
+            .emprunter_voisin()
+            .ok_or("emprunt prepare indisponible")?;
+        let (segment, sid, id, classe) = vue.identite();
+        let (bar, etendue) = vue.bar_pci();
+        let (unite, largeur) = vue.unite();
+        let mapping = vue.mapping().1;
+        let did = vue.did().ok_or("contexte du domaine absent")?;
+        let route = if vue.route().is_none() {
+            "inconnue"
+        } else {
+            "declaree"
+        };
+        hal::log(format_args!(
+            "NVME emprunt prepare pid={pid} epoque={epoque} segment={segment} sid={sid} id={id:08x} classe={classe:06x} bar={bar:#x} etendue={etendue} mapping={mapping} unite={unite:#x} largeur={largeur} did={did} route={route}"
+        ));
+        Some(suivi)
+    } else {
+        None
+    };
     if matches!(
         mode,
         profile::REVOKE_BEFORE | profile::REVOKE_AFTER | profile::TIMEOUT_FLUSH | profile::REUSE
@@ -408,6 +460,7 @@ fn exercise(
         domain
             .cancel_prepared()
             .map_err(|_| "retrait du bail avant soumission")?;
+        fin_suivi(domain, suivi, pid, epoque, false)?;
         return Err(reason);
     }
     let frames = domain.pinned();
@@ -424,6 +477,7 @@ fn exercise(
             domain
                 .cancel_prepared()
                 .map_err(|_| "retrait de la preparation non confirme")?;
+            fin_suivi(domain, suivi, pid, epoque, false)?;
             return Err("registres initiaux");
         }
     };
@@ -433,9 +487,16 @@ fn exercise(
             domain
                 .cancel_prepared()
                 .map_err(|_| "retrait de la preparation non confirme")?;
+            fin_suivi(domain, suivi, pid, epoque, false)?;
             return Err("titulaire revoque avant ouverture PCI");
         }
         domain.enable().map_err(|_| "ouverture PCI")?;
+    }
+    if let Some(s) = &suivi {
+        if !s.actif(domain) {
+            return Err("emprunt actif discordant");
+        }
+        hal::log(format_args!("NVME emprunt actif pid={pid} epoque={epoque}"));
     }
     let mut b = Broker::new(controller, mode);
     hal::log(format_args!(
@@ -445,7 +506,18 @@ fn exercise(
         crate::smp::count() - 1,
         crate::smp::index()
     ));
-    if let Err(reason) = supervise(peers, &mut b, mode, domain) {
+    let resultat = supervise(peers, &mut b, mode, domain);
+    // Après une fermeture de canal ou la mort d'un processus, c'est
+    // toujours ce domaine qui conserve les ressources jusqu'au retrait.
+    if let Some(s) = &suivi {
+        if !s.actif(domain) {
+            return Err("bail discordant avant fermeture");
+        }
+        hal::log(format_args!(
+            "NVME emprunt avant_fin pid={pid} epoque={epoque}"
+        ));
+    }
+    if let Err(reason) = resultat {
         // Plus aucune admission utilisateur ne sera examinée. Seules les
         // suppressions de files d'une incarnation sans DMA en cours sont permises.
         let idle = b.close_idle(domain);
@@ -464,6 +536,7 @@ fn exercise(
                 && crate::memory::pinned_dma_frames() == base + frames as u64
                 && domain.prepare(pid).is_err()
         };
+        fin_suivi(domain, suivi, pid, epoque, !idle)?;
         if b.failure.is_some() || matches!(mode, profile::REVOKE_BEFORE | profile::REVOKE_AFTER) {
             actors.wait(u64::from(HZ) * 2);
         } else if mode == wire::REVOKE {
@@ -620,6 +693,7 @@ fn exercise(
         };
     }
     retirement.map_err(|_| "retrait non confirme")?;
+    fin_suivi(domain, suivi, pid, epoque, false)?;
     if !actors.wait(u64::from(HZ) * 5)
         || actors
             .all()
@@ -663,6 +737,7 @@ pub(crate) fn run(mode: u64, admission: Admission) -> bool {
         return false;
     }
     let before = crate::memory::pinned_dma_frames();
+    let origine = admission.origine();
     let [rid, id, class, _bar] = admission.identity();
     let manager = include_bytes!(concat!(env!("OUT_DIR"), "/nvme_manager.bin"));
     for (allowed, expected) in [(rid + 1, abi::DENIED), (0x30, abi::OK)] {
@@ -708,15 +783,15 @@ pub(crate) fn run(mode: u64, admission: Admission) -> bool {
                 .arm_reuse_probe()
                 .map_err(|_| "armement du temoin de reattribution")?;
         }
-        session(&mut domain, mode)?;
+        session(&mut domain, &origine, mode)?;
         if mode == profile::REUSE {
             domain
                 .observe_parked_witnesses()
                 .map_err(|_| "observation entre les incarnations")?;
-            session(&mut domain, profile::RECOVER)?;
+            session(&mut domain, &origine, profile::RECOVER)?;
         }
         if mode == wire::NORMAL {
-            session(&mut domain, mode)?;
+            session(&mut domain, &origine, mode)?;
         }
         if domain.pinned() == 0 {
             domain.finish().map_err(|_| "fermeture du domaine")?;

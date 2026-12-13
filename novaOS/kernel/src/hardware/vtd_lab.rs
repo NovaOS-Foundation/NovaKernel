@@ -196,6 +196,26 @@ pub(super) struct EmpruntNvme<'a> {
 
 #[cfg(feature = "nvme-lab")]
 impl Engine {
+    // La dernière publication reste mémorisée après retrait. Cette
+    // comparaison identifie le bail fermé, sans valoir acquittement de
+    // drainage ni réouverture. Une invalidation en attente reste incertaine.
+    pub(super) fn fin_emprunt(&self, quarantaine: bool, bail: (u64, u64), did: u16) -> bool {
+        let Some((publie, contexte)) = self.publication_nvme else {
+            return false;
+        };
+        let attendu = if quarantaine {
+            State::Closing
+        } else {
+            State::Empty
+        };
+        self.state == attendu
+            && !self.in_queue
+            && self.lease == Some(publie)
+            && (publie.owner(), publie.epoch()) == bail
+            && contexte == did
+            && did != 0
+    }
+
     #[allow(dead_code)]
     pub(super) fn emprunter_nvme(&self, attendu: Lease) -> Option<EmpruntNvme<'_>> {
         // La dernière identité subsiste après retrait pour avancer l'époque.

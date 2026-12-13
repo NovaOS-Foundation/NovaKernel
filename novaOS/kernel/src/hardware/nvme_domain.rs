@@ -177,6 +177,18 @@ pub(crate) struct Admission {
 }
 
 impl Admission {
+    /// À conserver avant de déplacer le BAR et le DRHD dans le domaine.
+    /// Le SID du profil Q35 vient de l'emplacement cible, la base et la
+    /// largeur de l'unité viennent de DMAR. Aucune nouvelle interrogation.
+    pub(crate) fn origine(&self) -> Origine {
+        Origine::relever(
+            &self.bar,
+            (self.drhd.base(), self.drhd.host_bits()),
+            self.drhd.sid(),
+            self.phase2_media,
+        )
+    }
+
     pub(crate) fn identity(&self) -> [u64; 4] {
         [
             u64::from(self.drhd.sid()),
@@ -329,8 +341,41 @@ impl Bar {
     }
 }
 
+/// Données descriptives de l'admission. Ni propriétaire futur ni époque
+/// anticipée. La copie des valeurs ne confère aucun droit d'accès.
+pub(crate) struct Origine {
+    identite: (u16, u16, u32, u32),
+    bar: (u64, u64),
+    unite: (u64, u8),
+    sid: u16,
+    phase2_media: bool,
+}
+
+impl Origine {
+    fn relever(bar: &Bar, unite: (u64, u8), sid: u16, phase2_media: bool) -> Self {
+        Self {
+            identite: bar.identity,
+            bar: (bar.physical, bar.extent),
+            unite,
+            sid,
+            phase2_media,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fictive(
+        inventaire: &[(pci::Address, pci::Function)],
+        unite: (u64, u8),
+        sid: u16,
+        phase2_media: bool,
+    ) -> Option<Self> {
+        let (bar, _) = Bar::admitted(inventaire)?;
+        Some(Self::relever(&bar, unite, sid, phase2_media))
+    }
+}
+
 /// Vue sans mutation ni nouvelle observation matérielle. L'emprunt garde
-/// ensemble le domaine et le bail publié. Seul le banc hôte la consomme.
+/// ensemble le domaine et le bail publié.
 /// Elle ne prouve ni titre par page, ni origine antérieure au démarrage.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct Emprunt<'a> {
@@ -340,6 +385,21 @@ pub(crate) struct Emprunt<'a> {
 }
 
 impl Domain {
+    /// Après préparation réussie, confronter le résultat de la fermeture
+    /// au dernier bail. L'absence de vue seule ne prouve aucun drainage.
+    pub(crate) fn fin_emprunt(&self, quarantaine: bool, bail: (u64, u64), did: u16) -> bool {
+        if self.emprunter_voisin().is_some() || !self.engine.fin_emprunt(quarantaine, bail, did) {
+            return false;
+        }
+        if quarantaine {
+            matches!(self.state, State::Quarantine)
+                && self.lease.is_some_and(|l| (l.owner(), l.epoch()) == bail)
+                && self.memory.as_ref().is_some_and(|m| m.epoch == bail.1)
+        } else {
+            matches!(self.state, State::Parked) && self.lease.is_none() && self.memory.is_none()
+        }
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn emprunter_voisin(&self) -> Option<Emprunt<'_>> {
         if !matches!(self.state, State::Prepared | State::Active) || self.bar.mapped != 2 {
@@ -376,6 +436,34 @@ impl Domain {
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl Emprunt<'_> {
+    /// Le PID vient du groupe de processus. Les adresses de Memory sont
+    /// deux copies du même résultat de prepare, sans nouvelle lecture DMA.
+    pub(crate) fn concorde(&self, origine: &Origine, pid: u64, ressources: &Memory) -> bool {
+        let Some(m) = self.domaine.memory.as_ref() else {
+            return false;
+        };
+        let Memory {
+            phase2_media,
+            epoch,
+            bar,
+            len,
+            cpu,
+            iova,
+        } = ressources;
+        self.identite() == origine.identite
+            && self.bar_pci() == origine.bar
+            && self.unite() == origine.unite
+            && self.moteur.sid == origine.sid
+            && self.bail() == (pid, *epoch)
+            && origine.phase2_media == *phase2_media
+            && m.phase2_media == *phase2_media
+            && m.epoch == *epoch
+            && m.bar == *bar
+            && m.len == *len
+            && m.cpu == *cpu
+            && m.iova == *iova
+    }
+
     pub(crate) fn bar_pci(&self) -> (u64, u64) {
         (self.domaine.bar.physical, self.domaine.bar.extent)
     }

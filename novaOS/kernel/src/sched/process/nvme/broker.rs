@@ -6,6 +6,54 @@ use crate::hardware::nvme::{Command, Completion, Controller, Error as DeviceErro
 use alloc::vec::Vec;
 use wire::*;
 
+// Debut suivi emprunt.
+use crate::hardware::nvme::Memory;
+use crate::hardware::nvme_domain::{Domain, Origine};
+
+/// Ne conserve ni vue du domaine ni capacité. Chaque borne exige un
+/// nouvel emprunt. L'époque DMA vient de prepare, celle de l'IPC du PID.
+pub(super) struct Suivi<'a> {
+    origine: &'a Origine,
+    ressources: &'a Memory,
+    pid: u64,
+    did: u16,
+}
+
+impl<'a> Suivi<'a> {
+    pub(super) fn ouvrir(
+        domaine: &Domain,
+        origine: &'a Origine,
+        pid: u64,
+        ressources: &'a Memory,
+    ) -> Option<Self> {
+        let vue = domaine.emprunter_voisin()?;
+        if vue.actif() || !vue.concorde(origine, pid, ressources) {
+            return None;
+        }
+        Some(Self {
+            origine,
+            ressources,
+            pid,
+            did: vue.did()?,
+        })
+    }
+
+    pub(super) fn actif(&self, domaine: &Domain) -> bool {
+        domaine.emprunter_voisin().is_some_and(|vue| {
+            vue.actif()
+                && vue.did() == Some(self.did)
+                && vue.concorde(self.origine, self.pid, self.ressources)
+        })
+    }
+
+    /// Une révocation IPC ne clôt pas le domaine. Consommer le suivi
+    /// au retour du retrait ou de la mise en quarantaine du même bail.
+    pub(super) fn ferme(self, domaine: &Domain, quarantaine: bool) -> bool {
+        domaine.fin_emprunt(quarantaine, (self.pid, self.ressources.epoch), self.did)
+    }
+}
+// Fin suivi emprunt.
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Reserved,
