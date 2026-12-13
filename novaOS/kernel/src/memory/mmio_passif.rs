@@ -87,7 +87,8 @@ impl Etendue {
 pub(crate) mod temps;
 #[derive(Default)]
 pub(crate) struct Traces {
-    #[cfg(all(test, emprunt_nvme, target_os = "macos"))]
+    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(emprunt_nvme)]
     journal_nvme: passe_nvme::Journal,
     pub temps:temps::Mesures,
     pub versions:core::cell::RefCell<alloc::vec::Vec<(u64,u32,u32)>>,
@@ -633,7 +634,8 @@ impl Observation<'_> {
     // retirée avant l'allocation de la file de bus ou le mapping suivant.
     pub(crate) fn recenser(&self, h: &Pont) -> Releve<natives::Bilan> {
         let b=self.inventorier_cpu(h)?;
-        #[cfg(all(test, emprunt_nvme, target_os = "macos"))]
+        #[cfg(all(test, target_os = "macos"))]
+        #[cfg(emprunt_nvme)]
         self.traces.veto_final_nvme();
         if let Some(e)=self.traces.veto_materiel(){return Err(e)}
         Ok(b)
@@ -641,7 +643,8 @@ impl Observation<'_> {
 
     // Ce résultat privé ne sort que vers le contrôle de la lecture chipset.
     fn inventorier_cpu(&self,h:&Pont)->Releve<natives::Bilan> {
-        #[cfg(all(test, emprunt_nvme, target_os = "macos"))]
+        #[cfg(all(test, target_os = "macos"))]
+        #[cfg(emprunt_nvme)]
         self.traces.interdire_reentree_nvme()?;
         // Une seconde passe réussie ne réhabilite jamais un inventaire qui
         // a déjà divergé pendant cette observation.
@@ -710,7 +713,8 @@ impl Observation<'_> {
                     // Revalider les fenêtres, bus et contrôle avant toute suite de VSEC.
                     self.route_independante(h,bus,&etendues)?;
                 }
-                #[cfg(all(test, emprunt_nvme, target_os = "macos"))]
+                #[cfg(all(test, target_os = "macos"))]
+                #[cfg(emprunt_nvme)]
                 let visite_nvme = (self.traces.commencer_visite(a)?, divergences);
                 let lecture = self.page_chipset(p, true, |va| {
                     let lire=|o:usize| {
@@ -835,7 +839,8 @@ impl Observation<'_> {
                         inventaire.push(vue);
                     }
                 }
-                #[cfg(all(test, emprunt_nvme, target_os = "macos"))]
+                #[cfg(all(test, target_os = "macos"))]
+                #[cfg(emprunt_nvme)]
                 self.traces.finir_visite(a, visite_nvme.0, &resultat, f.is_some(), divergences != visite_nvme.1)?;
                 match (route,resultat) {
                     (_,Ok(Some(v)))=>Ok(Some(natives::Passage::Complet(v))),
@@ -1510,10 +1515,12 @@ pub(crate) mod mac_passif;
 
 // Seulement dans l'assemblage de contrôle sur hôte. Le journal conserve
 // des issues par adresse. La seule Vue empruntable vit le temps du rappel.
-#[cfg(all(test, emprunt_nvme, target_os = "macos"))]
+#[cfg(all(test, target_os = "macos"))]
+#[cfg(emprunt_nvme)]
 pub(crate) use passe_nvme::{ClePasse, PasseNvme, VisiteNvme};
 
-#[cfg(all(test, emprunt_nvme, target_os = "macos"))]
+#[cfg(all(test, target_os = "macos"))]
+#[cfg(emprunt_nvme)]
 mod passe_nvme {
     use super::{Observation, Pont, Releve, Traces, natives};
     use alloc::vec::Vec;
