@@ -1098,7 +1098,7 @@ mod controle_froid {
         }
 
         impl<'a> Prise<'a> {
-            pub(crate) fn confronter(self, etat: &Etat<'_>) -> Controle<Confronte<'a>> {
+            fn verifier_pi(&self, etat: &Etat<'_>) -> Controle<()> {
                 let d = self.0.origine;
                 self.0.periode.verifier()?;
                 if d.epoque != etat.epoque
@@ -1110,7 +1110,541 @@ mod controle_froid {
                 }
                 // Les concurrents, le parent, chaque page et les cinq protections
                 // restent contrôlés par la délégation. Ce résultat ne vaut pas Gel.
+                Ok(())
+            }
+
+            pub(crate) fn confronter(self, etat: &Etat<'_>) -> Controle<Confronte<'a>> {
+                self.verifier_pi(etat)?;
+                // Seule la fonction fictive déjà fixée par le banc historique
+                // emprunte cette voie. Son adresse ne confère aucune autorité.
+                if self.0.origine.enfant.adresse != (0, 0, 8) {
+                    return Err("perimetre partage requis");
+                }
                 Ok(Confronte(self.0))
+            }
+        }
+
+        // Cette branche reçoit deux vues distinctes avant le gel. L'inventaire
+        // PCI et la DMAR ne créent ni titulaire, ni preuve de non-interférence.
+        // Aucun fournisseur dans les entrées physiques ou le banc Q35 actuel.
+        #[cfg_attr(feature = "ethernet-oem-froid-ram", allow(dead_code))]
+        pub(crate) mod partage_froid {
+            use super::{Confronte, Controle, Epoque, Etat, Prise};
+            use novaos_vtd_multi::{
+                Adresse, Fonction, Inventaire, Refus,
+                remise_plateforme::{
+                    Vue,
+                    partage::{Chronique, Mesure, voisin::Ressources},
+                },
+            };
+
+            // La vue de l'autorité doit avoir été établie indépendamment de
+            // Releve. Elle désigne les usagers en place, pas de futur bail.
+            pub(crate) struct Source<'a> {
+                pub epoque: Epoque,
+                pub vue: Vue<'a>,
+                pub garde: [u8; 32],
+                pub stockage: [u8; 32],
+                pub voisin: Ressources,
+            }
+
+            // L'observateur du stockage couvre [0, maintenant), y compris
+            // remplacements et retours aux mêmes valeurs. La mesure distincte
+            // ne peut être tirée de la seule chronique de l'unité.
+            pub(crate) struct Continuite<'a> {
+                pub epoque: Epoque,
+                pub journal: &'a Chronique,
+                pub maintenant: u64,
+                pub stockage: [u8; 32],
+                pub voisin: Ressources,
+                pub mesure: Mesure,
+            }
+
+            pub(crate) struct Releve<'a> {
+                pub dmar: &'a [u8],
+                pub fonctions: &'a [Fonction],
+                pub cible: Adresse,
+                pub pci: Option<(u32, u32)>,
+                pub nvme: Adresse,
+                pub epoque: Option<Epoque>,
+            }
+
+            #[derive(Debug, PartialEq, Eq)]
+            pub(crate) struct Diagnostic {
+                pub unite: u64,
+                pub fonctions: usize,
+                pub irq: usize,
+                pub reservations: usize,
+                pub source: bool,
+                pub alias: bool,
+                pub couverture: Option<bool>,
+                pub epoque: Option<bool>,
+                pub nvme: Option<bool>,
+            }
+
+            impl Diagnostic {
+                pub(crate) fn motif(&self) -> Option<&'static str> {
+                    if !self.source {
+                        Some("source de perimetre absente")
+                    } else if self.epoque != Some(true) {
+                        Some("epoque de partage inconnue ou discordante")
+                    } else if !self.alias {
+                        Some("titulaires inconnus ou discordants")
+                    } else if self.couverture != Some(true) {
+                        Some("couverture de partage incomplete")
+                    } else if self.nvme != Some(true) {
+                        Some("continuite NVMe inconnue ou discordante")
+                    } else {
+                        None
+                    }
+                }
+            }
+
+            // Comparer des multiensembles sans dépendre de l'ordre des lignes,
+            // sans nouvelle allocation et sans masquer des doublons.
+            fn memes<T: PartialEq>(a: impl Iterator<Item = T> + Clone, b: &[T]) -> bool {
+                a.clone().count() == b.len()
+                    && b.iter().all(|x| {
+                        a.clone().filter(|y| y == x).count() == b.iter().filter(|&y| y == x).count()
+                    })
+            }
+
+            fn derniere_adresse(debut: u64, octets: u64) -> Option<u64> {
+                if debut == 0 || (debut | octets) & 4095 != 0 {
+                    return None;
+                }
+                debut.checked_add(octets.checked_sub(1)?)
+            }
+
+            impl Source<'_> {
+                fn couvre(&self, f: &Fonction, nvme: Adresse) -> bool {
+                    let sid = f.adresse.rid;
+                    let v = self.vue;
+                    let Some(a) = v.consommateurs.iter().find(|a| a.sid == sid) else {
+                        return false;
+                    };
+                    f.adresse.segment == v.lien.segment
+                        && f.titulaire == Some(Adresse { segment: v.lien.segment, rid: a.alias })
+                        && (sid == v.lien.cible) == (a.alias == v.lien.cible)
+                        && (f.adresse != nvme || a.alias == sid)
+                        && a.domaine != 0
+                        && a.contrat != [0; 32]
+                        && v.consommateurs
+                            .iter()
+                            .all(|b| (b.alias == a.alias) == (b.domaine == a.domaine))
+                }
+
+                fn continuite(&self, nvme: Adresse, c: &Continuite<'_>) -> bool {
+                    let r = self.voisin;
+                    let m = c.mesure;
+                    c.epoque == self.epoque
+                        && self.stockage != [0; 32]
+                        && self.stockage == c.stockage
+                        && r == c.voisin
+                        && r.adresse == nvme
+                        && r.unite == self.vue.lien.unite
+                        && r.did != 0
+                        && r.index < 256 // profil IRTA de partage
+                        && (32..255).contains(&r.vecteur)
+                        && r.destination != u32::MAX
+                        && derniere_adresse(r.bar.debut, r.bar.octets).is_some()
+                        && self.vue.consommateurs.iter().any(|a| a.sid == nvme.rid && a.domaine == r.did)
+                        && m.debut == 0
+                        && m.fin == c.maintenant
+                        && r.generation != 0
+                        && m.generation == r.generation
+                        && m.incidents == 0
+                        && m.piece != [0; 32]
+                        && c.journal.lire(c.maintenant).is_some_and(|lignes| {
+                            lignes.iter().all(|x| {
+                                x.lien == self.vue.lien
+                                    && x.garde == self.garde
+                                    && !x.pieces.contains(&m.piece)
+                            })
+                        })
+                }
+            }
+
+            impl Releve<'_> {
+                pub(crate) fn examiner(
+                    &self,
+                    source: Option<&Source<'_>>,
+                    continuite: Option<&Continuite<'_>>,
+                ) -> Result<Diagnostic, Refus> {
+                    // Conserver le diagnostic des pièces partielles. Ne jamais
+                    // remplacer le titulaire inconnu d'une fonction par son RID.
+                    let alias = self.fonctions.iter().all(|f| f.titulaire.is_some())
+                        && match Inventaire::decouvrir_groupes(&[self.dmar], self.fonctions) {
+                            Ok(_) => true,
+                            Err(Refus::Alias) => false,
+                            Err(e) => return Err(e),
+                        };
+                    let d = novaos_vtd_multi::decrire(self.dmar, self.fonctions)?;
+                    let unite_de = |adresse, classe| {
+                        self.fonctions
+                            .iter()
+                            .zip(&d.affectations)
+                            .find(|(f, _)| {
+                                f.adresse == adresse && f.classe == classe && f.pont.is_none()
+                            })
+                            .map(|(_, u)| *u)
+                    };
+                    let unite = unite_de(self.cible, 0x020000).ok_or(Refus::Role)?;
+                    if self.nvme.segment != self.cible.segment
+                        || unite_de(self.nvme, 0x010802) != Some(unite)
+                    {
+                        return Err(Refus::Stockage);
+                    }
+                    let membres = self
+                        .fonctions
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| d.affectations[*i] == unite);
+                    let irq = d.sources_irq.iter().filter(|s| s.unite == unite).copied();
+                    let reservations = membres.clone().flat_map(|(i, f)| {
+                        d.reservations
+                            .iter()
+                            .filter_map(move |(g, p)| g.contient(i).then_some((f.adresse.rid, *p)))
+                    });
+                    let fonctions = membres.clone().count();
+                    let couverture = source.map(|s| {
+                        let v = s.vue;
+                        let l = v.lien;
+                        l.unite == unite
+                            && l.segment == self.cible.segment
+                            && l.cible == self.cible.rid
+                            && l.rtaddr != 0
+                            && l.rtaddr & 4095 == 0
+                            && l.gsts & 0xc780_0000 == 0xc700_0000
+                            && ![l.carte_finale, l.titulaire, l.perimetre].contains(&[0; 32])
+                            && v.consommateurs.len() == fonctions
+                            && membres.clone().all(|(_, f)| s.couvre(f, self.nvme))
+                            && !irq
+                                .clone()
+                                .any(|i| membres.clone().any(|(_, f)| f.adresse == i.adresse))
+                            && !reservations.clone().any(|(sid, _)| sid == l.cible)
+                            && memes(irq.clone(), v.irq)
+                            && memes(reservations.clone(), v.reservations)
+                    });
+                    Ok(Diagnostic {
+                        unite,
+                        fonctions,
+                        irq: irq.count(),
+                        reservations: reservations.count(),
+                        source: source.is_some(),
+                        alias,
+                        couverture,
+                        epoque: self.epoque.zip(source).map(|(e, s)| {
+                            e == s.epoque
+                                && e.boot != [0; 32]
+                                && e.producteur != [0; 32]
+                                && e.generation != 0
+                                && s.vue.lien.boot == e.boot
+                                && s.vue.lien.generation == e.generation
+                        }),
+                        nvme: source.zip(continuite).map(|(s, c)| s.continuite(self.nvme, c)),
+                    })
+                }
+            }
+
+            impl<'a> Prise<'a> {
+                pub(crate) fn confronter_partage(
+                    self,
+                    etat: &Etat<'_>,
+                    releve: &Releve<'_>,
+                    source: Option<&Source<'_>>,
+                    continuite: Option<&Continuite<'_>>,
+                ) -> Controle<Confronte<'a>> {
+                    self.verifier_pi(etat)?;
+                    let d = releve
+                        .examiner(source, continuite)
+                        .map_err(|_| "inventaire de partage invalide")?;
+                    if let Some(motif) = d.motif() {
+                        return Err(motif);
+                    }
+                    let o = self.0.origine;
+                    let (segment, bus, devfn) = o.enfant.adresse;
+                    if d.unite != o.unite
+                        || releve.epoque != Some(o.epoque)
+                        || releve.cible.segment != segment
+                        || releve.cible.rid != u16::from_be_bytes([bus, devfn])
+                        || o.enfant.classe >> 8 != 0x020000
+                        || releve.pci != Some((o.enfant.ident, o.enfant.classe))
+                    {
+                        return Err("origine hors perimetre partage");
+                    }
+                    // Seuls le périmètre et le chevauchement sont vérifiés
+                    // ici. Les détenteurs et attributs de chaque page restent
+                    // à établir par la délégation sous gel.
+                    let (debut, octets) = o.enfant.bar;
+                    let v = source.ok_or("source de perimetre absente")?.voisin.bar;
+                    let disjoints = derniere_adresse(debut, octets)
+                        .zip(derniere_adresse(v.debut, v.octets))
+                        .is_some_and(|(fin, fin_v)| fin < v.debut || fin_v < debut);
+                    if !disjoints {
+                        return Err("barres du partage incompatibles");
+                    }
+                    self.0.periode.verifier()?;
+                    Ok(Confronte(self.0))
+                }
+            }
+
+            #[cfg(all(test, not(feature = "ethernet-oem-froid-ram")))]
+            mod tests {
+                use super::*;
+                use novaos_vtd_multi::{
+                    Plage, SourceInterruption,
+                    remise_plateforme::{Consommateur, Liaison, partage::Evenement::*},
+                };
+
+                #[test]
+                fn admission_avant_gel_du_perimetre_partage() {
+                    // Seulement des entrées de test du décodeur et du journal
+                    // existants. Ni titulaires ni chronologie des PC réels.
+                    let adresse = |rid| Adresse { segment: 0, rid };
+                    let pci = [(0xfe, 0xfe), (16, 16), (24, 24)].map(|(rid, maitre)| Fonction {
+                        adresse: adresse(rid),
+                        titulaire: Some(adresse(maitre)),
+                        classe: match rid {
+                            0xfe => 0x020000,
+                            16 => 0x010802,
+                            _ => 0x0c0330,
+                        },
+                        pont: None,
+                    });
+                    let e =
+                        Epoque { boot: [17; 32], generation: 1, cle_efi: 40, producteur: [8; 32] };
+                    let mut dmar = [0u8; 104];
+                    dmar[..4].copy_from_slice(b"DMAR");
+                    dmar[4] = 104;
+                    dmar[8] = 1;
+                    dmar[36] = 47;
+                    dmar[37] = 1;
+                    dmar[50] = 24;
+                    dmar[52] = 1;
+                    dmar[56..64].copy_from_slice(&0xfed9_1000u64.to_le_bytes());
+                    dmar[64..72].copy_from_slice(&[3, 8, 0, 0, 2, 0, 30, 7]);
+                    dmar[72] = 1;
+                    dmar[74] = 32;
+                    dmar[80..88].copy_from_slice(&0x7000u64.to_le_bytes());
+                    dmar[88..96].copy_from_slice(&0x7fffu64.to_le_bytes());
+                    dmar[96..].copy_from_slice(&[1, 8, 0, 0, 0, 0, 3, 0]);
+                    dmar[9] = 0u8.wrapping_sub(dmar.iter().copied().fold(0u8, u8::wrapping_add));
+                    let releve = Releve {
+                        dmar: &dmar,
+                        fonctions: &pci,
+                        cible: adresse(0xfe),
+                        nvme: adresse(16),
+                        pci: Some((0x15fc_8086, 0x0200_0020)),
+                        epoque: Some(e),
+                    };
+                    let lien = Liaison {
+                        boot: [17; 32],
+                        carte_finale: [2; 32],
+                        generation: 1,
+                        titulaire: [3; 32],
+                        segment: 0,
+                        unite: 0xfed9_1000,
+                        cible: 0xfe,
+                        rtaddr: 0x1000,
+                        gsts: 0xc700_0000,
+                        perimetre: [4; 32],
+                    };
+                    let membres = [(24, 3), (16, 2), (0xfe, 1)].map(|(sid, domaine)| {
+                        Consommateur { sid, alias: sid, domaine, contrat: [domaine as u8; 32] }
+                    });
+                    let irq = [SourceInterruption {
+                        adresse: adresse(0xf7),
+                        pci_visible: false,
+                        type_portee: 3,
+                        numero: 2,
+                        unite: 0xfed9_1000,
+                    }];
+                    let reservations = [(24, Plage { debut: 0x7000, octets: 4096 })];
+                    let vue = Vue {
+                        lien,
+                        consommateurs: &membres,
+                        irq: &irq,
+                        reservations: &reservations,
+                    };
+                    let voisin = Ressources {
+                        adresse: adresse(16),
+                        unite: 0xfed9_1000,
+                        did: 2,
+                        bar: Plage { debut: 0x9000, octets: 4096 },
+                        index: 4,
+                        vecteur: 0x51,
+                        destination: 3,
+                        generation: 7,
+                    };
+                    let s = Source { vue, epoque: e, garde: [5; 32], stockage: [6; 32], voisin };
+                    let mut j =
+                        Chronique::nouvelle(Liaison { carte_finale: [0; 32], ..lien }, [5; 32]);
+                    for (i, phase) in [Initial { cle: 40 }, Sortie { cle: 40 }, Relais, Controle]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        j.ajouter(
+                            phase,
+                            [2; 32],
+                            [1, 2, 3, 4].map(|n| Mesure {
+                                debut: i as u64,
+                                fin: i as u64 + 1,
+                                generation: 1,
+                                incidents: 0,
+                                piece: [4 * i as u8 + n; 32],
+                            }),
+                        )
+                        .unwrap();
+                    }
+                    let c = Continuite {
+                        journal: &j,
+                        maintenant: 4,
+                        voisin,
+                        epoque: e,
+                        stockage: [6; 32],
+                        mesure: Mesure {
+                            debut: 0,
+                            fin: 4,
+                            generation: 7,
+                            incidents: 0,
+                            piece: [21; 32],
+                        },
+                    };
+                    let controler = |r: &Releve<'_>,
+                                     s: Option<&Source<'_>>,
+                                     c: Option<&Continuite<'_>>| {
+                        use super::super::{Enfant, Periode, prendre, tests::source};
+                        // Guichet à usage unique et désignation PI indépendante
+                        // pour chaque appel. Aucun accès à une ressource.
+                        let periode = Periode::laboratoire();
+                        let mut origine = source(&[1; 40]);
+                        origine.epoque = e;
+                        origine.enfant.adresse = (0, 0, 0xfe);
+                        let mut piece = Some(periode.emettre(origine).unwrap());
+                        let etat = Etat {
+                            epoque: e,
+                            carte: &[1; 40],
+                            pas: 40,
+                            concurrents: &[],
+                            enfant: Enfant {
+                                racine: (0x7000_0000, 0x2000_0000),
+                                bar: (0x8000_0000, 0x20000),
+                                adresse: (0, 0, 0xfe),
+                                ident: 0x15fc_8086,
+                                classe: 0x0200_0020,
+                            },
+                        };
+                        let refus =
+                            prendre(&mut piece).unwrap().confronter_partage(&etat, r, s, c).err();
+                        assert!(prendre(&mut piece).is_err());
+                        refus
+                    };
+                    let verifier =
+                        |s: &Source<'_>, c: Option<&Continuite<'_>>| controler(&releve, Some(s), c);
+                    assert_eq!(verifier(&s, Some(&c)), None);
+                    assert_eq!(
+                        controler(&releve, None, Some(&c)),
+                        Some("source de perimetre absente")
+                    );
+                    assert_eq!(verifier(&s, None), Some("continuite NVMe inconnue ou discordante"));
+                    let autre = Releve { pci: Some((0x15fc_8086, 0x0200_0021)), ..releve };
+                    assert_eq!(
+                        controler(&autre, Some(&s), Some(&c)),
+                        Some("origine hors perimetre partage")
+                    );
+                    let mut incomplet = membres;
+                    incomplet[0] = membres[1]; // même cardinal et même NIC
+                    let fausse_irq = [SourceInterruption { numero: 1, ..irq[0] }];
+                    let autre_portee = [(16, reservations[0].1)];
+                    for partielle in [
+                        Vue { consommateurs: &incomplet, ..vue },
+                        Vue { consommateurs: &membres[1..], ..vue },
+                        Vue { irq: &fausse_irq, ..vue },
+                        Vue { reservations: &autre_portee, ..vue },
+                        Vue { irq: &[], ..vue },
+                        Vue { reservations: &[], ..vue },
+                    ] {
+                        assert_eq!(
+                            verifier(&Source { vue: partielle, ..s }, Some(&c)),
+                            Some("couverture de partage incomplete")
+                        );
+                    }
+                    // Alias valide pour le décodeur mais le NVMe n'est
+                    // plus le titulaire de sa propre fonction. Même domaine.
+                    let mut autre_pci = pci;
+                    autre_pci[1].titulaire = Some(adresse(24));
+                    let mut autres = membres;
+                    autres[1].alias = 24;
+                    autres[0].domaine = 2;
+                    let autre = Releve { fonctions: &autre_pci, ..releve };
+                    let confus = Source { vue: Vue { consommateurs: &autres, ..vue }, ..s };
+                    let alias = controler(&autre, Some(&confus), Some(&c));
+                    let croise =
+                        Ressources { bar: Plage { debut: 0x8001_f000, octets: 8192 }, ..voisin };
+                    let bar = verifier(
+                        &Source { voisin: croise, ..s },
+                        Some(&Continuite { voisin: croise, ..c }),
+                    );
+                    assert_eq!(
+                        (alias, bar),
+                        (
+                            Some("couverture de partage incomplete"),
+                            Some("barres du partage incompatibles")
+                        )
+                    );
+                    let contigu =
+                        Ressources { bar: Plage { debut: 0x8002_0000, octets: 4096 }, ..voisin };
+                    assert_eq!(
+                        verifier(
+                            &Source { voisin: contigu, ..s },
+                            Some(&Continuite { voisin: contigu, ..c })
+                        ),
+                        None
+                    );
+                    let mut sans_alias = pci;
+                    sans_alias[2].titulaire = None;
+                    assert_eq!(
+                        Releve { fonctions: &sans_alias, ..releve }
+                            .examiner(Some(&s), Some(&c))
+                            .unwrap()
+                            .motif(),
+                        Some("titulaires inconnus ou discordants")
+                    );
+                    let mut autre = e;
+                    autre.cle_efi += 1;
+                    assert_eq!(
+                        verifier(&Source { epoque: autre, ..s }, Some(&c)),
+                        Some("epoque de partage inconnue ou discordante")
+                    );
+                    for incertaine in [
+                        Continuite { stockage: [10; 32], ..c },
+                        Continuite { epoque: autre, ..c },
+                        Continuite { voisin: Ressources { did: 1, ..voisin }, ..c },
+                        Continuite { mesure: Mesure { incidents: 1, ..c.mesure }, ..c },
+                        Continuite { mesure: Mesure { debut: 1, ..c.mesure }, ..c },
+                        Continuite { mesure: Mesure { fin: 3, ..c.mesure }, ..c },
+                        Continuite { mesure: Mesure { piece: [1; 32], ..c.mesure }, ..c },
+                    ] {
+                        assert_eq!(
+                            verifier(&s, Some(&incertaine)),
+                            Some("continuite NVMe inconnue ou discordante")
+                        );
+                    }
+                    let autre_garde = Source { garde: [18; 32], ..s };
+                    assert!(verifier(&autre_garde, Some(&c)).is_some());
+                    let mesure = c.mesure;
+                    j.perdre();
+                    let perdu = Continuite {
+                        journal: &j,
+                        maintenant: 4,
+                        voisin,
+                        epoque: e,
+                        stockage: [6; 32],
+                        mesure,
+                    };
+                    assert!(verifier(&s, Some(&perdu)).is_some());
+                }
             }
         }
 
@@ -1284,7 +1818,7 @@ mod controle_froid {
                 }
             }
 
-            fn source(carte: &[u8]) -> Origine<'_> {
+            pub(super) fn source(carte: &[u8]) -> Origine<'_> {
                 Origine {
                     epoque: Epoque {
                         boot: [9; 32],
