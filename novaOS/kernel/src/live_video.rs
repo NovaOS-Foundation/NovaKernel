@@ -13,7 +13,7 @@ pub const SMP: u64 = 8;
 const TERMINE: u64 = 16;
 const SANS_ECRAN: u64 = 256;
 const LARGEUR: usize = 256;
-const HAUTEUR: usize = if cfg!(feature = "live-logs-6c") { 379 } else if cfg!(feature = "live-apic-6b1") { 366 } else if cfg!(feature = "live-smp-6b") { 232 } else { 88 };
+const HAUTEUR: usize = if cfg!(feature = "dynabook-remise") { 8 * 13 } else if cfg!(feature = "live-logs-6c") { 379 } else if cfg!(feature = "live-apic-6b1") { 366 } else if cfg!(feature = "live-smp-6b") { 232 } else { 88 };
 
 // Bits 0..4 : jalons, bit 8 : sans vidéo, bits 16..23 : premier refus.
 #[unsafe(no_mangle)]
@@ -291,4 +291,20 @@ pub(crate) fn prendre_surface() -> Option<Screen> {
     let mut sortie = None;
     surface(|slot| sortie = slot.take());
     sortie
+}
+
+#[cfg(feature = "dynabook-remise")]
+pub(crate) fn refus_dynabook(motif: &'static [u8]) {
+    surface(|slot| {
+        if let Some(s) = slot {
+            ligne(s, 0, b"DYNABOOK - BSP INATTENDU");
+            ligne(s, 1, motif);
+            ligne(s, 2, b"PE prive sans remise");
+            ligne(s, 3, b"DMA et IRQ inconnus");
+            ligne(s, 4, b"NVMe et maitres non verifies");
+            ligne(s, 5, b"Exclusivite BAR non prouvee");
+            ligne(s, 6, b"Repos MAC PHY inconnu");
+            ligne(s, 7, b"ARRET - aucune prise I219");
+        }
+    });
 }

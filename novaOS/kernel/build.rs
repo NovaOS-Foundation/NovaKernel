@@ -11,6 +11,16 @@ use std::{
 };
 
 fn main() {
+    if env::var_os("CARGO_FEATURE_DYNABOOK_REMISE").is_some() {
+        assert_eq!(env::var("TARGET").unwrap(), "x86_64-unknown-none",
+                   "Diagnostic Dynabook réservé à x86_64 natif");
+        for (nom, _) in env::vars_os() {
+            if let Some(f) = nom.to_str().and_then(|n| n.strip_prefix("CARGO_FEATURE_")) {
+                assert!(matches!(f, "DYNABOOK_REMISE" | "LIVE_VIDEO_6A"),
+                        "Diagnostic Dynabook incompatible avec {}", f);
+            }
+        }
+    }
     if env::var_os("CARGO_FEATURE_NVME_REGISTRE_LAB").is_some() {
         assert_eq!(env::var("TARGET").unwrap(), "x86_64-unknown-none", "Registre NVMe réservé à Q35");
         for (nom, _) in env::vars_os() {

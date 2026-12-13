@@ -74,7 +74,20 @@ use hardware::framebuffer;
 
 const BANNER: &str = concat!("NovaOS v", env!("CARGO_PKG_VERSION"));
 
+// Le PE de diagnostic retourne avant EBS. Un lancement indépendant de cet
+// ELF reste fermé, même avec la bonne sélection et la réponse Keep IOMMU.
+// Aucune requête MP, initialisation HAL, découverte PCI ou liaison MAC.
+#[cfg(feature = "dynabook-remise")]
+#[unsafe(no_mangle)]
+pub extern "C" fn nova_start() -> ! {
+    let motif = boot::nova_dynabook_refus();
+    live_video::debut();
+    live_video::refus_dynabook(motif);
+    hal::cpu::park_local()
+}
+
 // Sûreté : seul symbole d’entrée, désigné par ENTRY dans le script de liaison.
+#[cfg(not(feature = "dynabook-remise"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nova_start() -> ! {
     #[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
@@ -542,6 +555,13 @@ fn interactive(
     }
 }
 
+#[cfg(feature = "dynabook-remise")]
+#[panic_handler]
+fn panic(_: &PanicInfo<'_>) -> ! {
+    hal::cpu::park_local()
+}
+
+#[cfg(not(feature = "dynabook-remise"))]
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     hal::interrupts::mask();

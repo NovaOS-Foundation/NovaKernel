@@ -45,6 +45,8 @@ novafs-t5-cut = ["novafs-transactions-t5-probe"]
 novafs-transactions-t5-probe = ["novafs-transactions-t3-probe"]
 novafs-transactions-t3-probe = ["novafs-transactions-t3"]
 live-video-6a = []
+# Contre-épreuve BSP du prédiagnostic EFI privé. Aucune entrée d'activation.
+dynabook-remise = ["live-video-6a"]
 live-smp-6b = ["live-video-6a"]
 live-smp-6b-pannes = ["live-smp-6b"]
 live-apic-6b1 = ["live-smp-6b"]

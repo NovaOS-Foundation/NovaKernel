@@ -52,7 +52,7 @@ macro_rules! request {
 // Limine 10.8.5 désactive les remappeurs x86 avant le saut si cette requête
 // manque. La crate 0.5 ne déclare pas encore ce type. Le dernier mot est la
 // réponse écrite par le chargeur. Son acquittement ne prouve pas l'isolation.
-#[cfg(all(target_arch = "x86_64", any(feature = "live-logs-6c", feature = "input-6d-xhci", feature = "live-admission-a8", feature = "retrait-efi-ram")))]
+#[cfg(all(target_arch = "x86_64", any(feature = "live-logs-6c", feature = "input-6d-xhci", feature = "live-admission-a8", feature = "retrait-efi-ram", feature = "dynabook-remise")))]
 #[used]
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".limine_requests")]
@@ -178,10 +178,14 @@ request!(MODE: PagingModeRequest = PagingModeRequest::new().with_max_mode(Mode::
 #[cfg(all(target_arch = "x86_64", any(feature = "live-smp-6b", feature = "vtd-natif-q35")))]
 request!(MP: limine::request::MpRequest = limine::request::MpRequest::new().with_flags(limine::mp::RequestFlags::X2APIC));
 #[cfg(not(all(target_arch = "x86_64", any(feature = "live-smp-6b", feature = "vtd-natif-q35"))))]
+#[cfg(not(feature = "dynabook-remise"))]
 request!(MP: limine::request::MpRequest = limine::request::MpRequest::new());
 pub(crate) fn processors() -> Option<&'static limine::response::MpResponse> {
     assert!(!RETIRED.load(core::sync::atomic::Ordering::Acquire));
-    MP.get_response()
+    #[cfg(not(feature = "dynabook-remise"))]
+    { MP.get_response() }
+    #[cfg(feature = "dynabook-remise")]
+    { None }
 }
 
 request!(CMDLINE: ExecutableCmdlineRequest = ExecutableCmdlineRequest::new());
@@ -375,8 +379,23 @@ pub(crate) fn origine_usb() -> Result<crate::admission_a8::usb::Origine, &'stati
     Origine::lire(&copie)
 }
 
-#[cfg(all(target_arch = "x86_64", feature = "retrait-efi-ram"))]
+#[cfg(all(target_arch = "x86_64", any(feature = "retrait-efi-ram", feature = "dynabook-remise")))]
 pub(crate) fn maintien_demande() -> bool {
     // Réponse Limine lue par le BSP avant restitution des pages du chargeur.
     unsafe { core::ptr::read_volatile(&raw const NOVA6C_KEEP_IOMMU[5]) != 0 }
+}
+
+// Le PE ne cède jamais la main. Aucun format de preuve positive n'existe
+// dans ce lot. Ce contrôle en profondeur n'accorde aucun droit au BSP.
+#[cfg(feature = "dynabook-remise")]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub(crate) fn nova_dynabook_refus() -> &'static [u8] {
+    if BASE.loaded_revision() != Some(3) || scenario() != b"dynabook-remise-v1" {
+        b"Selection refusee"
+    } else if !maintien_demande() {
+        b"Keep IOMMU absent"
+    } else {
+        b"Transition non justifiee"
+    }
 }
