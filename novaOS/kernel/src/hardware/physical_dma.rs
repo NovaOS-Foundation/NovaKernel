@@ -714,6 +714,8 @@ mod controle_froid {
                 Confronte, Controle, Epoque, Etat, Periode, Prise, TitreFroid, TitreTardif, Token,
                 partage_froid::{Continuite, Releve, Source},
             };
+            #[cfg(emprunt_nvme)]
+            use crate::rapport::natives;
             use novaos_vtd_multi::{
                 Adresse, Inventaire, Perimetre, ProfilUnite,
                 remise_plateforme::{
@@ -758,6 +760,15 @@ mod controle_froid {
                 pub origine: ([u8; 32], [u8; 32]),
             }
 
+            // Le responsable de la période doit rattacher le parcours au
+            // stockage courant. Aucun de ces champs ne vient du relevé PCI.
+            #[cfg(emprunt_nvme)]
+            #[derive(Clone, Copy)]
+            pub(crate) struct PeriodeBar {
+                pub bail: (u64, u64),
+                pub origine: ([u8; 32], [u8; 32]),
+            }
+
             // Les deux sources de la projection suivent la même règle de
             // complétude. L'époque du bail local n'est pas, à elle seule,
             // l'attribution des pages de la fonction.
@@ -784,6 +795,12 @@ mod controle_froid {
                 Periode,
                 Affectation,
                 Route,
+                #[cfg(emprunt_nvme)]
+                Parcours,
+                #[cfg(emprunt_nvme)]
+                Incertitude,
+                #[cfg(emprunt_nvme)]
+                Projection,
             }
 
             impl<'a> Attribution<'a> {
@@ -791,11 +808,117 @@ mod controle_froid {
                     self.examiner().ok()
                 }
 
+                pub(crate) fn examiner(self) -> Result<Detention<'a>, MotifAttribution> {
+                    self.examiner_avec(|_| Ok(()))
+                }
+
+                // Présenter la vue déjà lue de la cible à sa seule adresse
+                // dans le parcours du même inventaire. Aucun résultat de
+                // visite ne sort avant le bilan global.
+                #[cfg(emprunt_nvme)]
+                pub(crate) fn examiner_parcours(
+                    stockage: Option<(Self, (u32, u32))>,
+                    periode: Option<PeriodeBar>,
+                    racines: &[(u16, u8, u8)],
+                    releve: natives::ReleveNvme<'_>,
+                    ponts: &[(u16, u8, u8)],
+                    mut lire: impl FnMut((u16, u8, u8)) -> Result<Option<natives::Vue>, &'static str>,
+                ) -> Result<Detention<'a>, MotifAttribution> {
+                    use self::MotifAttribution::{Incertitude, Parcours, Projection};
+                    let mut visite = false;
+                    let mut opaque = false;
+                    let bilan =
+                        natives::explorer(racines, releve.registre(), releve.fonctions(), |a| {
+                            let vue = if a == releve.adresse() {
+                                if visite {
+                                    return Err("double visite NVMe");
+                                }
+                                visite = true;
+                                Some(*releve.vue())
+                            } else {
+                                lire(a)?
+                            };
+                            opaque |= vue.as_ref().is_some_and(|v| v.opaque.is_some());
+                            Ok(vue)
+                        })
+                        .map_err(|_| Parcours)?;
+                    if !visite {
+                        return Err(Parcours);
+                    }
+                    // Bilan::retour signale une chaîne de capacités non
+                    // monotone. L'énumérateur refuse lui-même les cycles.
+                    if opaque || bilan.incertitudes != 0 {
+                        return Err(Incertitude);
+                    }
+
+                    let detail = core::cell::Cell::new(None);
+                    let p =
+                        natives::projeter_nvme(&releve, ponts, &detail).map_err(|_| Projection)?;
+                    let (actuel, identite) = stockage.ok_or(MotifAttribution::SansAffectation)?;
+                    let f = p.fonction();
+                    let adresse = |(segment, bus, devfn)| Adresse {
+                        segment,
+                        rid: u16::from_be_bytes([bus, devfn]),
+                    };
+                    let b = p.bar0();
+                    let affectation = AffectationBar {
+                        adresse: adresse(b.titulaire),
+                        pci: novaos_vtd_multi::Plage {
+                            debut: b.bus,
+                            octets: b.octets,
+                        },
+                    };
+                    // arbre_pci a vérifié la filiation des fenêtres imbriquées.
+                    // Seule la racine est un décodeur plat pour Exclusions.
+                    let r = p.racine();
+                    let racine = Fenetre {
+                        pci: novaos_vtd_multi::Plage {
+                            debut: r.bus,
+                            octets: r.octets,
+                        },
+                        cpu: r.cpu,
+                    };
+                    let registres = RegistresBar {
+                        adresse: adresse(p.adresse()),
+                        mots: p.mots(),
+                    };
+                    if identite != (f.ident, f.classe)
+                        || !verifier_affectation_nvme(
+                            actuel.adresse,
+                            actuel.bar,
+                            actuel.unite.1,
+                            registres,
+                            affectation,
+                            &[racine],
+                        )
+                    {
+                        return Err(Projection);
+                    }
+                    // La concordance géométrique ne tient lieu ni de preuve
+                    // actuelle du gestionnaire ni de continuité du voisin.
+                    actuel.examiner_avec(|preuve| {
+                        let periode = periode.ok_or(MotifAttribution::Periode)?;
+                        if periode.bail != preuve.bail || periode.origine != preuve.origine {
+                            return Err(MotifAttribution::Periode);
+                        }
+                        if preuve.fonction != registres.adresse
+                            || preuve.affectation != affectation
+                            || &preuve.mots != p.mots()
+                        {
+                            return Err(Projection);
+                        }
+                        Ok(())
+                    })
+                }
+
                 // L'inventaire PCI fixe l'étendue, même si la fenêtre CPU est
                 // plus courte. Le gestionnaire doit fournir séparément les
                 // titres de toute cette étendue, même en l'absence de route.
                 // Detention::confronter reste obligatoire à chaque borne.
-                pub(crate) fn examiner(self) -> Result<Detention<'a>, MotifAttribution> {
+                fn examiner_avec(
+                    self,
+                    corroborer: impl FnOnce(&PreuveBar<'_>) -> Result<(), MotifAttribution>,
+                ) -> Result<Detention<'a>, MotifAttribution> {
                     let (proprietaire, generation) = self.bail;
                     let (unite, largeur) = self.unite;
                     let did = self.did.ok_or(MotifAttribution::Domaine)?;
@@ -837,6 +960,7 @@ mod controle_froid {
                     ) {
                         return Err(MotifAttribution::Affectation);
                     }
+                    corroborer(preuve)?;
                     let (index, vecteur, destination) =
                         self.route.ok_or(MotifAttribution::Route)?;
                     Ok(Detention {
