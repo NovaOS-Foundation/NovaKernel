@@ -63,7 +63,7 @@ ethernet-oem-ram = ["ethernet-bail-ram"]
 # Contrôle de la remise et du titulaire. Aucun appel de publication.
 ethernet-oem-ferme-ram = ["ethernet-oem-ram"]
 # Entrée réseau EFI/NVS exclusive au banc fermé avant toute publication.
-ethernet-oem-amont-ram = ["ethernet-oem-ferme-ram"]
+ethernet-oem-amont-ram = ["ethernet-oem-ferme-ram", "novaos-vtd-multi/observation-efi"]
 # Automatique de laboratoire seulement, sans voie matérielle ni remise hybride.
 ethernet-oem-auto-ram = ["ethernet-oem-ram"]
 # Service et pair internes du seul banc Q35, sans carte PCI.

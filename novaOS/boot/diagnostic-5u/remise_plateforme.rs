@@ -1695,22 +1695,9 @@ pub mod partage {
         }
         impl Cible {
             fn valide(self) -> bool {
-                let h = [
-                    self.racine,
-                    self.nic,
-                    self.enfant,
-                    self.bus.binding,
-                    self.pilote.binding,
-                ];
-                h.iter()
-                    .enumerate()
-                    .all(|(i, x)| *x != 0 && !h[..i].contains(x))
-                    && self.bus.image != self.pilote.image
-                    && [self.bus, self.pilote].iter().all(|a| {
-                        a.image != 0
-                            && a.mesure != [0; 32]
-                            && (a.image == a.binding || !h.contains(&a.image))
-                    })
+                Relations::de(self).identites()
+                    && self.bus.mesure != [0; 32]
+                    && self.pilote.mesure != [0; 32]
             }
         }
         #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1755,47 +1742,194 @@ pub mod partage {
             pub enfant_present: bool,
             pub dependance_demarrage: bool,
         }
-        impl Graphe<'_> {
-            fn exact(&self, c: Cible, avant: bool) -> bool {
+        // Forme commune des ouvertures affectées. Aucun droit, gel ou témoin
+        // d'identité d'image ne peut être produit à partir de ces relations.
+        struct Relations {
+            racine: u64,
+            nic: u64,
+            enfant: u64,
+            bus: (u64, u64),
+            pilote: (u64, u64),
+        }
+        impl Relations {
+            fn de(c: Cible) -> Self {
+                Self {
+                    racine: c.racine,
+                    nic: c.nic,
+                    enfant: c.enfant,
+                    bus: (c.bus.binding, c.bus.image),
+                    pilote: (c.pilote.binding, c.pilote.image),
+                }
+            }
+
+            fn identites(&self) -> bool {
+                let h = [
+                    self.racine,
+                    self.nic,
+                    self.enfant,
+                    self.bus.0,
+                    self.pilote.0,
+                ];
+                h.iter()
+                    .enumerate()
+                    .all(|(i, x)| *x != 0 && !h[..i].contains(x))
+                    && self.bus.1 != self.pilote.1
+                    && [self.bus, self.pilote]
+                        .iter()
+                        .all(|(b, i)| *i != 0 && (i == b || !h.contains(i)))
+            }
+
+            fn concordent(
+                &self,
+                avant: bool,
+                lignes: &[(Ouverture, u32)],
+                liaisons: &[(u64, u64)],
+            ) -> bool {
                 use Ouverture::*;
                 let attendu = [
                     (
                         Enfant {
-                            controleur: c.racine,
-                            agent: c.bus.binding,
-                            enfant: c.nic,
+                            controleur: self.racine,
+                            agent: self.bus.0,
+                            enfant: self.nic,
                         },
                         1,
                     ),
                     (
                         Gestion {
-                            controleur: c.nic,
-                            agent: c.pilote.binding,
+                            controleur: self.nic,
+                            agent: self.pilote.0,
                         },
                         1,
                     ),
                     (
                         Enfant {
-                            controleur: c.nic,
-                            agent: c.pilote.binding,
-                            enfant: c.enfant,
+                            controleur: self.nic,
+                            agent: self.pilote.0,
+                            enfant: self.enfant,
                         },
                         1,
                     ),
                 ];
-                let lignes = &attendu[..if avant { 3 } else { 1 }];
+                let attendu = &attendu[..if avant { 3 } else { 1 }];
+                liaisons.len() == 2
+                    && liaisons.contains(&self.bus)
+                    && liaisons.contains(&self.pilote)
+                    && lignes.len() == attendu.len()
+                    && attendu.iter().all(|x| lignes.contains(x))
+            }
+        }
+
+        /// Observation privée avant transfert. Les couples portent les identités
+        /// locales (DriverBindingHandle, ImageHandle). Même un accord complet
+        /// reste insuffisant pour produire une Cible ou entrer dans produire.
+        #[cfg(feature = "observation-efi")]
+        pub fn verifier_relations(
+            racine: u64,
+            nic: u64,
+            enfant: u64,
+            bus: (u64, u64),
+            pilote: (u64, u64),
+            lignes: &[(Ouverture, u32)],
+            liaisons: &[(u64, u64)],
+        ) -> bool {
+            let r = Relations {
+                racine,
+                nic,
+                enfant,
+                bus,
+                pilote,
+            };
+            r.identites() && r.concordent(true, lignes, liaisons)
+        }
+
+        impl Graphe<'_> {
+            fn exact(&self, c: Cible, avant: bool) -> bool {
+                let r = Relations::de(c);
                 self.complet
                     && !self.dependance_demarrage
                     && self.enfant_present == avant
-                    && self.liaisons.len() == 2
-                    && self.liaisons.contains(&(c.bus.binding, c.bus.image))
-                    && self.liaisons.contains(&(c.pilote.binding, c.pilote.image))
+                    && r.concordent(avant, self.lignes, self.liaisons)
                     && self.images.len() == 2
                     && self.images.contains(&c.bus)
                     && self.images.contains(&c.pilote)
-                    && self.lignes.len() == lignes.len()
-                    && lignes.iter().all(|x| self.lignes.contains(x))
             }
+        }
+
+        #[cfg(all(test, feature = "observation-efi"))]
+        #[test]
+        fn formes_de_remise_sans_titre() {
+            use Ouverture::*;
+            let lignes = [
+                (
+                    Gestion {
+                        controleur: 2,
+                        agent: 9,
+                    },
+                    1,
+                ),
+                (
+                    Enfant {
+                        controleur: 2,
+                        agent: 9,
+                        enfant: 8,
+                    },
+                    1,
+                ),
+                (
+                    Enfant {
+                        controleur: 3,
+                        agent: 5,
+                        enfant: 2,
+                    },
+                    1,
+                ),
+            ];
+            let liens = [(9, 9), (5, 11)];
+            let observer = |enfant, l: &[(Ouverture, u32)], b: &[(u64, u64)]| {
+                verifier_relations(3, 2, enfant, (5, 11), (9, 9), l, b)
+            };
+            assert!(observer(8, &lignes, &liens));
+            assert!(!observer(0, &lignes, &liens));
+            assert!(!observer(8, &lignes[..2], &liens));
+            assert!(!observer(8, &lignes, &[liens[0]; 2]));
+            let mut double = lignes;
+            double[1].1 = 2;
+            assert!(!observer(8, &double, &liens));
+            let cible = Cible {
+                racine: 3,
+                nic: 2,
+                enfant: 8,
+                bus: Agent {
+                    binding: 5,
+                    image: 11,
+                    mesure: [1; 32],
+                },
+                pilote: Agent {
+                    binding: 9,
+                    image: 9,
+                    mesure: [2; 32],
+                },
+            };
+            let mut g = Graphe {
+                lignes: &lignes,
+                liaisons: &liens,
+                images: &[],
+                complet: true,
+                enfant_present: true,
+                dependance_demarrage: false,
+            };
+            assert!(!g.exact(cible, true));
+            let images = [cible.bus, cible.pilote];
+            g.images = &images;
+            assert!(g.exact(cible, true));
+            assert!(!g.exact(cible, false));
+            g.lignes = &lignes[2..];
+            g.enfant_present = false;
+            assert!(g.exact(cible, false));
+            assert!(!g.exact(cible, true));
+            g.dependance_demarrage = true;
+            assert!(!g.exact(cible, false));
         }
         /// Témoin privilégié indépendant du retour EFI. None signifie inconnu.
         /// Les cinq soldes portent respectivement sur prêts, DMA, écritures
