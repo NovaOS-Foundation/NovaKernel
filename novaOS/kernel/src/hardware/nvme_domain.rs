@@ -174,6 +174,8 @@ pub(crate) struct Admission {
     data_page: DataPage,
     bar: Bar,
     drhd: Drhd,
+    #[cfg(feature = "nvme-registre-lab")]
+    registre: ManuallyDrop<lab::Registre>,
 }
 
 impl Admission {
@@ -224,7 +226,15 @@ pub(crate) fn discover() -> Option<Admission> {
     if !complete {
         return None;
     }
+    #[cfg(not(feature = "nvme-registre-lab"))]
     let (mut bar, old) = Bar::admitted(&functions)?;
+    #[cfg(feature = "nvme-registre-lab")]
+    let (mut bar, old, registre) = Bar::admettre_registre(&functions)?;
+    // Avant les AP, aucun mutex d'ordonnanceur. En cas d'abandon avant
+    // Domain, conserver cet inventaire unique jusqu'à l'arrêt du banc.
+    // DISCOVERED interdit définitivement une seconde acquisition.
+    #[cfg(feature = "nvme-registre-lab")]
+    let registre = ManuallyDrop::new(registre);
     let physical = bar.physical;
     let drhd = vtd::q35_drhd(lab::Q35_LAB_SLOT)?;
     if drhd.sid() != SID || !memory::firmware::unlisted_extent(physical, bar.extent) {
@@ -265,6 +275,8 @@ pub(crate) fn discover() -> Option<Admission> {
     Some(Admission {
         bar,
         drhd,
+        #[cfg(feature = "nvme-registre-lab")]
+        registre,
         phase2_media: scenario.starts_with(b"nvme-rw-"),
         retirement: match scenario {
             b"nvme-rw-qi-error" => Invalidation::InvalidContext,
@@ -313,16 +325,41 @@ pub(crate) struct Domain {
     memory: Option<Memory>,
     state: State,
     reuse: Option<reuse::Probe>,
+    #[cfg(feature = "nvme-registre-lab")]
+    registre: Option<lab::Registre>,
 }
 
 // Debut emprunt voisin.
+#[cfg(feature = "nvme-registre-lab")]
+pub(crate) use super::pci_inventory::Error as ErreurRegistre;
+
 impl Bar {
     /// La géométrie vient du profil Q35 déjà qualifié. Ce traitement de
     /// l'inventaire en mémoire n'effectue aucun nouveau cycle PCI.
+    #[cfg(any(test, not(feature = "nvme-registre-lab")))]
     fn admitted(functions: &[(pci::Address, pci::Function)]) -> Option<(Self, u16)> {
         let (physical, old) = lab::qualify_nvme(functions)
             .map_err(|e| log(format_args!("NVME admission PCI refusee {e:?}")))
             .ok()?;
+        Self::decrire(functions, physical, old)
+    }
+
+    #[cfg(feature = "nvme-registre-lab")]
+    fn admettre_registre(
+        functions: &[(pci::Address, pci::Function)],
+    ) -> Option<(Self, u16, lab::Registre)> {
+        let (registre, physical, old) = lab::Registre::admettre_nvme(functions)
+            .map_err(|e| log(format_args!("NVME admission PCI refusee {e:?}")))
+            .ok()?;
+        let (bar, old) = Self::decrire(functions, physical, old)?;
+        Some((bar, old, registre))
+    }
+
+    fn decrire(
+        functions: &[(pci::Address, pci::Function)],
+        physical: u64,
+        old: u16,
+    ) -> Option<(Self, u16)> {
         let (a, f) = functions.iter().find(|(a, _)| *a == lab::Q35_LAB_SLOT)?;
         let (_, extent) = lab::profile_extent(*a, f, 0, f.bars[0]?).ok()?;
         let rid = u16::from_be_bytes([a.bus, (a.device << 3) | a.function]);
@@ -382,6 +419,83 @@ pub(crate) struct Emprunt<'a> {
     domaine: &'a Domain,
     moteur: super::vtd_lab::EmpruntNvme<'a>,
     fenetre: (u64, u64),
+}
+
+#[cfg(feature = "nvme-registre-lab")]
+impl Domain {
+    // L'inventaire réserve le BAR PCI entier. Le préfixe UC et les
+    // feuilles de traduction DMA ne donnent pas cette étendue.
+    fn reservation_bar(&self, bail: (u64, u64)) -> Option<lab::ReservationNvme<'_>> {
+        let vue = self.registre.as_ref()?.observer(bail)?;
+        let a = vue.adresse();
+        let rid = u16::from_be_bytes([a.bus, (a.device << 3) | a.function]);
+        let (id, classe) = vue.identite();
+        (a == lab::Q35_LAB_SLOT
+            && vue.index() == 0
+            && vue.bail() == bail
+            && (a.segment, rid, id, classe) == self.bar.identity
+            && vue.plage() == (self.bar.physical, self.bar.extent))
+            .then_some(vue)
+    }
+
+    /// La référence expire avec l'emprunt. Toute perte de la publication
+    /// VT-d du même domaine invalide aussi cette vue de la réservation.
+    pub(crate) fn registre_nvme(&self) -> Option<lab::ReservationNvme<'_>> {
+        self.reservation_bar(self.emprunter_voisin()?.bail())
+    }
+
+    /// Demande logicielle au gestionnaire qui possède déjà les plages.
+    /// Aucun mapping ou droit matériel n'est attaché à son résultat.
+    pub(crate) fn demander_bar(
+        &mut self,
+        demandeur: u64,
+        base: u64,
+        octets: u64,
+    ) -> core::result::Result<(), ErreurRegistre> {
+        self.registre
+            .as_mut()
+            .ok_or(ErreurRegistre::NotReady)?
+            .reserver(demandeur, base, octets)
+    }
+
+    // Une discordance ferme aussi les consultations suivantes, même si
+    // les valeurs redeviennent identiques avant le traitement de l'erreur.
+    fn registre_concordant(&mut self) -> bool {
+        if self.registre_nvme().is_some() {
+            return true;
+        }
+        self.conserver_registre();
+        false
+    }
+
+    // Ces deux transitions se font sous l'emprunt exclusif du domaine
+    // pendant que sa vue au superviseur est fermée.
+    fn lier_registre(&mut self, lease: Lease) -> bool {
+        let bail = (lease.owner(), lease.epoch());
+        matches!(self.state, State::Quarantine)
+            && self.lease == Some(lease)
+            && self.registre.as_mut().is_some_and(|r| r.lier(bail).is_ok())
+            && self.reservation_bar(bail).is_some()
+    }
+
+    // Seule l'association au pilote est retirée. Le BAR reste réservé
+    // entre deux baux, même après restitution des pages DMA.
+    fn retirer_registre(&mut self, lease: Lease) -> bool {
+        let bail = (lease.owner(), lease.epoch());
+        matches!(self.state, State::Quarantine)
+            && self.lease == Some(lease)
+            && self.reservation_bar(bail).is_some()
+            && self
+                .registre
+                .as_mut()
+                .is_some_and(|r| r.retirer_confirme(bail).is_ok())
+    }
+
+    fn conserver_registre(&mut self) {
+        if let Some(registre) = self.registre.as_mut() {
+            registre.conserver();
+        }
+    }
 }
 
 impl Domain {
@@ -519,6 +633,8 @@ impl Domain {
             memory: None,
             state: State::Parked,
             reuse: None,
+            #[cfg(feature = "nvme-registre-lab")]
+            registre: Some(ManuallyDrop::into_inner(admission.registre)),
         })
     }
 
@@ -597,10 +713,19 @@ impl Domain {
         let lease = self.engine.attach(owner)?;
         self.lease = Some(lease);
         self.state = State::Quarantine;
+        #[cfg(feature = "nvme-registre-lab")]
+        if lease.owner() != owner || !self.lier_registre(lease) {
+            self.conserver_registre();
+            return Err(Error::Quarantine);
+        }
         let layout = self.layout();
         for slot in 0..layout.pages() as u8 {
             if let Err(e) = self.engine.map_nvme(lease, slot, layout) {
                 self.engine.cancel_preparation(lease)?;
+                #[cfg(feature = "nvme-registre-lab")]
+                if !self.retirer_registre(lease) {
+                    return Err(Error::Quarantine);
+                }
                 self.lease = None;
                 self.state = State::Parked;
                 return Err(e);
@@ -652,6 +777,10 @@ impl Domain {
         if !matches!(self.state, State::Prepared) {
             return Err(Error::Denied);
         }
+        #[cfg(feature = "nvme-registre-lab")]
+        if !self.registre_concordant() {
+            return Err(Error::Quarantine);
+        }
         self.state = State::Quarantine;
         let lease = self.lease.ok_or(Error::Denied)?;
         let memory = self.memory.as_ref().ok_or(Error::Denied)?;
@@ -669,6 +798,10 @@ impl Domain {
         if !self.engine.parked() {
             return Err(Error::Quarantine);
         }
+        #[cfg(feature = "nvme-registre-lab")]
+        if !self.retirer_registre(lease) {
+            return Err(Error::Quarantine);
+        }
         self.lease = None;
         self.memory = None;
         self.state = State::Parked;
@@ -682,6 +815,10 @@ impl Domain {
     pub(crate) fn enable(&mut self) -> Result<()> {
         let _guard = Guard::new();
         let lease = self.lease.ok_or(Error::Denied)?;
+        #[cfg(feature = "nvme-registre-lab")]
+        if !self.registre_concordant() {
+            return Err(Error::Quarantine);
+        }
         if !matches!(self.state, State::Prepared)
             || !self.engine.exact_nvme(lease, self.layout())
             || !self
@@ -738,6 +875,10 @@ impl Domain {
     pub(crate) fn retire(&mut self, proof: &Drained<'_>) -> Result<()> {
         let _guard = Guard::new();
         let lease = self.lease.ok_or(Error::Denied)?;
+        #[cfg(feature = "nvme-registre-lab")]
+        if !self.registre_concordant() {
+            return Err(Error::Quarantine);
+        }
         let memory = self.memory.as_ref().ok_or(Error::Denied)?;
         if !matches!(self.state, State::Active) {
             return Err(Error::Denied);
@@ -754,6 +895,10 @@ impl Domain {
         self.engine
             .retire_nvme(lease, proof, memory, self.retirement, || self.bar.fenced())?;
         if !self.engine.parked() {
+            return Err(Error::Quarantine);
+        }
+        #[cfg(feature = "nvme-registre-lab")]
+        if !self.retirer_registre(lease) {
             return Err(Error::Quarantine);
         }
         self.lease = None;
@@ -779,6 +924,8 @@ impl Domain {
             let _ = self.engine.close(lease);
         }
         self.state = State::Quarantine;
+        #[cfg(feature = "nvme-registre-lab")]
+        self.conserver_registre();
         let _guard = Guard::new();
         // Fermer le robinet PCI limite les nouvelles transactions. Même
         // confirmé, cet arrêt ne prouve pas que les transactions en vol sont finies.
@@ -843,8 +990,11 @@ impl Domain {
 /// Les huit cadres de service demeurent publiés dans le remappeur même sans
 /// bail. Une sortie du banc conserve le propriétaire des tables et de tous
 /// les cadres de quarantaine. CLAIMED ne permet qu'un seul Engine par machine.
-static RETAINED: crate::sched::sync::Mutex<Option<(Engine, Option<reuse::Probe>)>> =
-    crate::sched::sync::Mutex::new(None);
+#[cfg(not(feature = "nvme-registre-lab"))]
+type Retenus = (Engine, Option<reuse::Probe>);
+#[cfg(feature = "nvme-registre-lab")]
+type Retenus = (Engine, Option<reuse::Probe>, Option<lab::Registre>);
+static RETAINED: crate::sched::sync::Mutex<Option<Retenus>> = crate::sched::sync::Mutex::new(None);
 impl Drop for Domain {
     fn drop(&mut self) {
         if !matches!(
@@ -856,12 +1006,16 @@ impl Drop for Domain {
         if matches!(self.state, State::Parked) {
             let _ = self.finish();
         }
+        #[cfg(feature = "nvme-registre-lab")]
+        self.conserver_registre();
         let mut retained = RETAINED.lock();
         debug_assert!(retained.is_none());
         // Sûreté : unique déplacement dans Drop, aucun Drop implicite d'Engine.
         *retained = Some((
             unsafe { ManuallyDrop::take(&mut self.engine) },
             self.reuse.take(),
+            #[cfg(feature = "nvme-registre-lab")]
+            self.registre.take(),
         ));
     }
 }

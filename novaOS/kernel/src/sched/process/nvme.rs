@@ -76,6 +76,10 @@ impl Peers {
 const PERMISSION_TEST: u64 = 5;
 const READ_PERMISSION_TEST: u64 = 6;
 pub(crate) fn mode(s: &[u8]) -> Option<u64> {
+    #[cfg(feature = "nvme-registre-lab")]
+    if !matches!(s, b"nvme-lecture" | b"nvme-client" | b"nvme-retrait") {
+        return None;
+    }
     match s {
         b"nvme-permission" => Some(PERMISSION_TEST),
         b"nvme-permission-read" => Some(READ_PERMISSION_TEST),
@@ -444,6 +448,74 @@ fn fin_suivi(
     Ok(())
 }
 
+// Seul le superviseur présente la demande de test au nom du second
+// acteur. Le PID du service bloc ne reçoit ni capacité ni mapping.
+// Ne garder entre les bornes que des coordonnées, jamais un emprunt.
+#[cfg(feature = "nvme-registre-lab")]
+struct EpreuveRegistre {
+    pid: u64,
+    epoque: u64,
+    demandeur: u64,
+    plage: (u64, u64),
+}
+
+#[cfg(feature = "nvme-registre-lab")]
+impl EpreuveRegistre {
+    fn conflit(&self, domaine: &mut Domain, octets: u64) -> Result<u64, &'static str> {
+        use crate::hardware::nvme_domain::ErreurRegistre;
+        let (base, etendue) = self.plage;
+        let debut = etendue
+            .checked_sub(octets)
+            .and_then(|decalage| base.checked_add(decalage))
+            .ok_or("limite du BAR PCI")?;
+        match domaine.demander_bar(self.demandeur, debut, octets) {
+            Err(ErreurRegistre::Bar) => Ok(debut),
+            Err(_) => Err("demande du second acteur non arbitrée"),
+            Ok(()) => Err("conflit de réservation PCI non détecté"),
+        }
+    }
+
+    fn verifier(&self, domaine: &mut Domain, borne: &str, octets: u64) -> Result<(), &'static str> {
+        let reservation = domaine.registre_nvme().ok_or("réservation NVMe absente")?;
+        let (base, etendue) = reservation.plage();
+        let (pid, epoque) = reservation.bail();
+        if self.plage != (base, etendue) || (self.pid, self.epoque) != (pid, epoque) {
+            return Err("réservation NVMe discordante");
+        }
+        let adresse = reservation.adresse();
+        let sid = u16::from_be_bytes([adresse.bus, (adresse.device << 3) | adresse.function]);
+        let index = reservation.index();
+        let debut = self.conflit(domaine, octets)?;
+        if !domaine.registre_nvme().is_some_and(|apres| {
+            apres.bail() == (pid, epoque)
+                && apres.plage() == self.plage
+                && apres.adresse() == adresse
+                && apres.index() == index
+        }) {
+            return Err("réservation NVMe perdue");
+        }
+        hal::log(format_args!(
+            "NVME registre {borne} pid={pid} epoque={epoque} sid={sid} index={index} base={base:#x} etendue={etendue} demandeur={} debut={debut:#x} octets={octets} conflit=true maintien=true",
+            self.demandeur
+        ));
+        Ok(())
+    }
+
+    fn terminer(&self, domaine: &mut Domain, quarantaine: bool) -> Result<(), &'static str> {
+        let octets = crate::memory::PAGE;
+        if domaine.registre_nvme().is_some() {
+            return Err("réservation NVMe périmée encore visible");
+        }
+        let debut = self.conflit(domaine, octets)?;
+        let etat = if quarantaine { "quarantaine" } else { "retire" };
+        hal::log(format_args!(
+            "NVME registre fin pid={} epoque={} etat={etat} disponible=false demandeur={} debut={debut:#x} octets={octets} conflit=true",
+            self.pid, self.epoque, self.demandeur
+        ));
+        Ok(())
+    }
+}
+
 fn exercise(
     actors: &Actors,
     domain: &mut Domain,
@@ -487,6 +559,31 @@ fn exercise(
     } else {
         None
     };
+    #[cfg(feature = "nvme-registre-lab")]
+    let epreuve = {
+        let demandeur = peers.pids[1].number;
+        if actors.children[1].0 != peers.pids[1] || demandeur == pid {
+            return Err("second acteur du registre NVMe");
+        }
+        let plage = domain
+            .emprunter_voisin()
+            .ok_or("géométrie PCI absente")?
+            .bar_pci();
+        let test = EpreuveRegistre {
+            pid,
+            epoque,
+            demandeur,
+            plage,
+        };
+        test.verifier(domain, "prepare", plage.1)?;
+        test
+    };
+    let clore = |d: &mut Domain, suivi: Option<Suivi<'_>>, quarantaine| {
+        fin_suivi(d, suivi, pid, epoque, quarantaine)?;
+        #[cfg(feature = "nvme-registre-lab")]
+        epreuve.terminer(d, quarantaine)?;
+        Ok::<(), &'static str>(())
+    };
     if matches!(
         mode,
         profile::REVOKE_BEFORE | profile::REVOKE_AFTER | profile::TIMEOUT_FLUSH | profile::REUSE
@@ -515,7 +612,7 @@ fn exercise(
         domain
             .cancel_prepared()
             .map_err(|_| "retrait du bail avant soumission")?;
-        fin_suivi(domain, suivi, pid, epoque, false)?;
+        clore(domain, suivi, false)?;
         return Err(reason);
     }
     let frames = domain.pinned();
@@ -532,7 +629,7 @@ fn exercise(
             domain
                 .cancel_prepared()
                 .map_err(|_| "retrait de la preparation non confirme")?;
-            fin_suivi(domain, suivi, pid, epoque, false)?;
+            clore(domain, suivi, false)?;
             return Err("registres initiaux");
         }
     };
@@ -542,7 +639,7 @@ fn exercise(
             domain
                 .cancel_prepared()
                 .map_err(|_| "retrait de la preparation non confirme")?;
-            fin_suivi(domain, suivi, pid, epoque, false)?;
+            clore(domain, suivi, false)?;
             return Err("titulaire revoque avant ouverture PCI");
         }
         domain.enable().map_err(|_| "ouverture PCI")?;
@@ -553,6 +650,8 @@ fn exercise(
         }
         hal::log(format_args!("NVME emprunt actif pid={pid} epoque={epoque}"));
         tracer_voisin("actif", domain, origine, pid, &resources);
+        #[cfg(feature = "nvme-registre-lab")]
+        epreuve.verifier(domain, "actif", crate::memory::PAGE)?;
     }
     let mut b = Broker::new(controller, mode);
     hal::log(format_args!(
@@ -573,6 +672,8 @@ fn exercise(
             "NVME emprunt avant_fin pid={pid} epoque={epoque}"
         ));
         tracer_voisin("avant_fin", domain, origine, pid, &resources);
+        #[cfg(feature = "nvme-registre-lab")]
+        epreuve.verifier(domain, "avant_fin", 2 * crate::memory::PAGE)?;
     }
     if let Err(reason) = resultat {
         // Plus aucune admission utilisateur ne sera examinée. Seules les
@@ -593,7 +694,7 @@ fn exercise(
                 && crate::memory::pinned_dma_frames() == base + frames as u64
                 && domain.prepare(pid).is_err()
         };
-        fin_suivi(domain, suivi, pid, epoque, !idle)?;
+        clore(domain, suivi, !idle)?;
         if b.failure.is_some() || matches!(mode, profile::REVOKE_BEFORE | profile::REVOKE_AFTER) {
             actors.wait(u64::from(HZ) * 2);
         } else if mode == wire::REVOKE {
@@ -750,7 +851,7 @@ fn exercise(
         };
     }
     retirement.map_err(|_| "retrait non confirme")?;
-    fin_suivi(domain, suivi, pid, epoque, false)?;
+    clore(domain, suivi, false)?;
     if !actors.wait(u64::from(HZ) * 5)
         || actors
             .all()
