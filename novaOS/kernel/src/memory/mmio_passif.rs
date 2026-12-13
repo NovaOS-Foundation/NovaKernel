@@ -87,8 +87,10 @@ impl Etendue {
 pub(crate) mod temps;
 #[derive(Default)]
 pub(crate) struct Traces {
-    #[cfg(all(test, target_os = "macos"))]
-    #[cfg(emprunt_nvme)]
+    #[cfg(any(
+        all(test, target_os = "macos", feature = "nvme-lab"),
+        all(target_arch = "x86_64", target_os = "none", feature = "live-admission-a8")
+    ))]
     journal_nvme: passe_nvme::Journal,
     pub temps:temps::Mesures,
     pub versions:core::cell::RefCell<alloc::vec::Vec<(u64,u32,u32)>>,
@@ -643,8 +645,10 @@ impl Observation<'_> {
 
     // Ce résultat privé ne sort que vers le contrôle de la lecture chipset.
     fn inventorier_cpu(&self,h:&Pont)->Releve<natives::Bilan> {
-        #[cfg(all(test, target_os = "macos"))]
-        #[cfg(emprunt_nvme)]
+        #[cfg(any(
+            all(test, target_os = "macos", feature = "nvme-lab"),
+            all(target_arch = "x86_64", target_os = "none", feature = "live-admission-a8")
+        ))]
         self.traces.interdire_reentree_nvme()?;
         // Une seconde passe réussie ne réhabilite jamais un inventaire qui
         // a déjà divergé pendant cette observation.
@@ -713,9 +717,14 @@ impl Observation<'_> {
                     // Revalider les fenêtres, bus et contrôle avant toute suite de VSEC.
                     self.route_independante(h,bus,&etendues)?;
                 }
-                #[cfg(all(test, target_os = "macos"))]
-                #[cfg(emprunt_nvme)]
-                let visite_nvme = (self.traces.commencer_visite(a)?, divergences);
+                #[cfg(any(
+                    all(test, target_os = "macos", feature = "nvme-lab"),
+                    all(target_arch = "x86_64", target_os = "none", feature = "live-admission-a8")
+                ))]
+                let visite_nvme = (
+                    self.traces.journal_nvme.accompagner(self.traces.commencer_visite(a))?,
+                    divergences,
+                );
                 let lecture = self.page_chipset(p, true, |va| {
                     let lire=|o:usize| {
                             if o > 4092 || o % 4 != 0 {
@@ -839,9 +848,13 @@ impl Observation<'_> {
                         inventaire.push(vue);
                     }
                 }
-                #[cfg(all(test, target_os = "macos"))]
-                #[cfg(emprunt_nvme)]
-                self.traces.finir_visite(a, visite_nvme.0, &resultat, f.is_some(), divergences != visite_nvme.1)?;
+                #[cfg(any(
+                    all(test, target_os = "macos", feature = "nvme-lab"),
+                    all(target_arch = "x86_64", target_os = "none", feature = "live-admission-a8")
+                ))]
+                self.traces.journal_nvme.accompagner(self.traces.finir_visite(
+                    a, visite_nvme.0, &resultat, f.is_some(), divergences != visite_nvme.1,
+                ))?;
                 match (route,resultat) {
                     (_,Ok(Some(v)))=>Ok(Some(natives::Passage::Complet(v))),
                     (None,Ok(None))=>Ok(None),
@@ -1513,14 +1526,20 @@ impl Observation<'_> {
 #[path="mac_passif.rs"]
 pub(crate) mod mac_passif;
 
-// Seulement dans l'assemblage de contrôle sur hôte. Le journal conserve
-// des issues par adresse. La seule Vue empruntable vit le temps du rappel.
-#[cfg(all(test, target_os = "macos"))]
-#[cfg(emprunt_nvme)]
-pub(crate) use passe_nvme::{ClePasse, PasseNvme, VisiteNvme};
+// L'observateur ne prête que des faits de cette énumération, pendant
+// le rappel de fin de passe. Le banc hôte réemploie le même producteur.
+#[cfg(any(
+    all(test, target_os = "macos", feature = "nvme-lab"),
+    all(target_arch = "x86_64", target_os = "none", feature = "live-admission-a8")
+))]
+pub(crate) use passe_nvme::{ClePasse, PasseNvme};
+#[cfg(all(test, target_os = "macos", feature = "nvme-lab"))]
+pub(crate) use passe_nvme::VisiteNvme;
 
-#[cfg(all(test, target_os = "macos"))]
-#[cfg(emprunt_nvme)]
+#[cfg(any(
+    all(test, target_os = "macos", feature = "nvme-lab"),
+    all(target_arch = "x86_64", target_os = "none", feature = "live-admission-a8")
+))]
 mod passe_nvme {
     use super::{Observation, Pont, Releve, Traces, natives};
     use alloc::vec::Vec;
@@ -1539,17 +1558,39 @@ mod passe_nvme {
     pub(super) struct Journal {
         cible: Cell<Option<Adresse>>,
         visites: RefCell<Vec<(Adresse, VisiteNvme)>>,
-        vue: Cell<Option<natives::Vue>>,
+        // La Vue PCI est volumineuse. Ne pas l'ajouter à la pile du BSP.
+        vue: RefCell<Vec<natives::Vue>>,
         pretee: Cell<bool>,
         refus: Cell<Option<&'static str>>,
+        consultatif: Cell<bool>,
+        constat: Cell<Option<Releve<()>>>,
+        #[cfg(test)]
         epuiser: Cell<Option<Adresse>>,
+        #[cfg(test)]
         veto: Cell<bool>,
+    }
+
+    impl Journal {
+        // La perte de la collecte facultative révoque l'emprunt. Elle ne
+        // change jamais la décision du diagnostic passif qui lui préexiste.
+        pub(super) fn accompagner<T: Default>(&self, r: Releve<T>) -> Releve<T> {
+            match r {
+                Err(e) if self.consultatif.get() => {
+                    self.refus.set(Some(e));
+                    Ok(T::default())
+                }
+                _ => r,
+            }
+        }
     }
 
     struct Garde<'a>(&'a Journal);
     impl Drop for Garde<'_> {
         fn drop(&mut self) {
-            self.0.vue.set(None);
+            *self.0.vue.borrow_mut() = Vec::new();
+            self.0.consultatif.set(false);
+            #[cfg(not(test))]
+            { *self.0.visites.borrow_mut() = Vec::new(); }
             self.0.pretee.set(false);
             self.0.cible.set(None);
             // Même un abandon du rappel termine cet emprunt. Un échec
@@ -1561,18 +1602,33 @@ mod passe_nvme {
     }
 
     impl Traces {
+        #[cfg(test)]
         pub(crate) fn epuiser_nvme(&self, a: Adresse) {
             self.journal_nvme.epuiser.set(Some(a));
         }
 
+        #[cfg(test)]
         pub(crate) fn imposer_veto_nvme(&self) {
             self.journal_nvme.veto.set(true);
         }
 
+        #[cfg(test)]
         pub(super) fn veto_final_nvme(&self) {
             if self.journal_nvme.veto.get() && self.veto_materiel().is_none() {
                 self.veto_local.set(Some("veto final de test"));
             }
+        }
+
+        /// Diagnostic de la tentative terminée, jamais une preuve empruntable.
+        #[allow(dead_code)]
+        pub(crate) fn corroboration_nvme(&self) -> Option<Releve<()>> {
+            self.journal_nvme.constat.get().map(|r| r.and_then(|()| {
+                if let Some(e) = self.veto_materiel().or(self.arret.get()) {
+                    return Err(e);
+                }
+                if self.doute.get() { return Err("retrait precedent incertain"); }
+                Ok(())
+            }))
         }
 
         /// None signifie que cette adresse n'a pas été visitée. Même une
@@ -1598,12 +1654,16 @@ mod passe_nvme {
         // retrait perdu, laisse une erreur et aucun crédit pour cette page.
         pub(super) fn commencer_visite(&self, a: Adresse) -> Releve<Option<usize>> {
             let j = &self.journal_nvme;
-            if j.cible.get().is_none() {
+            if j.cible.get().is_none() || j.refus.get().is_some() {
                 return Ok(None);
             }
             let attendu = self.retraits.get().checked_add(1).ok_or("compteur de retraits sature")?;
             let mut visites = j.visites.borrow_mut();
-            if j.epuiser.get() == Some(a) || visites.try_reserve(1).is_err() {
+            #[cfg(test)]
+            if j.epuiser.get() == Some(a) {
+                return Err("memoire visites NVMe");
+            }
+            if visites.try_reserve(1).is_err() {
                 return Err("memoire visites NVMe");
             }
             visites.push((a, VisiteNvme::Erreur));
@@ -1629,8 +1689,11 @@ mod passe_nvme {
                 Ok(None) if !annoncee => VisiteNvme::Absence,
                 Ok(Some(v)) if divergence || v.incertaine_nvme() => VisiteNvme::Incertitude,
                 Ok(Some(v)) if annoncee => {
-                    if j.cible.get() == Some(a) && j.vue.replace(Some(*v)).is_some() {
-                        return Err("double visite NVMe");
+                    if j.cible.get() == Some(a) {
+                        let mut vues = j.vue.borrow_mut();
+                        if !vues.is_empty() { return Err("double visite NVMe"); }
+                        vues.try_reserve_exact(1).map_err(|_| "memoire vue NVMe")?;
+                        vues.push(*v);
                     }
                     VisiteNvme::Presence
                 }
@@ -1661,10 +1724,11 @@ mod passe_nvme {
 
     // Le jeton compare deux emprunts vivants et rien d'autre. Il n'atteste
     // ni le démarrage ni l'époque du titulaire du stockage.
-    pub(crate) struct ClePasse<'p>(&'p Cell<u8>);
+    pub(crate) struct ClePasse<'p>(&'p Cell<Option<Releve<()>>>);
 
     pub(crate) struct PasseNvme<'p> {
-        marque: &'p Cell<u8>,
+        // Aucune projection, résultat vérifié ou premier refus irréversible.
+        marque: &'p Cell<Option<Releve<()>>>,
         traces: &'p Traces,
         retraits: usize,
         bilan: &'p natives::Bilan,
@@ -1674,10 +1738,35 @@ mod passe_nvme {
 
     impl PasseNvme<'_> {
         pub(crate) fn correspond(&self, cle: &ClePasse<'_>) -> bool {
-            core::ptr::eq(self.marque, cle.0)
-                && self.traces.journal_nvme.pretee.get()
+            core::ptr::eq(self.marque, cle.0) && self.valide()
+        }
+
+        pub(crate) fn valide(&self) -> bool {
+            if matches!(self.marque.get(), Some(Err(_))) {
+                return false;
+            }
+            let valide = self.traces.journal_nvme.pretee.get()
+                && self.bilan().fonctions == self.releve().fonctions().len()
+                && self.bilan().incertitudes == 0
                 && self.traces.validite_nvme().is_ok()
-                && self.traces.retraits.get() == self.retraits
+                && self.traces.retraits.get() == self.retraits;
+            if !valide {
+                self.marque.set(Some(Err("passe NVMe revoquee")));
+            }
+            valide
+        }
+
+        pub(crate) fn projeter(&self, cle: &ClePasse<'_>) -> Releve<natives::ProjectionNvme<'_>> {
+            if !self.correspond(cle) {
+                let motif = self.marque.get().and_then(Result::err).unwrap_or("passe NVMe etrangere");
+                self.marque.set(Some(Err(motif)));
+                return Err(motif);
+            }
+            // La vue, le registre et les ponts sont ceux de la même passe.
+            // Le rapprochement porte sur des données conservées après retrait.
+            let r = natives::projeter_nvme(self.releve(), self.ponts(), &Cell::new(None));
+            self.marque.set(Some(r.as_ref().map(|_| ()).map_err(|e| *e)));
+            r
         }
 
         pub(crate) fn bilan(&self) -> &natives::Bilan {
@@ -1718,12 +1807,70 @@ mod passe_nvme {
             Ok(ponts)
         }
 
+        /// Garder le diagnostic ordinaire, même si aucune cible ne permet
+        /// de présenter un emprunt. Ne jamais choisir le premier de plusieurs
+        /// contrôleurs ni effectuer une seconde énumération après un échec.
+        pub(crate) fn recenser_stockage(
+            &self,
+            h: &Pont,
+            conclure: impl for<'p> FnOnce(ClePasse<'p>, PasseNvme<'p>) -> Releve<()>,
+        ) -> Releve<natives::Bilan> {
+            let j = &self.traces.journal_nvme;
+            self.traces.interdire_reentree_nvme()?;
+            if let Some(e) = j.refus.get() {
+                return Err(e);
+            }
+            let mut nvme = self.fonctions.iter().filter(|f| f.classe >> 8 == 0x010802);
+            let Some(f) = nvme.next() else {
+                j.refus.set(Some("cible NVMe absente"));
+                return self.recenser(h);
+            };
+            let eligibilite = if nvme.next().is_some() || f.pont.is_some() {
+                Err("cible NVMe ambigue")
+            } else {
+                self.traces.validite_nvme()
+            };
+            if let Err(e) = eligibilite {
+                j.refus.set(Some(e));
+                j.constat.set(Some(Err(e)));
+                return self.recenser(h);
+            }
+            let cible = (f.segment, f.bus, f.devfn);
+            let resultat = self.avec_passe_nvme(h, cible, true, |cle, passe| {
+                let marque = cle.0;
+                conclure(cle, passe)?;
+                // Un rappel vide n'a jamais confronté le chemin de BAR0.
+                marque.get().unwrap_or(Err("projection NVMe non demandee"))
+            });
+            match resultat {
+                Ok((bilan, issue)) => {
+                    j.constat.set(Some(issue.and_then(|r| r)));
+                    Ok(bilan)
+                }
+                Err(e) => {
+                    j.constat.set(Some(Err(e)));
+                    Err(e)
+                }
+            }
+        }
+
+        #[cfg(test)]
         pub(crate) fn recenser_nvme<T>(
             &self,
             h: &Pont,
             cible: Adresse,
             conclure: impl for<'p> FnOnce(ClePasse<'p>, PasseNvme<'p>) -> T,
         ) -> Releve<T> {
+            self.avec_passe_nvme(h, cible, false, conclure)?.1
+        }
+
+        fn avec_passe_nvme<T>(
+            &self,
+            h: &Pont,
+            cible: Adresse,
+            consultatif: bool,
+            conclure: impl for<'p> FnOnce(ClePasse<'p>, PasseNvme<'p>) -> T,
+        ) -> Releve<(natives::Bilan, Releve<T>)> {
             let t = self.traces;
             let j = &t.journal_nvme;
             t.interdire_reentree_nvme()?;
@@ -1735,12 +1882,13 @@ mod passe_nvme {
                 return Err("passe NVMe en cours");
             }
             j.cible.set(Some(cible));
+            j.consultatif.set(consultatif);
             let _garde = Garde(j);
+            t.validite_nvme().inspect_err(|e| j.refus.set(Some(*e)))?;
+            // Appel unique. Seul recenser valide l'inventaire entier,
+            // sa stabilité et le veto matériel après la dernière page.
+            let bilan = self.recenser(h).inspect_err(|e| j.refus.set(Some(*e)))?;
             let resultat = (|| {
-                t.validite_nvme()?;
-                // Appel unique. Seul recenser valide l'inventaire entier,
-                // sa stabilité et le veto matériel après la dernière page.
-                let bilan = self.recenser(h)?;
                 t.validite_nvme()?;
                 let (presents, _, incertains, erreurs) = t.visites_nvme();
                 if bilan.incertitudes != 0 || incertains != 0 {
@@ -1749,20 +1897,22 @@ mod passe_nvme {
                 if erreurs != 0 || presents != bilan.fonctions || presents != self.fonctions.len() {
                     return Err("inventaire NVMe incomplet");
                 }
-                let vue = j.vue.take().ok_or(match t.visite_nvme(cible) {
+                let vues = j.vue.borrow();
+                let vue = vues.first().ok_or(match t.visite_nvme(cible) {
                     Some(VisiteNvme::Absence) => "absence NVMe observee",
                     _ => "cible NVMe non visitee",
                 })?;
                 let registre = self.natif.ok_or("provenance PCI native absente")?;
-                let releve = natives::relever_nvme(registre, self.fonctions, cible, &vue)?;
+                let releve = natives::relever_nvme(registre, self.fonctions, cible, vue)?;
                 let ponts = self.ponts_nvme(cible)?;
-                let marque = Cell::new(0);
+                let marque = Cell::new(None);
                 let retraits = t.retraits.get();
                 j.pretee.set(true);
                 let r = conclure(ClePasse(&marque), PasseNvme {
                     marque: &marque, traces: t, retraits, bilan: &bilan, releve, ponts: &ponts,
                 });
                 t.validite_nvme()?;
+                if let Some(Err(e)) = marque.get() { return Err(e); }
                 if t.retraits.get() != retraits {
                     return Err("nouveau retrait pendant la passe NVMe");
                 }
@@ -1771,7 +1921,7 @@ mod passe_nvme {
             if let Err(e) = &resultat {
                 j.refus.set(Some(*e));
             }
-            resultat
+            Ok((bilan, resultat))
         }
     }
 }
