@@ -69,8 +69,62 @@ request!(DTB: limine::request::DeviceTreeBlobRequest = limine::request::DeviceTr
 request!(EFI_TYPE: limine::request::FirmwareTypeRequest = limine::request::FirmwareTypeRequest::new());
 #[cfg(target_arch = "aarch64")]
 request!(EFI_SYSTEM: limine::request::EfiSystemTableRequest = limine::request::EfiSystemTableRequest::new());
-#[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", feature = "live-admission-a8")))]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(
+        target_arch = "x86_64",
+        any(feature = "live-admission-a8", feature = "ethernet-oem-amont-ram")
+    )
+))]
 request!(EFI_MAP: limine::request::EfiMemoryMapRequest = limine::request::EfiMemoryMapRequest::new());
+
+#[cfg(all(target_arch = "x86_64", feature = "ethernet-oem-amont-ram"))]
+pub(crate) fn amont_vivant() -> bool {
+    !RETIRED.load(core::sync::atomic::Ordering::Acquire)
+        && BASE.is_supported()
+        && BASE.loaded_revision() == Some(3)
+}
+
+// get_response() de limine 0.5.0 crée une référence dès qu'il voit un
+// pointeur non nul. L'importeur doit d'abord contrôler les cadres concernés.
+#[cfg(all(target_arch = "x86_64", feature = "ethernet-oem-amont-ram"))]
+pub(crate) fn adresse_reponse_efi_amont() -> Option<u64> {
+    use core::mem::{align_of, offset_of, size_of};
+    use limine::{request::EfiMemoryMapRequest, response::EfiMemoryMapResponse};
+
+    // Requête repr(C) verrouillée. Le dernier champ est transparent sur
+    // UnsafeCell<Option<NonNull<T>>>. Aucun second objet de requête émis.
+    #[repr(C)]
+    struct Disposition {
+        id: [u64; 4],
+        revision: u64,
+        reponse: *const EfiMemoryMapResponse,
+    }
+    const POSITION: usize = offset_of!(Disposition, reponse);
+    const _: () = {
+        assert!(POSITION == 40);
+        assert!(size_of::<Disposition>() == size_of::<EfiMemoryMapRequest>());
+        assert!(align_of::<Disposition>() == align_of::<EfiMemoryMapRequest>());
+        assert!(size_of::<EfiMemoryMapRequest>() - POSITION == 8);
+        assert!(size_of::<Option<core::ptr::NonNull<EfiMemoryMapResponse>>>() == 8);
+        assert!(size_of::<EfiMemoryMapResponse>() == 40);
+        assert!(align_of::<EfiMemoryMapResponse>() == 8);
+    };
+    if !amont_vivant() || EFI_MAP.revision() != 0 {
+        return None;
+    }
+    let slot = (&raw const EFI_MAP)
+        .cast::<u8>()
+        .wrapping_add(POSITION)
+        .cast::<*const EfiMemoryMapResponse>();
+    if !slot.is_aligned() {
+        return None;
+    }
+    // Sûreté : seul le champ aligné de la requête statique du noyau est
+    // lu, avant restitution du chargeur. Aucune lecture à l'adresse reçue.
+    let reponse = unsafe { slot.read_volatile() };
+    (!reponse.is_null()).then_some(reponse.addr() as u64)
+}
 
 #[cfg(all(target_arch = "x86_64", feature = "live-admission-a8"))]
 pub(crate) fn carte_mmio_a8() -> Result<(alloc::vec::Vec<u8>, usize), &'static str> {
