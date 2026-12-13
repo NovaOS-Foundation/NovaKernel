@@ -1167,7 +1167,7 @@ pub mod partage {
     /// Les six mots PCI sont exigés, y compris le mot haut d'un BAR 64 bits.
     /// Une autre base mémoire nécessiterait une autre affectation. Cette vue
     /// ne prouve ni l'inventaire du bus ni les titres des pages du stockage.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(target_os = "none", target_arch = "x86_64")))]
     pub fn verifier_affectation_nvme(
         adresse: Adresse,
         bar: Plage,

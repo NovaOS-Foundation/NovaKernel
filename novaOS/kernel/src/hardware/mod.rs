@@ -15,7 +15,7 @@ mod driver_resources;
 #[allow(dead_code)]
 pub(crate) mod physical_dma;
 mod pci_inventory;
-#[cfg(all(target_arch = "x86_64", feature = "nvme-lab"))]
+#[cfg(all(target_arch = "x86_64", any(feature = "nvme-lab", feature = "live-admission-a8")))]
 pub(crate) use pci_inventory::attribution_pci;
 pub(crate) mod block;
 pub mod framebuffer;

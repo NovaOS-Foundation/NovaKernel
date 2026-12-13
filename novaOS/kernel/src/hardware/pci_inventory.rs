@@ -441,6 +441,7 @@ pub(crate) mod attribution_pci {
         Discordance,
         TitresAbsents,
         TitresInvalides,
+        PasseRevoquee,
     }
 
     /// Une description ne permet ni d'importer les titres ni de retirer la réservation.
@@ -930,6 +931,165 @@ pub(crate) mod attribution_pci {
             }
             self.suivi.set(Suivi::Emission(piece.emission));
             Ok(())
+        }
+    }
+
+    /// La preuve reste dans le rappel de fin de passe. Le contrôle réemprunte
+    /// les six mots et le chemin corroboré. Aucune valeur autonome, même en
+    /// cas de succès, ne peut remplacer le rappel ou la réservation initiale.
+    pub(crate) struct PreuveBar<'p> {
+        reservation: &'p Emprunt<'p>,
+        verifier: &'p dyn Fn(Attribution) -> Result<(), Refus>,
+        controle: Cell<Option<Result<(), Refus>>>,
+    }
+
+    impl PreuveBar<'_> {
+        pub(crate) fn confronter(
+            &self,
+            titres: &Emprunt<'_>,
+            attendu: Attribution,
+        ) -> Result<(), Refus> {
+            if let Some(Err(e)) = self.controle.get() {
+                return Err(e);
+            }
+            let r = self.reservation;
+            let controle = || {
+                if !core::ptr::eq(r.source, titres.source)
+                    || !core::ptr::eq(r.suivi, titres.suivi)
+                    || r.numero != titres.numero
+                    || r.local != attendu
+                    || titres.local != attendu
+                {
+                    return Err(Refus::Discordance);
+                }
+                // Inclut la génération, le DID et l'émetteur de la même
+                // délégation. Une révocation constatée reste définitive.
+                r.confronter(attendu)?;
+                (self.verifier)(attendu)
+            };
+            let resultat = controle();
+            self.controle.set(Some(resultat));
+            resultat
+        }
+    }
+
+    #[cfg(any(
+        all(test, target_os = "macos", feature = "nvme-lab"),
+        all(target_os = "none", target_arch = "x86_64", feature = "live-admission-a8")
+    ))]
+    #[allow(unused_imports)]
+    pub(crate) use passe::{recenser_avec_stockage, recenser_sans_stockage};
+
+    #[cfg(any(
+        all(test, target_os = "macos", feature = "nvme-lab"),
+        all(target_os = "none", target_arch = "x86_64", feature = "live-admission-a8")
+    ))]
+    mod passe {
+        use super::*;
+        use crate::{admission_a8::rapport::natives, memory::firmware::mmio};
+        use novaos_vtd_multi::remise_plateforme::partage::{
+            AffectationBar, Fenetre, RegistresBar, verifier_affectation_nvme,
+        };
+
+        type Bilan = Result<natives::Bilan, &'static str>;
+
+        fn adresse((segment, bus, devfn): natives::Adresse) -> Adresse {
+            Adresse { segment, rid: u16::from_be_bytes([bus, devfn]) }
+        }
+
+        // L'entrée Live ne détient aujourd'hui aucun domaine du stockage.
+        // La géométrie est examinée sur place puis abandonnée. Seul le
+        // diagnostic de cette tentative reste accessible dans les traces.
+        pub(crate) fn recenser_sans_stockage(obs: &mmio::Observation<'_>, h: &mmio::Pont) -> Bilan {
+            constater_passe(obs, h, None, |_| Err("stockage absent"))
+        }
+
+        pub(crate) fn recenser_avec_stockage(
+            obs: &mmio::Observation<'_>,
+            h: &mmio::Pont,
+            reservation: &Emprunt<'_>,
+            consommer: impl for<'p> FnOnce(&PreuveBar<'p>) -> Result<(), &'static str>,
+        ) -> Bilan {
+            // L'appelant avec réservation exige la jonction elle-même.
+            // Le seul bilan PCI reste accessible sur l'entrée passive.
+            let bilan = constater_passe(obs, h, Some(reservation), consommer)?;
+            obs.traces.corroboration_nvme().ok_or("cible NVMe absente")??;
+            Ok(bilan)
+        }
+
+        // La réservation, lorsqu'elle existe, est déjà empruntée avant la
+        // visite. La fin de recenser_stockage révoque la passe y compris
+        // lorsque le diagnostic passif historique peut encore être rendu.
+        fn constater_passe(
+            obs: &mmio::Observation<'_>,
+            h: &mmio::Pont,
+            reservation: Option<&Emprunt<'_>>,
+            consommer: impl for<'p> FnOnce(&PreuveBar<'p>) -> Result<(), &'static str>,
+        ) -> Bilan {
+            let debut = demarrage();
+            obs.recenser_stockage(h, |cle, passe| {
+                let p = passe.projeter(&cle)?;
+                let a = adresse(p.adresse());
+                let b = p.bar0();
+                let registres = RegistresBar { adresse: a, mots: p.mots() };
+                // L'offset physique vient de l'inventaire. Aucun index PI
+                // n'est déduit de cet offset. chemin a validé chaque étage.
+                if p.emplacement() != 0
+                    || b.titulaire != p.adresse()
+                    || b.bus != b.cpu
+                    || registres.bases().ok() != Some([Some(b.bus), None, None, None, None, None])
+                {
+                    return Err("BAR0 du stockage discordant");
+                }
+                let Some(r) = reservation else {
+                    return Ok(());
+                };
+                let f = p.fonction();
+                let racine = p.racine();
+                let verifier = |attendu: Attribution| {
+                    if !passe.correspond(&cle) {
+                        return Err(Refus::PasseRevoquee);
+                    }
+                    if debut? != attendu.demarrage || demarrage()? != attendu.demarrage {
+                        return Err(Refus::Demarrage);
+                    }
+                    // Les fenêtres imbriquées des ponts ne constituent pas
+                    // des décodeurs racine supplémentaires pour 5U.
+                    if attendu.identite != (a.segment, a.rid, f.ident, f.classe >> 8)
+                        || attendu.index != p.emplacement()
+                        || !verifier_affectation_nvme(
+                            a,
+                            Plage { debut: attendu.bar.0, octets: attendu.bar.1 },
+                            attendu.unite.1,
+                            registres,
+                            AffectationBar {
+                                adresse: adresse(b.titulaire),
+                                pci: Plage { debut: b.bus, octets: b.octets },
+                            },
+                            &[Fenetre {
+                                pci: Plage { debut: racine.bus, octets: racine.octets },
+                                cpu: racine.cpu,
+                            }],
+                        )
+                    {
+                        return Err(Refus::Discordance);
+                    }
+                    Ok(())
+                };
+                let preuve = PreuveBar {
+                    reservation: r,
+                    verifier: &verifier,
+                    controle: Cell::new(None),
+                };
+                consommer(&preuve)?;
+                // Un rappel vide ou arrêté dès les titres ne valide rien.
+                match preuve.controle.get() {
+                    None => return Err("affectation NVMe non examinee"),
+                    Some(Err(_)) => return Err("affectation NVMe refusee"),
+                    Some(Ok(())) => {}
+                }
+                preuve.confronter(r, r.local()).map_err(|_| "affectation NVMe invalide au retour")
+            })
         }
     }
 

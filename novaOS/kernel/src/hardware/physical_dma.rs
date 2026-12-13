@@ -678,11 +678,9 @@ pub(crate) const VECTEUR_ETHERNET:u8=natif::VECTEUR;
 pub(crate) mod superviseur_nvme {
     #[cfg(feature = "nvme-lab")]
     use crate::hardware::{
-        attribution_pci::{Attribution, Emprunt as Titres, Refus},
+        attribution_pci::{Attribution, Emprunt as Titres, PreuveBar, Refus},
         nvme_domain::{Domain, Emprunt},
     };
-    #[cfg(feature = "nvme-lab")]
-    use core::convert::Infallible;
     use novaos_vtd_multi::{Adresse, Plage};
 
     type Origine = ([u8; 32], [u8; 32]);
@@ -695,6 +693,8 @@ pub(crate) mod superviseur_nvme {
         #[cfg(feature = "nvme-lab")]
         TitresInvalides(Refus),
         SansAffectation,
+        #[cfg(feature = "nvme-lab")]
+        AffectationInvalide(Refus),
         Origine,
         Route,
     }
@@ -710,7 +710,7 @@ pub(crate) mod superviseur_nvme {
     }
 
     // T conserve l'emprunt du gestionnaire ou le motif de son refus.
-    // La preuve d'affectation P reste indisponible sur le domaine NVMe.
+    // P provient d'une passe PCI distincte. L'emprunt de T ne la crée pas.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) struct Dossier<T, P> {
         pub adresse: Adresse,
@@ -751,12 +751,28 @@ pub(crate) mod superviseur_nvme {
     // Le contexte appartient au moteur de stockage. Aucune appartenance
     // au registre UNITES du réseau n'en découle.
     #[cfg(feature = "nvme-lab")]
-    pub(crate) struct Constat<'a>(Emprunt<'a>);
+    pub(crate) struct Constat<'a>(Emprunt<'a>, Option<&'a PreuveBar<'a>>);
+
+    #[cfg(feature = "nvme-lab")]
+    fn relever<'a>(d: &'a Domain, preuve: Option<&'a PreuveBar<'a>>) -> Option<Constat<'a>> {
+        let vue = d.emprunter_voisin()?;
+        (vue.identite().3 == 0x010802).then_some(Constat(vue, preuve))
+    }
 
     #[cfg(feature = "nvme-lab")]
     pub(crate) fn observer(d: &Domain) -> Option<Constat<'_>> {
-        let vue = d.emprunter_voisin()?;
-        (vue.identite().3 == 0x010802).then_some(Constat(vue))
+        relever(d, None)
+    }
+
+    // Seule la jonction hôte peut réunir les deux emprunts. Le constat
+    // expire au plus tard au retour du rappel de la passe.
+    #[cfg(feature = "nvme-lab")]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn observer_avec<'a>(
+        d: &'a Domain,
+        preuve: &'a PreuveBar<'a>,
+    ) -> Option<Constat<'a>> {
+        relever(d, Some(preuve))
     }
 
     #[cfg(feature = "nvme-lab")]
@@ -767,7 +783,7 @@ pub(crate) mod superviseur_nvme {
 
         // Même emprunt pour l'identité, les deux étendues et le bail.
         // Aucune affectation indépendante déduite des seules données PCI.
-        fn decrire<T, P>(&self, titres: Option<T>) -> Dossier<T, P> {
+        fn decrire<T, P>(&self, titres: Option<T>, preuve_bar: Option<P>) -> Dossier<T, P> {
             let vue = self.vue();
             let (segment, rid, _, _) = vue.identite();
             let (debut, octets) = vue.bar_pci();
@@ -780,15 +796,15 @@ pub(crate) mod superviseur_nvme {
                 mapping: Plage { debut, octets: vue.mapping().1 },
                 route: vue.route(),
                 titres,
-                preuve_bar: None,
+                preuve_bar,
                 origine: None,
             }
         }
 
-        fn dossier(&self) -> Dossier<Result<Titres<'_>, Refus>, Infallible> {
+        fn dossier(&self) -> Dossier<Result<Titres<'_>, Refus>, &PreuveBar<'_>> {
             // Une erreur d'emprunt n'est pas une absence. Conserver
             // son motif jusqu'au contrôle des titres, après le DID.
-            self.decrire(self.vue().titres().transpose())
+            self.decrire(self.vue().titres().transpose(), self.1)
         }
 
         // Un seul emprunt pour le diagnostic et sa décision. L'étendue à
@@ -798,11 +814,12 @@ pub(crate) mod superviseur_nvme {
         pub(crate) fn examiner(&self) -> ((bool, bool, bool, bool), Result<(), Motif>) {
             let d = self.dossier();
             let mut sans_titres = true;
+            let mut sans_affectation = true;
             let decision = d.exiger::<Motif>(
                 |did, emprunt| {
                     let titres = emprunt.as_ref().map_err(|r| *r)?;
                     let (_, _, id, classe) = self.vue().identite();
-                    titres.confronter(Attribution {
+                    let attendu = Attribution {
                         demarrage: crate::boot_id::current().ok_or(Refus::Demarrage)?,
                         identite: (d.adresse.segment, d.adresse.rid, id, classe),
                         index: 0,
@@ -810,15 +827,26 @@ pub(crate) mod superviseur_nvme {
                         unite: d.unite,
                         did,
                         bail: d.bail,
-                    })?;
+                    };
+                    titres.confronter(attendu)?;
                     sans_titres = false;
+                    // Revalider sur ce même bail avant le contrôle d'origine.
+                    // Sans pièce de la passe, exiger renvoie SansAffectation.
+                    if let Some(preuve) = d.preuve_bar {
+                        preuve
+                            .confronter(titres, attendu)
+                            .map_err(Motif::AffectationInvalide)?;
+                        sans_affectation = false;
+                    }
                     Ok(())
                 },
-                |p, _| match *p {},
+                // Aucune autorité ne corrobore ici la garde antérieure,
+                // même si des identités seules étaient renseignées.
+                |_, _| Err(Motif::Origine),
             );
             let manques = (
                 sans_titres,
-                d.preuve_bar.is_none(),
+                sans_affectation,
                 d.origine.is_none(),
                 d.route.is_none(),
             );
@@ -839,10 +867,10 @@ pub(crate) mod superviseur_nvme {
         // sur sa fixture sans source. Aucun remplacement après refus.
         #[cfg(test)]
         pub(super) fn projection<T, P>(&self) -> Option<Dossier<T, P>> {
-            if !matches!(self.vue().titres(), Ok(None)) {
+            if self.1.is_some() || !matches!(self.vue().titres(), Ok(None)) {
                 return None;
             }
-            Some(self.decrire(None))
+            Some(self.decrire(None, None))
         }
     }
 
@@ -880,6 +908,7 @@ pub(crate) mod superviseur_nvme {
             let c = observer(d).unwrap();
             assert_eq!(c.vue().mapping().1, 8192);
             assert_eq!(c.vue().bar_pci().1, 16384);
+            assert!(c.dossier().preuve_bar.is_none());
             assert_eq!(c.examiner(), ((sans_titres, true, true, true), Err(motif)));
             assert_eq!(c.completude(), Err(motif));
             assert!(d.observer().is_none());
@@ -899,7 +928,7 @@ pub(crate) mod superviseur_nvme {
             let mut dossier = constat.dossier();
             assert!(matches!(&dossier.titres, Some(Ok(_))));
             dossier.did = None;
-            let refus = dossier.exiger::<Motif>(|_, _| panic!(), |p, _| match *p {});
+            let refus = dossier.exiger::<Motif>(|_, _| panic!(), |_, _| panic!());
             assert_eq!(refus.err(), Some(Motif::Domaine));
         }
 
@@ -1290,6 +1319,8 @@ mod controle_froid {
                         #[cfg(feature = "nvme-lab")]
                         Motif::TitresInvalides(_) => Self::Titres(CouvertureBar::Invalide),
                         Motif::SansAffectation => Self::SansAffectation,
+                        #[cfg(feature = "nvme-lab")]
+                        Motif::AffectationInvalide(_) => Self::Affectation,
                         Motif::Origine => Self::Origine,
                         Motif::Route => Self::Route,
                     }

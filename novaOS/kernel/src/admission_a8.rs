@@ -412,7 +412,13 @@ pub(super) fn capturer_avec_gel(
                 pont_natif=pont.as_ref().map(|_|()).map_err(|e|*e);
                 let mut decodeurs = Err("pont hote non verifie");
                 if let Ok(ref h)=pont {
-                    if inv.origines.is_some() {inventaire_natif=Some(obs.recenser(h));}
+                    if inv.origines.is_some() {
+                        #[cfg(target_os = "none")]
+                        let bilan = crate::hardware::attribution_pci::recenser_sans_stockage(&obs, h);
+                        #[cfg(not(target_os = "none"))]
+                        let bilan = obs.recenser(h);
+                        inventaire_natif = Some(bilan);
+                    }
                     #[cfg(feature = "novalogs-usb-natif")]
                     if let Ok((o,i)) = &usb {
                         xhci = if let Some(m)=traces.veto_materiel() {
