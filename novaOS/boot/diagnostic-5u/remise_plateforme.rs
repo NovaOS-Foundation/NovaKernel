@@ -1729,6 +1729,101 @@ pub mod partage {
                 enfant: u64,
             },
         }
+        /// Chaque vue est rattachée par le producteur à une acquisition sous le
+        /// gel du Point. Le numéro de handle n'a de sens que dans cette origine.
+        #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+        pub struct OrigineUsages {
+            pub boot: [u8; 32],
+            pub generation: u64,
+            pub incarnation: u64,
+            pub rang: u64,
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+        pub enum Protocole {
+            Racine,
+            Pci,
+            /// Identifiant injectif dans le dictionnaire du relevé.
+            Autre(u64),
+            /// Protocole de test du seul transport de coopération EFI.
+            Auxiliaire,
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+        pub struct Usage {
+            pub hote: u64,
+            pub agent: u64,
+            pub controleur: Option<u64>,
+            pub protocole: Protocole,
+            pub attribut: u32,
+            pub compte: u32,
+        }
+
+        #[derive(Clone, Copy)]
+        pub struct InventaireUsages<'a> {
+            pub origine: OrigineUsages,
+            pub complet: bool,
+            pub usages: &'a [Usage],
+            pub liaisons: &'a [(u64, u64)],
+            pub stockage: &'a [u64],
+            pub demarrage: &'a [u64],
+            /// Usage agrégé sans détail. Un ControllerHandle nul observé
+            /// (BY_HANDLE_PROTOCOL par exemple) est au contraire une donnée.
+            pub sans_cible: bool,
+        }
+
+        /// Deux acquisitions du même périmètre, avant toute sélection. Le
+        /// producteur doit fournir une référence indépendante de la lecture,
+        /// collectée sous la même garde. Des adresses disjointes et des listes
+        /// égales ne démontrent jamais, à elles seules, cette indépendance.
+        #[derive(Clone, Copy)]
+        pub struct Dependances<'a> {
+            pub lecture: InventaireUsages<'a>,
+            pub reference: InventaireUsages<'a>,
+        }
+
+        /// Indicateurs cumulatifs sans titre. Une observation partielle peut
+        /// révéler un conflit mais ne peut jamais certifier une absence.
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct AnalyseUsages {
+            pub invalide: bool,
+            pub forme: bool,
+            pub consultation: bool,
+            pub gestion: bool,
+            pub descendant: bool,
+            pub parents_multiples: bool,
+            pub image_partagee: bool,
+            pub stockage: bool,
+            pub demarrage: bool,
+            pub sans_cible: bool,
+            pub limite: bool,
+            pub incomplet: bool,
+        }
+
+        impl AnalyseUsages {
+            pub fn motif(&self) -> &'static str {
+                for (present, nom) in [
+                    (self.invalide, "invalide"),
+                    (self.forme, "forme"),
+                    (self.consultation, "consultation"),
+                    (self.gestion, "gestion"),
+                    (self.descendant, "descendant"),
+                    (self.parents_multiples, "parents_multiples"),
+                    (self.image_partagee, "image_partagee"),
+                    (self.stockage, "stockage"),
+                    (self.demarrage, "demarrage"),
+                    (self.sans_cible, "sans_cible"),
+                    (self.limite, "limite"),
+                    (self.incomplet, "incomplet"),
+                ] {
+                    if present {
+                        return nom;
+                    }
+                }
+                "ok"
+            }
+        }
+
         /// Projection exhaustive des relations affectées. Les mesures d'image
         /// viennent du vérificateur de provenance indépendant des noms déclarés.
         /// Les handles sans rapport restent dans le périmètre surveillé des voisins.
@@ -1741,6 +1836,7 @@ pub mod partage {
             pub complet: bool,
             pub enfant_present: bool,
             pub dependance_demarrage: bool,
+            pub dependances: Dependances<'a>,
         }
         // Forme commune des ouvertures affectées. Aucun droit, gel ou témoin
         // d'identité d'image ne peut être produit à partir de ces relations.
@@ -1843,8 +1939,459 @@ pub mod partage {
             r.identites() && r.concordent(true, lignes, liaisons)
         }
 
+        // Les deux inventaires bruts restent distincts des trois lignes
+        // projetées. Tri sans allocation après une réservation vérifiée :
+        // la multiplicité est une valeur, jamais un nombre de copies à créer.
+        use alloc::vec::Vec;
+
+        fn reserver<T>(n: usize, budget: &mut usize) -> Option<Vec<T>> {
+            *budget = budget.checked_sub(n.checked_mul(core::mem::size_of::<T>())?)?;
+            let mut v = Vec::new();
+            v.try_reserve_exact(n).ok()?;
+            let excedent = v.capacity().checked_sub(n)?;
+            *budget = budget.checked_sub(excedent.checked_mul(core::mem::size_of::<T>())?)?;
+            Some(v)
+        }
+
+        fn trier<T: Ord + Copy>(v: &[T], budget: &mut usize) -> Option<Vec<T>> {
+            let mut copie = reserver(v.len(), budget)?;
+            copie.extend_from_slice(v);
+            copie.sort_unstable();
+            Some(copie)
+        }
+
+        #[derive(PartialEq, Eq)]
+        struct Releve {
+            usages: Vec<Usage>,
+            liaisons: Vec<(u64, u64)>,
+            stockage: Vec<u64>,
+            demarrage: Vec<u64>,
+        }
+
+        impl Releve {
+            fn octets(&self) -> Option<usize> {
+                fn capacite<T>(v: &Vec<T>) -> Option<usize> {
+                    v.capacity().checked_mul(core::mem::size_of::<T>())
+                }
+                capacite(&self.usages)?
+                    .checked_add(capacite(&self.liaisons)?)?
+                    .checked_add(capacite(&self.stockage)?)?
+                    .checked_add(capacite(&self.demarrage)?)
+            }
+
+            fn de(v: &InventaireUsages<'_>, budget: &mut usize) -> Option<Self> {
+                Some(Self {
+                    usages: trier(v.usages, budget)?,
+                    liaisons: trier(v.liaisons, budget)?,
+                    stockage: trier(v.stockage, budget)?,
+                    demarrage: trier(v.demarrage, budget)?,
+                })
+            }
+        }
+
+        impl InventaireUsages<'_> {
+            fn intervalles(&self) -> Option<[(usize, usize); 4]> {
+                fn intervalle<T>(s: &[T]) -> Option<(usize, usize)> {
+                    let debut = s.as_ptr() as usize;
+                    let fin = debut.checked_add(s.len().checked_mul(core::mem::size_of::<T>())?)?;
+                    Some((debut, fin))
+                }
+                Some([
+                    intervalle(self.usages)?,
+                    intervalle(self.liaisons)?,
+                    intervalle(self.stockage)?,
+                    intervalle(self.demarrage)?,
+                ])
+            }
+        }
+
+        impl Dependances<'_> {
+            fn distinctes(&self) -> Option<()> {
+                let a = self.lecture.intervalles()?;
+                let b = self.reference.intervalles()?;
+                a.iter()
+                    .all(|&(i, j)| b.iter().all(|&(x, y)| i == j || x == y || j <= x || y <= i))
+                    .then_some(())
+            }
+        }
+
+        // Les sommets sont les identités effectivement rencontrées. Ni le
+        // nombre maximal de handles, ni leur plus grande valeur, ni les
+        // dimensions du transport EFI v6 ne dimensionnent ce travail.
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum Cle {
+            Controleur(u64),
+            Ouvreur(u64),
+            Image(u64),
+        }
+
+        struct Sommet {
+            cle: Cle,
+            chef: usize,
+            rang: u8,
+            premier: u64,
+            multiple: bool,
+        }
+
+        /// Composantes de dépendance sans choix d'ordre de retrait. Les liens
+        /// orientés 08 et les rôles sont conservés dans le relevé pour la
+        /// qualification, indépendamment de la fermeture transitive.
+        struct Composantes(Vec<Sommet>);
+
+        impl Composantes {
+            fn relever(r: &Relations, v: &Releve, budget: &mut usize) -> Option<Self> {
+                use Cle::*;
+                let n = v
+                    .usages
+                    .len()
+                    .checked_mul(3)?
+                    .checked_add(v.liaisons.len().checked_mul(2)?)?
+                    .checked_add(4)?;
+                let mut sommets = reserver(n, budget)?;
+                let mut ajouter = |cle| {
+                    sommets.push(Sommet {
+                        cle,
+                        chef: 0,
+                        rang: 0,
+                        premier: 0,
+                        multiple: false,
+                    })
+                };
+                ajouter(Controleur(r.nic));
+                ajouter(Controleur(r.enfant));
+                ajouter(Ouvreur(r.pilote.0));
+                ajouter(Image(r.pilote.1));
+                for u in &v.usages {
+                    ajouter(Controleur(u.hote));
+                    ajouter(Ouvreur(u.agent));
+                    if let Some(c) = u.controleur {
+                        ajouter(Controleur(c));
+                    }
+                }
+                for &(b, i) in &v.liaisons {
+                    ajouter(Ouvreur(b));
+                    ajouter(Image(i));
+                }
+                sommets.sort_unstable_by_key(|s| s.cle);
+                sommets.dedup_by_key(|s| s.cle);
+                for (i, s) in sommets.iter_mut().enumerate() {
+                    s.chef = i;
+                }
+                // Un même handle de cette acquisition peut apparaître avec
+                // plusieurs rôles. Propager le doute, sans jamais fabriquer
+                // de relation de gestion, d'enfant ou de liaison à une image.
+                let mut g = Self(sommets);
+                for i in 0..g.0.len() {
+                    let cle = g.0[i].cle;
+                    let h = match cle {
+                        Controleur(h) | Ouvreur(h) => h,
+                        Image(_) => continue,
+                    };
+                    if cle == Controleur(h) && g.indice(Ouvreur(h)).is_some() {
+                        g.reunir(cle, Ouvreur(h))?;
+                    }
+                    if g.indice(Image(h)).is_some() {
+                        g.reunir(cle, Image(h))?;
+                    }
+                }
+                Some(g)
+            }
+
+            fn indice(&self, cle: Cle) -> Option<usize> {
+                self.0.binary_search_by_key(&cle, |s| s.cle).ok()
+            }
+
+            fn chef(&self, mut i: usize) -> usize {
+                while self.0[i].chef != i {
+                    i = self.0[i].chef;
+                }
+                i
+            }
+
+            fn reunir(&mut self, a: Cle, b: Cle) -> Option<()> {
+                let mut i = self.chef(self.indice(a)?);
+                let mut j = self.chef(self.indice(b)?);
+                if i != j {
+                    if self.0[i].rang < self.0[j].rang {
+                        core::mem::swap(&mut i, &mut j);
+                    } else if self.0[i].rang == self.0[j].rang {
+                        self.0[i].rang = self.0[i].rang.checked_add(1)?;
+                    }
+                    self.0[j].chef = i;
+                }
+                Some(())
+            }
+
+            fn rattacher(&mut self, cle: Cle, source: u64) -> Option<()> {
+                let i = self.indice(cle)?;
+                let s = &mut self.0[i];
+                s.multiple |= s.premier != 0 && s.premier != source;
+                s.premier = source;
+                Some(())
+            }
+        }
+
+        #[derive(PartialEq, Eq)]
+        enum Role {
+            Pont,
+            VersNic,
+            Pilote,
+            VersEnfant,
+            Auxiliaire,
+            Autre,
+        }
+
+        impl Role {
+            fn retire(&self) -> bool {
+                matches!(self, Self::Pilote | Self::VersEnfant | Self::Auxiliaire)
+            }
+        }
+
+        impl Relations {
+            fn role(&self, u: &Usage, aux: Option<u64>) -> Role {
+                let Some(c) = u.controleur else {
+                    return Role::Autre;
+                };
+                if u.compte != 1 {
+                    return Role::Autre;
+                }
+                if u.protocole == Protocole::Racine && u.hote == self.racine && u.agent == self.bus.0 {
+                    if u.attribut == 16 && c == self.racine {
+                        return Role::Pont;
+                    }
+                    if u.attribut == 8 && c == self.nic {
+                        return Role::VersNic;
+                    }
+                }
+                if u.agent == self.pilote.0 {
+                    if u.protocole == Protocole::Pci && u.hote == self.nic {
+                        if u.attribut == 16 && c == self.nic {
+                            return Role::Pilote;
+                        }
+                        if u.attribut == 8 && c == self.enfant {
+                            return Role::VersEnfant;
+                        }
+                    }
+                    if u.protocole == Protocole::Auxiliaire
+                        && aux == Some(u.hote)
+                        && c == u.hote
+                        && u.attribut == 16
+                    {
+                        return Role::Auxiliaire;
+                    }
+                }
+                Role::Autre
+            }
+
+            fn analyser(
+                &self,
+                v: &Releve,
+                avant: bool,
+                aux: Option<u64>,
+                budget: &mut usize,
+            ) -> Option<AnalyseUsages> {
+                use Cle::*;
+                let mut a = AnalyseUsages::default();
+                let mut graphe = Composantes::relever(self, v, budget)?;
+                let nic = Controleur(self.nic);
+                graphe.reunir(nic, Controleur(self.enfant))?;
+                graphe.reunir(nic, Ouvreur(self.pilote.0))?;
+                graphe.reunir(nic, Image(self.pilote.1))?;
+
+                a.invalide = !self.identites()
+                    || aux.is_some_and(|h| {
+                        [
+                            0,
+                            self.racine,
+                            self.nic,
+                            self.enfant,
+                            self.bus.0,
+                            self.bus.1,
+                            self.pilote.0,
+                            self.pilote.1,
+                        ]
+                        .contains(&h)
+                    });
+                for liste in [&v.stockage, &v.demarrage] {
+                    a.invalide |= liste.first() == Some(&0) || liste.windows(2).any(|p| p[0] == p[1]);
+                }
+                // Ni fusion de deux bindings, ni inférence de leur identité
+                // à partir d'une simple égalité avec un numéro d'image.
+                a.invalide |= v.liaisons.windows(2).any(|p| p[0].0 == p[1].0);
+                for &(b, i) in &v.liaisons {
+                    a.invalide |= b == 0 || i == 0 || aux == Some(b) || aux == Some(i);
+                    graphe.reunir(Ouvreur(b), Image(i))?;
+                    graphe.rattacher(Image(i), b)?;
+                    a.invalide |= [b, i].iter().any(|h| [self.nic, self.enfant].contains(h));
+                }
+
+                a.invalide |= v.usages.windows(2).any(|p| {
+                    let mut premier = p[0];
+                    premier.compte = p[1].compte;
+                    premier == p[1]
+                });
+                let (mut bus, mut gestion, mut enfant, mut auxiliaire) = (false, false, false, false);
+                for u in &v.usages {
+                    a.invalide |= u.hote == 0
+                        || u.agent == 0
+                        || u.compte == 0
+                        || u.controleur == Some(0)
+                        || !matches!(u.attribut, 1 | 2 | 4 | 8 | 16 | 32 | 48)
+                        || matches!(u.attribut, 8 | 16 | 48) && u.controleur.is_none();
+                    if u.attribut == 8 {
+                        if let Some(c) = u.controleur {
+                            a.invalide |= u.hote == c;
+                            graphe.rattacher(Controleur(c), u.hote)?;
+                        }
+                    }
+                    let role = self.role(u, aux);
+                    // L'auxiliaire EFI désigné ne peut avoir d'autre rôle,
+                    // même dans une branche qui semblerait indépendante.
+                    if role != Role::Auxiliaire {
+                        a.invalide |= u.protocole == Protocole::Auxiliaire
+                            || aux.is_some_and(|h| u.hote == h || u.agent == h || u.controleur == Some(h));
+                    }
+                    match role {
+                        // La gestion du pont et le seul arc conservé vers la
+                        // NIC ne rendent pas tous les frères dépendants.
+                        Role::Pont => continue,
+                        Role::VersNic => {
+                            bus = true;
+                            continue;
+                        }
+                        Role::Pilote => gestion = true,
+                        Role::VersEnfant => enfant = true,
+                        Role::Auxiliaire => auxiliaire = true,
+                        Role::Autre => (),
+                    }
+                    graphe.reunir(Controleur(u.hote), Ouvreur(u.agent))?;
+                    if let Some(c) = u.controleur {
+                        graphe.reunir(Controleur(u.hote), Controleur(c))?;
+                    }
+                }
+                a.forme = !bus
+                    || gestion != avant
+                    || enfant != avant
+                    || auxiliaire != (avant && aux.is_some())
+                    || !v.liaisons.contains(&self.bus)
+                    || !v.liaisons.contains(&self.pilote);
+
+                let groupe = graphe.chef(graphe.indice(nic)?);
+                let concerne = |cle| graphe.indice(cle).is_some_and(|i| graphe.chef(i) == groupe);
+                for s in &graphe.0 {
+                    if s.multiple && (concerne(s.cle) || s.cle == Image(self.bus.1)) {
+                        match s.cle {
+                            Controleur(_) => a.parents_multiples = true,
+                            Image(_) => a.image_partagee = true,
+                            Ouvreur(_) => (),
+                        }
+                    }
+                }
+                for u in &v.usages {
+                    let role = self.role(u, aux);
+                    // Même si le pont est hors du sous-arbre retiré, sa
+                    // propre gestion ne peut être contradictoire. Conserver
+                    // ses autres enfants quand le même bus les gère.
+                    if role == Role::Autre && u.hote == self.racine && u.protocole == Protocole::Racine {
+                        a.gestion |=
+                            matches!(u.attribut, 16 | 32 | 48) || u.attribut == 8 && u.agent != self.bus.0;
+                    }
+                    if (role == Role::Autre && concerne(Controleur(u.hote))) || (!avant && role.retire()) {
+                        a.consultation |= matches!(u.attribut, 1 | 2 | 4);
+                        a.gestion |= matches!(u.attribut, 8 | 16 | 32 | 48);
+                        a.descendant |= u.attribut == 8 && [self.nic, self.enfant].contains(&u.hote);
+                    }
+                }
+                let atteint = |&h: &u64| {
+                    concerne(Controleur(h)) || concerne(Ouvreur(h)) || concerne(Image(h)) || aux == Some(h)
+                };
+                a.stockage = v.stockage.iter().any(atteint);
+                a.demarrage = v.demarrage.iter().any(atteint);
+                Some(a)
+            }
+        }
+
+        /// Lecture structurelle de laboratoire. N'exige aucune Cible mesurée
+        /// et ne donne ni droit, ni attestation de couverture ou de provenance.
+        pub fn analyser_usages(
+            racine: u64,
+            nic: u64,
+            enfant: u64,
+            bus: (u64, u64),
+            pilote: (u64, u64),
+            inventaire: InventaireUsages<'_>,
+            avant: bool,
+            auxiliaire: Option<u64>,
+        ) -> AnalyseUsages {
+            let r = Relations {
+                racine,
+                nic,
+                enfant,
+                bus,
+                pilote,
+            };
+            let mut budget = crate::BUDGET_DEFAUT;
+            let mut analyse = Releve::de(&inventaire, &mut budget)
+                .and_then(|v| r.analyser(&v, avant, auxiliaire, &mut budget))
+                .unwrap_or(AnalyseUsages {
+                    limite: true,
+                    ..Default::default()
+                });
+            analyse.sans_cible = inventaire.sans_cible;
+            analyse.incomplet = !inventaire.complet;
+            analyse
+        }
+
         impl Graphe<'_> {
-            fn exact(&self, c: Cible, avant: bool) -> bool {
+            // Le gel vérifie déjà Portee au complet par Constat::verifier.
+            // Le rattachement doit aussi être propre à chacune des deux vues.
+            fn exact(&self, q: &Point, avant: bool, aux: Option<u64>, budget: usize) -> Option<Releve> {
+                let origine = OrigineUsages {
+                    boot: q.portee.origine.boot,
+                    generation: q.portee.origine.generation,
+                    incarnation: q.portee.bail.incarnation,
+                    rang: q.rang,
+                };
+                self.controler(q.portee.cible, origine, avant, aux, budget)
+            }
+
+            fn controler(
+                &self,
+                c: Cible,
+                origine: OrigineUsages,
+                avant: bool,
+                aux: Option<u64>,
+                mut budget: usize,
+            ) -> Option<Releve> {
+                let (lecture, reference) = (&self.dependances.lecture, &self.dependances.reference);
+                for v in [lecture, reference] {
+                    if v.origine != origine || !v.complet || v.sans_cible {
+                        return None;
+                    }
+                }
+                self.dependances.distinctes()?;
+                let mut v = Releve::de(lecture, &mut budget)?;
+                if v != Releve::de(reference, &mut budget)? {
+                    return None;
+                }
+                let r = Relations::de(c);
+                if r.analyser(&v, avant, aux, &mut budget)? != AnalyseUsages::default()
+                    || !self.projection(c, avant)
+                {
+                    return None;
+                }
+                // Le reliquat attendu est possédé par le noyau. Aucun emprunt
+                // de la source ne traverse la demande de déconnexion.
+                if avant {
+                    // Prévoir dès maintenant le même travail de relecture
+                    // avec, en plus, le reliquat épinglé à travers l'arrêt.
+                    budget.checked_sub(v.octets()?)?;
+                    v.usages.retain(|u| !r.role(u, aux).retire());
+                }
+                Some(v)
+            }
+
+            fn projection(&self, c: Cible, avant: bool) -> bool {
                 let r = Relations::de(c);
                 self.complet
                     && !self.dependance_demarrage
@@ -1853,6 +2400,389 @@ pub mod partage {
                     && self.images.len() == 2
                     && self.images.contains(&c.bus)
                     && self.images.contains(&c.pilote)
+            }
+        }
+
+        #[cfg(test)]
+        mod usages_tests {
+            use super::*;
+            use Protocole::*;
+
+            const BUS: Agent = Agent {
+                binding: 4,
+                image: 4,
+                mesure: [4; 32],
+            };
+            const PILOTE: Agent = Agent {
+                binding: 5,
+                image: 6,
+                mesure: [5; 32],
+            };
+            const CIBLE: Cible = Cible {
+                racine: 1,
+                nic: 2,
+                enfant: 3,
+                bus: BUS,
+                pilote: PILOTE,
+            };
+            const LIENS: [(u64, u64); 2] = [(4, 4), (5, 6)];
+            const TRIO: [(Ouverture, u32); 3] = [
+                (
+                    Ouverture::Enfant {
+                        controleur: 1,
+                        agent: 4,
+                        enfant: 2,
+                    },
+                    1,
+                ),
+                (
+                    Ouverture::Gestion {
+                        controleur: 2,
+                        agent: 5,
+                    },
+                    1,
+                ),
+                (
+                    Ouverture::Enfant {
+                        controleur: 2,
+                        agent: 5,
+                        enfant: 3,
+                    },
+                    1,
+                ),
+            ];
+            const fn ligne(hote: u64, agent: u64, c: u64, protocole: Protocole, attribut: u32) -> Usage {
+                Usage {
+                    hote,
+                    agent,
+                    controleur: Some(c),
+                    protocole,
+                    attribut,
+                    compte: 1,
+                }
+            }
+            const PONT: Usage = ligne(1, 4, 1, Racine, 16);
+            const VERS_NIC: Usage = ligne(1, 4, 2, Racine, 8);
+            const GESTION: Usage = ligne(2, 5, 2, Pci, 16);
+            const FILS: Usage = ligne(2, 5, 3, Pci, 8);
+            const AUX: Usage = ligne(7, 5, 7, Auxiliaire, 16);
+
+            #[derive(Clone)]
+            struct Source {
+                origine: OrigineUsages,
+                usages: Vec<Usage>,
+                liens: Vec<(u64, u64)>,
+                stockage: Vec<u64>,
+                demarrage: Vec<u64>,
+            }
+            impl Source {
+                fn nouvelle(avant: bool) -> Self {
+                    let mut usages = alloc::vec![PONT, VERS_NIC, ligne(1, 4, 80, Racine, 8)];
+                    if avant {
+                        usages.extend([GESTION, FILS]);
+                    }
+                    Self {
+                        origine: origine(avant),
+                        usages,
+                        liens: LIENS.to_vec(),
+                        stockage: alloc::vec![80, 81],
+                        demarrage: alloc::vec![81],
+                    }
+                }
+                fn vue(&self) -> InventaireUsages<'_> {
+                    InventaireUsages {
+                        usages: &self.usages,
+                        liaisons: &self.liens,
+                        stockage: &self.stockage,
+                        demarrage: &self.demarrage,
+                        origine: self.origine,
+                        complet: true,
+                        sans_cible: false,
+                    }
+                }
+                fn analyse(&self) -> AnalyseUsages {
+                    analyser_usages(1, 2, 3, LIENS[0], LIENS[1], self.vue(), true, None)
+                }
+                fn juger(&self, avant: bool, aux: Option<u64>) -> Option<Releve> {
+                    let mut reference = self.clone();
+                    reference.liens.reverse();
+                    reference.usages.reverse();
+                    reference.stockage.reverse();
+                    comparer(self.vue(), reference.vue(), avant, aux)
+                }
+            }
+
+            fn origine(avant: bool) -> OrigineUsages {
+                OrigineUsages {
+                    boot: [1; 32],
+                    generation: 5,
+                    incarnation: 8,
+                    rang: if avant { 1 } else { 2 },
+                }
+            }
+            fn comparer(
+                lecture: InventaireUsages<'_>,
+                reference: InventaireUsages<'_>,
+                avant: bool,
+                aux: Option<u64>,
+            ) -> Option<Releve> {
+                avec_budget(lecture, reference, avant, aux, crate::BUDGET_DEFAUT)
+            }
+
+            fn avec_budget(
+                lecture: InventaireUsages<'_>,
+                reference: InventaireUsages<'_>,
+                avant: bool,
+                aux: Option<u64>,
+                budget: usize,
+            ) -> Option<Releve> {
+                Graphe {
+                    lignes: &TRIO[..if avant { 3 } else { 1 }],
+                    liaisons: &LIENS,
+                    images: &[BUS, PILOTE],
+                    complet: true,
+                    enfant_present: avant,
+                    dependance_demarrage: false,
+                    dependances: Dependances { lecture, reference },
+                }
+                .controler(CIBLE, origine(avant), avant, aux, budget)
+            }
+
+            #[test]
+            fn auxiliaire_designe_et_disparition() {
+                let mut v = Source::nouvelle(true);
+                let mut fin = Source::nouvelle(false);
+                let ordinaire = v.juger(true, None).unwrap();
+                assert!(ordinaire == fin.juger(false, None).unwrap());
+                assert!(v.juger(true, Some(7)).is_none());
+                v.usages.push(AUX);
+                assert!(v.juger(true, None).is_none());
+                assert!(v.juger(true, Some(3)).is_none());
+                let reste = v.juger(true, Some(7)).unwrap();
+                assert!(reste == ordinaire);
+                assert!(reste == fin.juger(false, Some(7)).unwrap());
+                fin.usages.push(AUX);
+                assert!(fin.juger(false, Some(7)).is_none());
+                fin.usages.pop();
+                fin.stockage.push(1000);
+                assert!(reste != fin.juger(false, Some(7)).unwrap());
+                for autre in [
+                    Usage { agent: 9, ..AUX },
+                    Usage { compte: 2, ..AUX },
+                    Usage { attribut: 2, ..AUX },
+                    Usage {
+                        controleur: Some(9),
+                        ..AUX
+                    },
+                    Usage {
+                        protocole: Pci,
+                        ..AUX
+                    },
+                    ligne(8, 5, 8, Auxiliaire, 16),
+                ] {
+                    *v.usages.last_mut().unwrap() = autre;
+                    assert!(v.juger(true, Some(7)).is_none());
+                }
+                *v.usages.last_mut().unwrap() = AUX;
+                for extra in [
+                    AUX,
+                    ligne(7, 9, 7, Autre(4), 4),
+                    ligne(90, 9, 7, Pci, 8),
+                    ligne(90, 7, 90, Pci, 16),
+                ] {
+                    v.usages.push(extra);
+                    assert!(v.juger(true, Some(7)).is_none());
+                    v.usages.pop();
+                }
+                v.stockage.push(7);
+                assert!(v.juger(true, Some(7)).is_none());
+                v.stockage.pop();
+                v.demarrage.push(7);
+                assert!(v.juger(true, Some(7)).is_none());
+            }
+
+            #[test]
+            fn deux_acquisitions_completes_a_la_meme_borne() {
+                for avant in [true, false] {
+                    let a = Source::nouvelle(avant);
+                    let b = Source::nouvelle(avant);
+                    let (x, y) = (a.vue(), b.vue());
+                    assert!(comparer(x, y, avant, None).is_some());
+                    assert!(comparer(x, x, avant, None).is_none());
+                    let o = x.origine;
+                    for autre in [
+                        OrigineUsages {
+                            rang: o.rang + 1,
+                            ..o
+                        },
+                        OrigineUsages { generation: 7, ..o },
+                        OrigineUsages {
+                            incarnation: 2,
+                            ..o
+                        },
+                        OrigineUsages { boot: [2; 32], ..o },
+                    ] {
+                        let faux = InventaireUsages {
+                            origine: autre,
+                            ..x
+                        };
+                        assert!(comparer(faux, y, avant, None).is_none());
+                        assert!(comparer(y, faux, avant, None).is_none());
+                    }
+                    for faux in [
+                        InventaireUsages {
+                            complet: false,
+                            ..x
+                        },
+                        InventaireUsages {
+                            sans_cible: true,
+                            ..x
+                        },
+                        InventaireUsages {
+                            usages: &x.usages[1..],
+                            ..x
+                        },
+                        InventaireUsages {
+                            liaisons: &x.liaisons[1..],
+                            ..x
+                        },
+                        InventaireUsages {
+                            demarrage: &[],
+                            ..x
+                        },
+                        InventaireUsages {
+                            stockage: &x.stockage[..1],
+                            ..x
+                        },
+                        InventaireUsages {
+                            demarrage: &y.stockage[1..],
+                            ..x
+                        },
+                    ] {
+                        assert!(comparer(faux, y, avant, None).is_none());
+                        assert!(comparer(y, faux, avant, None).is_none());
+                    }
+                }
+            }
+
+            #[test]
+            fn diagnostic_transitif_sans_confusion_de_roles() {
+                let mut v = Source::nouvelle(true);
+                assert_eq!(v.analyse().motif(), "ok");
+                v.usages.push(ligne(8000, 5, 8000, Pci, 16));
+                assert_eq!(v.analyse().motif(), "gestion");
+                v.usages.pop();
+                v.usages.extend([
+                    ligne(3, 10, 701, Autre(10), 8),
+                    ligne(702, 11, 701, Autre(11), 8),
+                    ligne(81, 12, 81, Autre(12), 4),
+                ]);
+                v.liens.extend([(10, 13), (11, 14), (12, 14)]);
+                let a = v.analyse();
+                assert!(a.gestion && a.consultation && a.stockage && a.demarrage);
+                assert!(a.descendant && a.parents_multiples && a.image_partagee);
+                assert_eq!(a.motif(), "consultation");
+                v.usages.reverse();
+                v.liens.reverse();
+                assert_eq!(v.analyse(), a);
+                v.liens[0].1 = 15;
+                let b = v.analyse();
+                assert!(b.gestion && b.descendant && b.parents_multiples);
+                assert!(!b.consultation && !b.stockage && !b.demarrage && !b.image_partagee);
+                v.usages.push(Usage {
+                    controleur: None,
+                    compte: u32::MAX,
+                    ..ligne(2, 19, 2, Pci, 1)
+                });
+                let c = v.analyse();
+                assert!(c.consultation && !c.sans_cible && !c.invalide);
+            }
+
+            #[test]
+            fn gestion_de_racine_observee_sans_ambiguite() {
+                let v = Source::nouvelle(true);
+                let mut essais = [false; 6];
+                for (i, autre) in [
+                    PONT,
+                    Usage { compte: 2, ..PONT },
+                    Usage { agent: 16, ..PONT },
+                    Usage {
+                        controleur: Some(81),
+                        ..PONT
+                    },
+                    Usage {
+                        attribut: 48,
+                        ..PONT
+                    },
+                    Usage {
+                        attribut: 32,
+                        ..PONT
+                    },
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let mut cas = v.clone();
+                    if i < 2 {
+                        cas.usages[0] = *autre;
+                    } else {
+                        cas.usages.push(*autre);
+                    }
+                    essais[i] = cas.juger(true, None).is_some();
+                }
+                assert_eq!(essais, [true, false, false, false, false, false]);
+                let mut cas = v.clone();
+                cas.liens.push((7, BUS.image));
+                assert!(cas.analyse().image_partagee);
+                let mut cas = v.clone();
+                cas.usages.push(ligne(81, CIBLE.enfant, 81, Autre(2), 4));
+                assert!(cas.analyse().consultation);
+                let mut cas = v.clone();
+                cas.usages
+                    .push(ligne(PILOTE.image, 80, PILOTE.image, Autre(2), 2));
+                assert!(cas.analyse().consultation);
+                let mut cas = v;
+                cas.usages.remove(0);
+                assert!(cas.juger(true, None).is_some());
+            }
+
+            #[test]
+            fn budget_inclut_la_couverture_epinglee() {
+                let v = Source::nouvelle(true);
+                let reference = v.clone();
+                let mut disponible = crate::BUDGET_DEFAUT;
+                let premier = Releve::de(&v.vue(), &mut disponible).unwrap();
+                let _ = Releve::de(&reference.vue(), &mut disponible).unwrap();
+                Relations::de(CIBLE)
+                    .analyser(&premier, true, None, &mut disponible)
+                    .unwrap();
+                let minimum = crate::BUDGET_DEFAUT - disponible + premier.octets().unwrap();
+                let accord = |budget| avec_budget(v.vue(), reference.vue(), true, None, budget);
+                assert!(accord(minimum - 1).is_none());
+                let reste = accord(minimum).unwrap();
+                let fin = Source::nouvelle(false);
+                let seconde = fin.clone();
+                let budget = minimum - reste.octets().unwrap();
+                assert!(reste == avec_budget(fin.vue(), seconde.vue(), false, None, budget).unwrap());
+            }
+
+            #[test]
+            fn depassement_et_identifiants_discontinus() {
+                let mut v = Source::nouvelle(true);
+                for i in 0..300 {
+                    v.usages.push(ligne(u64::MAX - i, 4, 80, Autre(2), 4));
+                }
+                assert!(v.juger(true, None).is_some());
+                v.usages.push(Usage { compte: 2, ..PONT });
+                assert!(v.analyse().invalide);
+                v.usages.resize(
+                    crate::BUDGET_DEFAUT / core::mem::size_of::<Usage>() + 1,
+                    PONT,
+                );
+                assert!(v.analyse().limite);
+                assert!(v.juger(true, None).is_none());
+                let mut budget = usize::MAX;
+                assert!(reserver::<Usage>(usize::MAX, &mut budget).is_none());
             }
         }
 
@@ -1911,7 +2841,17 @@ pub mod partage {
                     mesure: [2; 32],
                 },
             };
+            let vide = InventaireUsages {
+                origine: OrigineUsages::default(),
+                complet: false,
+                usages: &[],
+                liaisons: &[],
+                stockage: &[],
+                demarrage: &[],
+                sans_cible: false,
+            };
             let mut g = Graphe {
+                dependances: Dependances { lecture: vide, reference: vide },
                 lignes: &lignes,
                 liaisons: &liens,
                 images: &[],
@@ -1919,17 +2859,17 @@ pub mod partage {
                 enfant_present: true,
                 dependance_demarrage: false,
             };
-            assert!(!g.exact(cible, true));
+            assert!(!g.projection(cible, true));
             let images = [cible.bus, cible.pilote];
             g.images = &images;
-            assert!(g.exact(cible, true));
-            assert!(!g.exact(cible, false));
+            assert!(g.projection(cible, true));
+            assert!(!g.projection(cible, false));
             g.lignes = &lignes[2..];
             g.enfant_present = false;
-            assert!(g.exact(cible, false));
-            assert!(!g.exact(cible, true));
+            assert!(g.projection(cible, false));
+            assert!(!g.projection(cible, true));
             g.dependance_demarrage = true;
-            assert!(!g.exact(cible, false));
+            assert!(!g.projection(cible, false));
         }
         /// Témoin privilégié indépendant du retour EFI. None signifie inconnu.
         /// Les cinq soldes portent respectivement sur prêts, DMA, écritures
@@ -1991,6 +2931,12 @@ pub mod partage {
         /// Après la première tentative de sortie, seules carte et sortie restent
         /// des appels EFI. Aucun accès aux protocoles pour obtenir les soldes.
         pub trait Producteur {
+            /// Désignation explicite avant le gel. Uniquement dans le banc
+            /// EFI x64 qui possède ce protocole auxiliaire de test.
+            #[cfg(all(target_os = "uefi", target_arch = "x86_64", feature = "observation-efi"))]
+            fn auxiliaire(&self) -> Option<u64> {
+                None
+            }
             fn geler(&mut self, portee: Portee, avant: Patrimoine<'_>, lot: &[Mapping]) -> bool;
             fn inventaire(&mut self, p: Point) -> Option<(Constat, Graphe<'_>)>;
             /// Une seule demande explicite. Retour absent sur tout statut
@@ -2064,6 +3010,10 @@ pub mod partage {
                 bail,
                 cible,
             };
+            #[cfg(all(target_os = "uefi", target_arch = "x86_64", feature = "observation-efi"))]
+            let aux = p.auxiliaire();
+            #[cfg(not(all(target_os = "uefi", target_arch = "x86_64", feature = "observation-efi")))]
+            let aux = None;
             let l = t.origine;
             let c = t.cible;
             if !c.valide()
@@ -2090,7 +3040,8 @@ pub mod partage {
             let q = point(Operation::Inventaire, 0)?;
             let (a, g) = p.inventaire(q)?;
             a.verifier(q)?;
-            g.exact(c, true).then_some(())?;
+            let attendu = g.exact(&q, true, aux, crate::BUDGET_DEFAUT)?;
+            let disponible = crate::BUDGET_DEFAUT.checked_sub(attendu.octets()?)?;
             // UEFI 2.11 DisconnectController : le dernier enfant entraîne également
             // l'arrêt de la gestion. Aucun second appel global de rattrapage.
             let q = point(
@@ -2103,7 +3054,10 @@ pub mod partage {
             )?;
             let (a, g) = p.detacher(q)?;
             a.verifier(q)?;
-            g.exact(c, false).then_some(())?;
+            if g.exact(&q, false, aux, disponible)? != attendu {
+                return None;
+            }
+            drop(attendu);
             let mut j = Chronique::nouvelle(l, t.garde);
             let mut tentative = 1u64;
             let mut cartes = alloc::vec::Vec::new();
