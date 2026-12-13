@@ -30,6 +30,10 @@ fn main() {
         // Profil autonome mono-BSP, séparé de toute entrée Live, VT-d ou diagnostic.
         assert_eq!(env::var("TARGET").unwrap(), "x86_64-unknown-none", "OEM RAM réservé à Q35");
         let ferme = env::var_os("CARGO_FEATURE_ETHERNET_OEM_FERME_RAM").is_some();
+        if env::var_os("CARGO_FEATURE_ETHERNET_OEM_FROID_RAM").is_some() {
+            assert!(ferme && env::var_os("CARGO_FEATURE_ETHERNET_OEM_AMONT_RAM").is_some());
+            println!("cargo::rerun-if-changed=../tests/vtd_natif/titulaire_froid.rs");
+        }
         if env::var_os("CARGO_FEATURE_ETHERNET_OEM_AMONT_RAM").is_some() {
             println!("cargo::rerun-if-changed=../tests/efi_cooperation/liaison.rs");
             println!("cargo::rerun-if-changed=../tests/vtd_natif/amont_bsp.rs");
@@ -51,7 +55,7 @@ fn main() {
         for (nom, _) in env::vars_os() {
             if let Some(f) = nom.to_str().and_then(|n| n.strip_prefix("CARGO_FEATURE_")) {
                 if ferme {
-                    assert!(matches!(f, "ETHERNET_OEM_AMONT_RAM" | "ETHERNET_OEM_FERME_RAM" | "ETHERNET_OEM_RAM"
+                    assert!(matches!(f, "ETHERNET_OEM_FROID_RAM" | "ETHERNET_OEM_AMONT_RAM" | "ETHERNET_OEM_FERME_RAM" | "ETHERNET_OEM_RAM"
                         | "ETHERNET_BAIL_RAM" | "THREAD_PROBE" | "USER_FPU"),
                         "Remise fermée incompatible avec {}", f);
                     continue;

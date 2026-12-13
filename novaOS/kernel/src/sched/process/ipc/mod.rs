@@ -451,6 +451,98 @@ pub(super) mod depot_prive {
         })
     }
 
+    #[cfg(all(
+        feature = "ethernet-oem-froid-ram",
+        target_os = "none",
+        target_arch = "x86_64"
+    ))]
+    pub(in crate::sched::process) use froid::{controler_froid, titre_froid};
+
+    #[cfg(all(
+        feature = "ethernet-oem-froid-ram",
+        target_os = "none",
+        target_arch = "x86_64"
+    ))]
+    mod froid {
+        use super::*;
+        use crate::hardware::physical_dma::remise_froide::TitreTardif;
+
+        // Une désignation de contrôle, jamais un bail. L'emprunt du Child
+        // empêche la collecte du PID avant le dernier examen sous Core.
+        pub(in crate::sched::process) struct TemoinFroid<'a> {
+            enfant: &'a Child,
+            titre: TitreTardif,
+        }
+
+        impl TemoinFroid<'_> {
+            pub(in crate::sched::process) fn titre(&self) -> TitreTardif {
+                self.titre
+            }
+        }
+
+        fn lire(s: &Core, pid: Pid, canal: u64, incarnation: u64) -> Option<TitreTardif> {
+            let p = s.processes.slots.get(pid.slot)?.as_ref()?;
+            if p.pid != pid
+                || p.outcome.is_some()
+                || p.space.is_none()
+                || s.ipc.oem.is_some()
+                || s.ipc.epingle_oem.is_some()
+                || s.ipc.livraison_oem.is_some()
+                || incarnation == 0
+            {
+                return None;
+            }
+            // titre_prive vérifie la racine, son propriétaire et le seul droit SEND.
+            // Le même verrou protège la lecture de la génération de l'endpoint.
+            let titre = s.ipc.titre_prive(pid, canal)?;
+            let n = s.ipc.lookup(pid, canal, SEND).ok()?;
+            (n.id == titre.noeud && n.endpoint.0 != 0).then_some(TitreTardif {
+                titulaire: pid.number,
+                incarnation,
+                canal,
+                noeud: n.id.0,
+                endpoint: n.endpoint.0,
+            })
+        }
+
+        pub(in crate::sched::process) fn titre_froid(
+            enfant: &Child,
+            canal: u64,
+            incarnation: u64,
+        ) -> Option<TemoinFroid<'_>> {
+            let titre = with(|s| lire(s, enfant.0, canal, incarnation))?;
+            Some(TemoinFroid { enfant, titre })
+        }
+
+        // Le superviseur appelle hors verrous. Sous Core, garde ne consulte
+        // que la continuité locale, sans attente, verrou ou réentrée.
+        pub(in crate::sched::process) fn controler_froid(
+            enfant: &Child,
+            temoin: TemoinFroid<'_>,
+            verifier: impl FnOnce(Option<TitreTardif>) -> bool,
+            garde: impl Fn() -> bool,
+            apres_decision: impl FnOnce(),
+        ) -> bool {
+            let t = temoin.titre;
+            let meme_titre = |s: &Core| {
+                enfant.0 == temoin.enfant.0
+                    && lire(s, enfant.0, t.canal, t.incarnation) == Some(t)
+            };
+            // Même sans titre valide, le superviseur consomme sa pièce une fois.
+            // La décision sous Core suit la libération d'UNITES par verifier.
+            let courant = with(|s| meme_titre(s)).then_some(t);
+            if !verifier(courant) || courant.is_none() {
+                return false;
+            }
+            let confirmer = || with(|s| meme_titre(s) && garde());
+            if !confirmer() {
+                return false;
+            }
+            apres_decision();
+            confirmer()
+        }
+    }
+
     // Le superviseur possède les deux emprunts pendant toute la transition.
     // Contrôle court sous la garde, relâchée AVANT de prendre UNITES.
     #[cfg(all(target_os = "none", target_arch = "x86_64"))]

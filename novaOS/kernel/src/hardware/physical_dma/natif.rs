@@ -1178,6 +1178,15 @@ pub(in crate::hardware) mod reservation {
     pub(crate) mod invite {
         include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/vtd_natif/invite_oem.rs"));
     }
+    #[cfg(all(
+        feature = "ethernet-oem-froid-ram",
+        target_os = "none",
+        target_arch = "x86_64"
+    ))]
+    pub(super) fn laboratoire_froid(u: &Unite) -> bool {
+        u.base == 0xfed9_1000
+            && u.laboratoire.as_ref().is_some_and(|file| file.origine == u.base)
+    }
     #[cfg(test)]
     pub(super) use sceau::Exclusif;
 
@@ -5341,13 +5350,20 @@ fn domaine_oem_vide(slot: &mut [Unite], token: Token) -> Result<(&mut Unite, usi
     Ok((u, k))
 }
 
-/// Projection hôte. Comparer la désignation indépendante aux seules
+/// Projection hôte et invité froid. Comparer la désignation indépendante aux seules
 /// identités enregistrées, sans lire les registres ni créer de titre.
 /// Sous UNITES, le rappel confronte le profil mémorisé et confirme la
 /// garde, sans autre verrou, attente ou E/S. Aucun état matériel courant
 /// (GSTS notamment) ne se déduit de ces trois champs.
 /// Toute prise ultérieure repart du registre et refait ses propres contrôles.
-#[cfg(all(test, not(any(target_os = "none", target_os = "uefi"))))]
+#[cfg(any(
+    all(test, not(any(target_os = "none", target_os = "uefi"))),
+    all(
+        feature = "ethernet-oem-froid-ram",
+        target_os = "none",
+        target_arch = "x86_64"
+    )
+))]
 pub(in crate::hardware) fn precontroler_oem_ferme(
     token: Token,
     segment: u16,
@@ -5358,6 +5374,11 @@ pub(in crate::hardware) fn precontroler_oem_ferme(
     conclure: impl FnOnce((u32, u64, u64)) -> bool,
 ) -> Result<()> {
     let mut slot = UNITES.lock();
+    #[cfg(feature = "ethernet-oem-froid-ram")]
+    exige(
+        matches!(slot.as_slice(), [u] if reservation::laboratoire_froid(u))
+            && DEPOTS_RESEAU.load(core::sync::atomic::Ordering::SeqCst) == 0,
+    )?;
     let (u, k) = domaine_oem_vide(&mut slot, token)?;
     let d = &u.domaines[k];
     let nic = &d.identites[0];
@@ -5370,6 +5391,158 @@ pub(in crate::hardware) fn precontroler_oem_ferme(
             && super::port_oem::lecture::profil(id, classe_revision).is_some(),
     )?;
     exige(conclure((u.profil.version, u.profil.cap, u.profil.ecap)))
+}
+
+// Relevé du banc, sans référence au registre ni titre capable de l'ouvrir.
+// Les seules pages accessibles ici appartiennent à l'unité de laboratoire.
+#[cfg(all(
+    feature = "ethernet-oem-froid-ram",
+    target_os = "none",
+    target_arch = "x86_64"
+))]
+#[derive(PartialEq, Eq)]
+pub(crate) struct EtatFroid {
+    unite: u64,
+    sid: u16,
+    did: u16,
+    titulaire: u64,
+    incarnation: u64,
+    epoque: u64,
+    pci: (u32, u32),
+    registres: [u64; 8],
+    service: [u64; 5],
+    voisin: [u64; 5],
+    bilan: (usize, usize, Option<(usize, u8)>, bool, bool, u32, usize),
+}
+
+#[cfg(all(
+    feature = "ethernet-oem-froid-ram",
+    target_os = "none",
+    target_arch = "x86_64"
+))]
+impl EtatFroid {
+    pub(crate) fn unite(&self) -> u64 {
+        self.unite
+    }
+    pub(crate) fn sid(&self) -> u16 {
+        self.sid
+    }
+    pub(crate) fn did(&self) -> u16 {
+        self.did
+    }
+    pub(crate) fn incarnation(&self) -> u64 {
+        self.incarnation
+    }
+    pub(crate) fn epoque(&self) -> u64 {
+        self.epoque
+    }
+    pub(crate) fn registres(&self) -> [u64; 8] {
+        self.registres
+    }
+    pub(crate) fn bilan(&self) -> (usize, usize, Option<(usize, u8)>, bool, bool, u32, usize) {
+        self.bilan
+    }
+}
+
+#[cfg(all(
+    feature = "ethernet-oem-froid-ram",
+    target_os = "none",
+    target_arch = "x86_64"
+))]
+pub(crate) fn relever_froid(token: Token) -> Option<EtatFroid> {
+    let slot = UNITES.lock();
+    let [u] = slot.as_slice() else { return None };
+    reservation::laboratoire_froid(u).then_some(())?;
+    let [d, v] = u.domaines.as_slice() else {
+        return None;
+    };
+    verifier_domaine_oem_vide(u, 0, token, BorneFroide::AvantPrise).ok()?;
+    let nic = &d.identites[0];
+    let [disque] = v.identites.as_slice() else {
+        return None;
+    };
+    let [page] = v.pages.as_slice() else {
+        return None;
+    };
+    let [f] = v.feuilles.as_slice() else {
+        return None;
+    };
+    let [a, b, c, e] = v.arbre.as_slice() else {
+        return None;
+    };
+    let [(0, contexte)] = u.contextes.as_slice() else {
+        return None;
+    };
+    let depots = DEPOTS_RESEAU.load(core::sync::atomic::Ordering::SeqCst);
+    (u.segment == 0
+        && u.largeur == 48
+        && !u.x2apic
+        && d.sid == 8
+        && d.did == 1
+        && d.incarnation == 1
+        && d.epoque == 1
+        && nic.commande == 0x402
+        && super::port_oem::lecture::profil(nic.id, nic.classe_revision).is_some()
+        && contexte.pa == u.service[1].pa
+        && contexte.mem.base() == u.service[1].mem.base()
+        && u.queue == 0
+        && u.sequence == 0
+        && depots == 0
+        && v.groupe.unit == u.base
+        && v.groupe.group == 24
+        && v.sid == 24
+        && v.alias.as_slice() == [24]
+        && v.titulaire == 24
+        && v.incarnation == 1
+        && v.epoque == 0
+        && v.token.is_none()
+        && !v.emprunt
+        && !v.quarantaine
+        && v.did == 3
+        && v.did_present
+        && v.moteurs
+        && v.destination_privee.is_none()
+        && v.irq == Some((5, 0x51))
+        && v.route == Some((0x51, 3))
+        && disque.rid == 24
+        && disque.id == 0x29228086
+        && disque.classe_revision == 0x01060100
+        && f.did == v.did
+        && f.cadre == page.pa
+        && f.iova == 0x100000
+        && f.droits == 1)
+        .then_some(())?;
+    // Contrôle commun des identités PCI, du profil simulé, de chaque
+    // contexte, de l'IRTA et de l'arbre de traduction du voisin actif.
+    u.verifier().ok()?;
+    (nic.vue.r16(4) == nic.commande
+        && page.mem.r64(0) == 0xabc123
+        && (8..PAGE).step_by(8).all(|i| page.mem.r64(i) == 0)
+        && (0..PAGE)
+            .step_by(8)
+            .all(|i| u.service[3].mem.r64(i) == 0 && u.service[4].mem.r64(i) == 0))
+    .then_some(())?;
+    Some(EtatFroid {
+        unite: u.base,
+        sid: d.sid,
+        did: d.did,
+        titulaire: d.titulaire,
+        incarnation: d.incarnation,
+        epoque: d.epoque,
+        pci: (nic.id, nic.classe_revision),
+        registres: [0, 8, 16, 24, 32, 48, 0x90, 0xb8].map(|i| u.registres.r64(i)),
+        service: u.service.map(|f| f.pa),
+        voisin: [a.pa, b.pa, c.pa, e.pa, page.pa],
+        bilan: (
+            d.pages.len(),
+            d.arbre.len(),
+            d.irq,
+            d.did_present,
+            d.route.is_some(),
+            u.sequence,
+            depots,
+        ),
+    })
 }
 
 /// Prise et arrêt à froid par le courtier matériel. Aucune nouvelle racine, aucune

@@ -42,6 +42,7 @@ pub(crate) mod tables;
     target_arch = "x86_64",
     any(feature = "live-admission-a8", feature = "ethernet-oem-ferme-ram")
 ))]
+#[cfg(not(feature = "ethernet-oem-froid-ram"))]
 #[allow(dead_code)]
 pub(in crate::hardware) mod continuite {
     use super::{Token, natif::reservation as r};
@@ -669,371 +670,720 @@ pub(crate) use port_82574::{Source82574, source_ethernet, compteur_ethernet, sig
 #[cfg(all(target_os="none",target_arch="x86_64",feature="vtd-natif-q35"))]
 pub(crate) const VECTEUR_ETHERNET:u8=natif::VECTEUR;
 
-// Exclusivement la projection Darwin qui assemble les deux observations.
-// Les autres tests de physical_dma.rs ne possèdent ni gestionnaire ni dépôt.
-#[cfg(all(test, target_os = "macos"))]
-#[cfg(prise_froide)]
-pub(in crate::hardware) mod remise_froide {
-    use super::{Token, natif};
-    use crate::memory::firmware::mmio::mac_passif::{
-        TitreFroid,
-        delegation::{Enfant, Epoque, Etat},
-    };
-    use core::cell::Cell;
-    use novaos_vtd_multi::remise_plateforme::partage::cooperation as c;
+// Le banc Darwin extrait le bloc délimité ci-dessous dans sa projection
+// contrôlée. Dans le noyau, seul le laboratoire fermé voit ces types.
+#[cfg(all(
+    target_os = "none",
+    target_arch = "x86_64",
+    feature = "ethernet-oem-froid-ram"
+))]
+mod controle_froid {
+    use super::{Token, lecture, natif};
+    pub(in crate::hardware) mod remise_froide {
+        use super::{Token, natif};
+        #[cfg(not(feature = "ethernet-oem-froid-ram"))]
+        use crate::memory::firmware::mmio;
+        #[cfg(feature = "ethernet-oem-froid-ram")]
+        use crate::projection_fermee::mmio;
+        use core::cell::Cell;
+        use mmio::mac_passif::{
+            TitreFroid,
+            delegation::{Enfant, Epoque, Etat},
+        };
+        use novaos_vtd_multi::remise_plateforme::partage::cooperation as c;
 
-    type Controle<T> = core::result::Result<T, &'static str>;
+        type Controle<T> = core::result::Result<T, &'static str>;
 
-    // Le premier producteur connaît l'enfant PCI et les agents du modèle EFI.
-    // Aucun Child du noyau, Token, DID, canal ou numéro de bail anticipé.
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    pub(crate) struct Origine<'a> {
-        pub epoque: Epoque,
-        pub carte: &'a [u8],
-        pub pas: usize,
-        pub enfant: Enfant,
-        pub unite: u64,
-        pub agents: c::Cible,
-    }
-
-    impl Origine<'_> {
-        fn renseignee(&self) -> bool {
-            let a = self.agents;
-            // Une image peut aussi porter son propre Driver Binding. Comme
-            // pour Cible, aucun des deux agents ne représente l'autre.
-            let roles = [a.racine, a.nic, a.enfant, a.bus.binding, a.pilote.binding];
-            let e = self.epoque;
-            e.boot != [0; 32]
-                && e.producteur != [0; 32]
-                && e.generation != 0
-                && !self.carte.is_empty()
-                && (40..=256).contains(&self.pas)
-                && self.pas % 8 == 0
-                && self.carte.len() % self.pas == 0
-                && self.unite != 0
-                && self.unite % 4096 == 0
-                && self.unite.checked_add(4096).is_some()
-                && roles
-                    .iter()
-                    .enumerate()
-                    .all(|(i, r)| *r != 0 && !roles[..i].contains(r))
-                && a.bus.image != a.pilote.image
-                && [a.bus, a.pilote].iter().all(|r| {
-                    r.mesure != [0; 32]
-                        && r.image != 0
-                        && (r.image == r.binding || !roles.contains(&r.image))
-                })
+        // Le premier producteur connaît l'enfant PCI et les agents du modèle EFI.
+        // Aucun Child du noyau, Token, DID, canal ou numéro de bail anticipé.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub(crate) struct Origine<'a> {
+            pub epoque: Epoque,
+            pub carte: &'a [u8],
+            pub pas: usize,
+            pub enfant: Enfant,
+            pub unite: u64,
+            pub agents: c::Cible,
         }
-    }
 
-    // Un seul propriétaire dans le banc hôte. Rupture mémorisée même en cas
-    // de retour à la même carte, aux mêmes valeurs ou au même titulaire.
-    pub(crate) struct Periode {
-        emise: Cell<bool>,
-        rompue: Cell<bool>,
-    }
-
-    impl Periode {
-        pub(crate) fn laboratoire() -> Self {
-            Self {
-                emise: Cell::new(false),
-                rompue: Cell::new(false),
+        impl Origine<'_> {
+            fn renseignee(&self) -> bool {
+                let a = self.agents;
+                // Une image peut aussi porter son propre Driver Binding. Comme
+                // pour Cible, aucun des deux agents ne représente l'autre.
+                let roles = [a.racine, a.nic, a.enfant, a.bus.binding, a.pilote.binding];
+                let e = self.epoque;
+                e.boot != [0; 32]
+                    && e.producteur != [0; 32]
+                    && e.generation != 0
+                    && !self.carte.is_empty()
+                    && (40..=256).contains(&self.pas)
+                    && self.pas % 8 == 0
+                    && self.carte.len() % self.pas == 0
+                    && self.unite != 0
+                    && self.unite % 4096 == 0
+                    && self.unite.checked_add(4096).is_some()
+                    && roles
+                        .iter()
+                        .enumerate()
+                        .all(|(i, r)| *r != 0 && !roles[..i].contains(r))
+                    && a.bus.image != a.pilote.image
+                    && [a.bus, a.pilote].iter().all(|r| {
+                        r.mesure != [0; 32]
+                            && r.image != 0
+                            && (r.image == r.binding || !roles.contains(&r.image))
+                    })
             }
         }
 
-        pub(crate) fn rompre(&self) {
-            self.rompue.set(true);
-        }
+        #[cfg(feature = "ethernet-oem-froid-ram")]
+        pub(crate) use provenance::Fournisseur;
 
-        pub(crate) fn continuer(&self) -> bool {
-            !self.rompue.get()
-        }
+        #[cfg(feature = "ethernet-oem-froid-ram")]
+        mod provenance {
+            use super::*;
+            use crate::liaison::{Demande, EnfantEfi, PieceLiee};
+            use Etape::*;
 
-        fn verifier(&self) -> Controle<()> {
-            self.continuer()
-                .then_some(())
-                .ok_or("continuite froide rompue")
-        }
-
-        pub(crate) fn emettre<'a>(&'a self, origine: Origine<'a>) -> Controle<Piece<'a>> {
-            if self.emise.replace(true) {
-                return Err("origine froide deja emise");
+            // Propriétaire du seul modèle RAM. Il naît au BSP avant la prise
+            // du canal. Il ne répond de rien avant ce point. Les trois faits
+            // d'usage décrivent exclusivement l'arbre fictif sans autre agent.
+            pub(crate) struct Fournisseur {
+                alx: bool,
+                unite: u64,
+                courte: [u8; 16],
+                sortie: Option<u64>,
+                utilisateur_boot: Option<u64>,
+                persistant: Option<u64>,
             }
-            self.verifier()?;
-            if !origine.renseignee() {
-                return Err("origine froide invalide");
-            }
-            Ok(Piece {
-                periode: self,
-                origine,
-            })
-        }
-    }
 
-    pub(crate) struct Piece<'a> {
-        periode: &'a Periode,
-        origine: Origine<'a>,
-    }
-    pub(crate) struct Prise<'a>(Piece<'a>);
-    pub(crate) struct Confronte<'a>(Piece<'a>);
-
-    // Appelé avant d'interroger le dépôt, y compris si le titre a disparu.
-    pub(crate) fn prendre<'a>(source: &mut Option<Piece<'a>>) -> Controle<Prise<'a>> {
-        let piece = source.take().ok_or("origine froide absente ou consommee")?;
-        piece.periode.verifier()?;
-        Ok(Prise(piece))
-    }
-
-    impl<'a> Prise<'a> {
-        pub(crate) fn confronter(self, etat: &Etat<'_>) -> Controle<Confronte<'a>> {
-            let d = self.0.origine;
-            self.0.periode.verifier()?;
-            if d.epoque != etat.epoque
-                || d.carte != etat.carte
-                || d.pas != etat.pas
-                || d.enfant != etat.enfant
-            {
-                return Err("designation PI discordante");
-            }
-            // Les concurrents, le parent, chaque page et les cinq protections
-            // restent contrôlés par la délégation. Ce résultat ne vaut pas Gel.
-            Ok(Confronte(self.0))
-        }
-    }
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    pub(crate) struct TitreTardif {
-        pub titulaire: u64,
-        pub incarnation: u64,
-        pub canal: u64,
-        pub noeud: u64,
-        pub endpoint: u64,
-    }
-
-    // Seconde source du laboratoire après apparition du titulaire. Établit
-    // explicitement le lien entre les deux identités intégrales. Ne représente
-    // ni un inventaire d'usages, ni un ticket SEND, ni une autorité physique.
-    pub(crate) struct Liaison<'a> {
-        pub periode: &'a Periode,
-        pub origine: Origine<'a>,
-        pub token: Token,
-        pub did: u16,
-        pub titre: TitreTardif,
-    }
-
-    // Sur l'échantillon seulement, conserver le masque de partage de la
-    // remise fermée. Le profil en mémoire du domaine ne contient pas GSTS.
-    fn verifier_drhd(cap: super::lecture::Capacites) -> Controle<()> {
-        if cap.gsts & 0xc780_0000 != 0xc700_0000
-            || cap.fsts != 0
-            || !cap.racine
-            || cap.mode_racine != 0
-            || cap.file != Some(true)
-            || cap.interruptions != Some(true)
-        {
-            return Err("etat DRHD discordant");
-        }
-        Ok(())
-    }
-
-    impl Confronte<'_> {
-        // Le même veto s'applique avant de solliciter le gel, puis après
-        // sa remise. Tout échec détruit le passage, même avant le transfert.
-        pub(crate) fn rapprocher(
-            self,
-            lien: Option<&Liaison<'_>>,
-            token: Token,
-            did: u16,
-            titre: TitreTardif,
-        ) -> Controle<Self> {
-            let piece = &self.0;
-            piece.periode.verifier()?;
-            let lien = lien.ok_or("liaison tardive absente")?;
-            if !core::ptr::eq(piece.periode, lien.periode) {
-                return Err("autre periode de remise");
-            }
-            if piece.origine != lien.origine {
-                return Err("origine tardive discordante");
-            }
-            if lien.token != token
-                || lien.did != did
-                || did == 0
-                || token.group.unit != piece.origine.unite
-                || token.epoch == 0
-                || token.demarrage == [0; 16]
-                || crate::boot_id::current() != Some(token.demarrage)
-            {
-                return Err("domaine tardif discordant");
-            }
-            if titre != lien.titre
-                || titre.incarnation == 0
-                || titre.titulaire == 0
-                || titre.titulaire != token.owner
-                || titre.incarnation != token.incarnation
-                || titre.canal == 0
-                || titre.noeud == 0
-                || titre.endpoint == 0
-            {
-                return Err("titre tardif discordant");
-            }
-            Ok(self)
-        }
-
-        // Le superviseur a lu le titre dans la table et le recontrôlera au
-        // retour. Ici seules ses identités sont comparées, sans emprunt de Core.
-        pub(crate) fn controler(
-            self,
-            mac: &TitreFroid<'_>,
-            lien: Option<Liaison<'_>>,
-            token: Token,
-            did: u16,
-            titre: TitreTardif,
-        ) -> Controle<()> {
-            let piece = self.rapprocher(lien.as_ref(), token, did, titre)?.0;
-            let d = piece.origine;
-            let enfant = d.enfant;
-            mac.confronter(d.epoque, enfant, d.unite, d.carte, d.pas)?;
-            let cap = mac.capacites;
-            verifier_drhd(cap)?;
-            let (segment, bus, devfn) = enfant.adresse;
-            let periode = piece.periode;
-            periode.verifier()?;
-            // Aucun appel au gestionnaire sous UNITES. Ces trois mots
-            // rapprochent le profil de l'unité, sans certifier son état actuel.
-            natif::precontroler_oem_ferme(
-                token,
-                segment,
-                u16::from_be_bytes([bus, devfn]),
-                enfant.ident,
-                enfant.classe,
-                did,
-                |profil| {
-                    profil == (cap.version, cap.cap, cap.ecap)
-                        && crate::boot_id::current() == Some(token.demarrage)
-                        && periode.continuer()
+            const CIBLE: c::Cible = c::Cible {
+                racine: 1,
+                nic: 2,
+                enfant: 3,
+                bus: c::Agent {
+                    binding: 4,
+                    image: 4,
+                    mesure: [40; 32],
                 },
-            )
-            .map_err(|_| "veto du domaine froid")?;
-            mac.verifier()?;
-            periode.verifier()
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn formes_de_racine_dans_le_releve_drhd() {
-            let cap = super::super::lecture::Capacites {
-                version: 0x10,
-                cap: (47 << 16) | (3 << 54) | (1 << 10),
-                ecap: 11,
-                gsts: 0xc700_0000,
-                fsts: 0,
-                racine: true,
-                mode_racine: 0,
-                file: Some(true),
-                interruptions: Some(true),
+                pilote: c::Agent {
+                    binding: 5,
+                    image: 6,
+                    mesure: [60; 32],
+                },
             };
-            assert_eq!(verifier_drhd(cap), Ok(()));
-            for bit in [31, 30, 26, 25, 24, 23] {
-                let mut autre = cap;
-                autre.gsts ^= 1 << bit;
-                assert_eq!(verifier_drhd(autre), Err("etat DRHD discordant"));
-            }
-        }
+            const PRODUCTEUR: [u8; 32] = [3; 32];
+            const CLE: u64 = 40;
 
-        fn source(carte: &[u8]) -> Origine<'_> {
-            Origine {
-                epoque: Epoque {
-                    boot: [9; 32],
-                    generation: 11,
-                    cle_efi: 45,
-                    producteur: [1; 32],
-                },
-                carte,
-                pas: 40,
-                enfant: Enfant {
-                    racine: (0x7000_0000, 0x2000_0000),
-                    bar: (0x8000_0000, 0x20000),
-                    adresse: (0, 0, 8),
-                    ident: 0x15fc_8086,
-                    classe: 0x0200_0020,
-                },
-                unite: 0xfed9_1000,
-                agents: c::Cible {
-                    racine: 1,
-                    nic: 2,
-                    enfant: 3,
-                    bus: c::Agent {
-                        binding: 4,
-                        image: 4,
-                        mesure: [5; 32],
-                    },
-                    pilote: c::Agent {
-                        binding: 6,
-                        image: 7,
-                        mesure: [8; 32],
-                    },
-                },
+            // Le canal possède l'import déjà vérifié. Ni page NVS empruntée
+            // ni adresse de réponse Limine ne traverse le changement de garde.
+            pub(super) struct Canal {
+                proprietaire: Fournisseur,
+                demande: Demande,
+                piece: PieceLiee,
+                courte: [u8; 16],
+                longue: [u8; 32],
+                etape: Cell<Etape>,
+                clos: Cell<bool>,
             }
-        }
 
-        #[test]
-        fn origine_incomplete_ou_ambigue_non_remplacable() {
-            let d = source(&[1; 40]);
-            for i in 0..10 {
-                let periode = Periode::laboratoire();
-                let mut v = d;
-                match i {
-                    0 => v.carte = &[],
-                    1 => v.pas = 0,
-                    2 => v.epoque.generation = 0,
-                    3 => v.epoque.producteur = [0; 32],
-                    4 => v.epoque.boot = [0; 32],
-                    5 => v.unite += 1,
-                    6 => v.agents.enfant = v.agents.racine,
-                    7 => v.agents.pilote.image = v.agents.bus.image,
-                    8 => v.agents.bus.mesure = [0; 32],
-                    _ => v.agents.bus.image = v.agents.nic,
+            // Même budget de pile que Passage et Lien. Aucune duplication de
+            // PieceLiee pour les relectures sous UNITES ou sous Core.
+            const _: () = assert!(core::mem::size_of::<Periode>() <= 512);
+
+            #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+            enum Etape {
+                Recue,
+                Emise,
+                Retiree,
+                Liee,
+                Rapprochee,
+                Relue,
+                Controlee,
+                Decidee,
+                Confirmee,
+                Terminee,
+            }
+
+            impl Fournisseur {
+                pub(crate) fn laboratoire(alx: bool, unite: u64) -> Controle<Self> {
+                    let courte = crate::boot_id::current().ok_or("demarrage froid absent")?;
+                    if courte == [0; 16] || unite != 0xfed9_1000 {
+                        return Err("perimetre froid");
+                    }
+                    Ok(Self {
+                        alx,
+                        unite,
+                        courte,
+                        sortie: Some(CLE),
+                        utilisateur_boot: None,
+                        persistant: None,
+                    })
                 }
-                assert_eq!(periode.emettre(v).err(), Some("origine froide invalide"));
-                assert_eq!(periode.emettre(d).err(), Some("origine froide deja emise"));
-            }
-        }
 
-        #[test]
-        fn retrait_du_guichet_avant_toute_comparaison() {
-            let d = source(&[1; 40]);
-            for rupture in [true, false] {
-                let periode = Periode::laboratoire();
-                let mut piece = Some(periode.emettre(d).unwrap());
-                if rupture {
-                    periode.rompre();
-                    assert_eq!(prendre(&mut piece).err(), Some("continuite froide rompue"));
-                } else {
-                    let mut epoque = d.epoque;
-                    epoque.boot[31] ^= 1;
-                    let autre = Etat {
-                        epoque,
-                        carte: d.carte,
-                        pas: d.pas,
-                        enfant: d.enfant,
-                        concurrents: &[],
+                pub(crate) fn recevoir(
+                    self,
+                    passage: &mut crate::amont::Passage,
+                ) -> Controle<Periode> {
+                    let (demande, piece, courte, longue) = passage.retirer_froid()?;
+                    let canal = Canal {
+                        proprietaire: self,
+                        demande,
+                        piece,
+                        courte,
+                        longue,
+                        etape: Cell::new(Recue),
+                        clos: Cell::new(false),
                     };
-                    assert_eq!(
-                        prendre(&mut piece).unwrap().confronter(&autre).err(),
-                        Some("designation PI discordante")
-                    );
+                    canal.verifier()?;
+                    Ok(Periode {
+                        emise: Cell::new(false),
+                        rompue: Cell::new(false),
+                        canal,
+                    })
                 }
-                assert_eq!(
-                    prendre(&mut piece).err(),
-                    Some("origine froide absente ou consommee")
-                );
-                assert!(periode.emettre(d).is_err());
+            }
+
+            impl Canal {
+                // Le transport est un veto. La comparaison des étendues PI,
+                // détenteurs et attributs de chaque page demeure obligatoire
+                // contre le gestionnaire pendant le gel. L'import vérifie déjà
+                // l'ordre, les bornes, la couverture et le défi des deux pages.
+                pub(super) fn verifier(&self) -> Controle<()> {
+                    if self.clos.get() {
+                        return Err("canal froid clos");
+                    }
+                    let f = &self.proprietaire;
+                    let d = &self.demande;
+                    let e = self.piece.enfant();
+                    let pci = if f.alx {
+                        (0xe0a1_1969, 0x0200_0010)
+                    } else {
+                        (0x15fc_8086, 0x0200_0020)
+                    };
+                    if self.courte != f.courte
+                        || self.longue == [0; 32]
+                        || crate::boot_id::current() != Some(f.courte)
+                        || d.dxe
+                        || d.ouvertures
+                        || d.agents
+                        || !self.piece.correspond(d)
+                        || d.defi == [0; 16]
+                        || e.defi != d.defi
+                        || d.generation == 0
+                        || e.generation != d.generation
+                    {
+                        return Err("canal froid discordant");
+                    }
+                    if d.famille != if f.alx { 2 } else { 1 }
+                        || e.usage != *b"ENFANT01"
+                        || e.producteur != PRODUCTEUR
+                        || e.epoque != 1
+                        || e.racine != (0x6a00_0000, 0x1a42_0000)
+                        || e.adresse != (0, 0, 8)
+                        || (e.ident, e.classe) != pci
+                        || e.bar != (0x8000_0000, 0x20000)
+                        || e.plages
+                            .iter()
+                            .any(|t| t.detenteur != 4097 || t.attributs != 1)
+                        || f.sortie != Some(CLE)
+                        || f.utilisateur_boot.is_some()
+                        || f.persistant.is_some()
+                    {
+                        return Err("perimetre froid discordant");
+                    }
+                    Ok(())
+                }
+            }
+
+            impl Periode {
+                pub(crate) fn longue(&self) -> [u8; 32] {
+                    self.canal.longue
+                }
+                pub(crate) fn generation(&self) -> u64 {
+                    self.canal.demande.generation
+                }
+                pub(crate) fn variante(&self) -> u8 {
+                    self.canal.demande.variante
+                }
+                pub(crate) fn enfant(&self) -> &EnfantEfi {
+                    self.canal.piece.enfant()
+                }
+
+                pub(crate) fn usages(&self) -> Controle<(Option<u64>, bool, bool)> {
+                    self.verifier()?;
+                    let f = &self.canal.proprietaire;
+                    Ok((
+                        f.sortie,
+                        f.utilisateur_boot.is_none(),
+                        f.persistant.is_none(),
+                    ))
+                }
+
+                fn avancer(&self, avant: Etape, apres: Etape) -> Controle<()> {
+                    self.verifier()?;
+                    if self.canal.etape.get() != avant {
+                        self.rompre();
+                        return Err("ordre de remise froide");
+                    }
+                    self.canal.etape.set(apres);
+                    Ok(())
+                }
+
+                fn corroborer(&self, d: &Origine<'_>) -> Controle<()> {
+                    let e = self.enfant();
+                    // Carte privée de la projection. Ni clé ni carte du dernier
+                    // ExitBootServices ne sont inférées des deux relevés du PE.
+                    let carte = [0u64, 0xfed9_0000, 0, 1, 0].map(u64::to_le_bytes);
+                    if d.epoque.boot != self.longue()
+                        || d.epoque.generation != e.epoque
+                        || d.epoque.producteur != e.producteur
+                        || d.epoque.cle_efi != CLE as usize
+                        || d.pas != 40
+                        || d.carte != carte.as_flattened()
+                        || d.enfant.racine != e.racine
+                        || d.enfant.bar != e.bar
+                        || d.enfant.adresse != e.adresse
+                        || d.enfant.ident != e.ident
+                        || d.enfant.classe != e.classe
+                        || d.agents != CIBLE
+                        || d.unite != self.canal.proprietaire.unite
+                    {
+                        self.rompre();
+                        return Err("origine hors garde froide");
+                    }
+                    Ok(())
+                }
+
+                pub(super) fn verifier_emission(&self, d: &Origine<'_>) -> Controle<()> {
+                    self.corroborer(d)?;
+                    self.avancer(Recue, Emise)
+                }
+
+                pub(super) fn retirer(&self) -> Controle<()> {
+                    self.avancer(Emise, Retiree)
+                }
+
+                pub(crate) fn lier<'a>(
+                    &'a self,
+                    origine: Origine<'a>,
+                    token: Token,
+                    did: u16,
+                    titre: TitreTardif,
+                ) -> Controle<Liaison<'a>> {
+                    // Même contrôle sur la seconde désignation, issue cette
+                    // fois de l'état détenu après la création du titulaire.
+                    self.corroborer(&origine)?;
+                    self.avancer(Retiree, Liee)?;
+                    Ok(Liaison {
+                        periode: self,
+                        origine,
+                        token,
+                        did,
+                        titre,
+                    })
+                }
+
+                pub(super) fn rapprochement(&self) -> Controle<()> {
+                    self.avancer(Liee, Rapprochee)
+                }
+
+                pub(super) fn relecture(&self) -> Controle<()> {
+                    self.avancer(Rapprochee, Relue)
+                }
+
+                pub(super) fn domaine(&self) -> Controle<()> {
+                    self.avancer(Relue, Controlee)
+                }
+
+                // Deux validations sérialisées externes. Le titulaire et son
+                // titre sont contrôlés dans la table par le superviseur. Cette
+                // fonction locale n'entre ni dans Core ni dans UNITES.
+                pub(crate) fn verifier_garde(&self) -> Controle<()> {
+                    if self.canal.etape.get() == Controlee {
+                        self.avancer(Controlee, Decidee)
+                    } else {
+                        self.avancer(Decidee, Confirmee)
+                    }
+                }
+
+                pub(crate) fn retour(&self) -> Controle<()> {
+                    let resultat = self.avancer(Confirmee, Terminee);
+                    self.canal.clos.set(true);
+                    resultat
+                }
+
+                // Historique des seuls franchissements acceptés. Aucun compteur
+                // n'est relu pour autoriser une transition.
+                pub(crate) fn bornes(&self) -> [u8; 6] {
+                    let passe = |b| u8::from(self.canal.etape.get() >= b);
+                    [
+                        passe(Emise),
+                        passe(Liee),
+                        passe(Rapprochee) + passe(Relue),
+                        passe(Controlee),
+                        passe(Decidee) + passe(Confirmee),
+                        passe(Terminee),
+                    ]
+                }
+            }
+        }
+
+        // Un seul propriétaire dans le banc. Rupture mémorisée même en cas
+        // de retour à la même carte, aux mêmes valeurs ou au même titulaire.
+        pub(crate) struct Periode {
+            emise: Cell<bool>,
+            rompue: Cell<bool>,
+            #[cfg(feature = "ethernet-oem-froid-ram")]
+            canal: provenance::Canal,
+        }
+
+        impl Periode {
+            #[cfg(not(feature = "ethernet-oem-froid-ram"))]
+            pub(crate) fn laboratoire() -> Self {
+                Self {
+                    emise: Cell::new(false),
+                    rompue: Cell::new(false),
+                }
+            }
+
+            pub(crate) fn rompre(&self) {
+                self.rompue.set(true);
+            }
+
+            pub(crate) fn continuer(&self) -> bool {
+                self.verifier().is_ok()
+            }
+
+            fn verifier(&self) -> Controle<()> {
+                if self.rompue.get() {
+                    return Err("continuite froide rompue");
+                }
+                #[cfg(feature = "ethernet-oem-froid-ram")]
+                self.canal.verifier().inspect_err(|_| self.rompre())?;
+                Ok(())
+            }
+
+            pub(crate) fn emettre<'a>(&'a self, origine: Origine<'a>) -> Controle<Piece<'a>> {
+                if self.emise.replace(true) {
+                    return Err("origine froide deja emise");
+                }
+                self.verifier()?;
+                if !origine.renseignee() {
+                    return Err("origine froide invalide");
+                }
+                #[cfg(feature = "ethernet-oem-froid-ram")]
+                self.verifier_emission(&origine)?;
+                Ok(Piece {
+                    periode: self,
+                    origine,
+                })
+            }
+        }
+
+        pub(crate) struct Piece<'a> {
+            periode: &'a Periode,
+            origine: Origine<'a>,
+        }
+        pub(crate) struct Prise<'a>(Piece<'a>);
+        pub(crate) struct Confronte<'a>(Piece<'a>);
+
+        // Appelé avant d'interroger le dépôt, y compris si le titre a disparu.
+        pub(crate) fn prendre<'a>(source: &mut Option<Piece<'a>>) -> Controle<Prise<'a>> {
+            let piece = source.take().ok_or("origine froide absente ou consommee")?;
+            piece.periode.verifier()?;
+            #[cfg(feature = "ethernet-oem-froid-ram")]
+            piece.periode.retirer()?;
+            Ok(Prise(piece))
+        }
+
+        impl<'a> Prise<'a> {
+            pub(crate) fn confronter(self, etat: &Etat<'_>) -> Controle<Confronte<'a>> {
+                let d = self.0.origine;
+                self.0.periode.verifier()?;
+                if d.epoque != etat.epoque
+                    || d.carte != etat.carte
+                    || d.pas != etat.pas
+                    || d.enfant != etat.enfant
+                {
+                    return Err("designation PI discordante");
+                }
+                // Les concurrents, le parent, chaque page et les cinq protections
+                // restent contrôlés par la délégation. Ce résultat ne vaut pas Gel.
+                Ok(Confronte(self.0))
+            }
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub(crate) struct TitreTardif {
+            pub titulaire: u64,
+            pub incarnation: u64,
+            pub canal: u64,
+            pub noeud: u64,
+            pub endpoint: u64,
+        }
+
+        // Seconde source du laboratoire après apparition du titulaire. Établit
+        // explicitement le lien entre les deux identités intégrales. Ne représente
+        // ni un inventaire d'usages, ni un ticket SEND, ni une autorité physique.
+        #[cfg(feature = "ethernet-oem-froid-ram")]
+        pub(crate) struct Liaison<'a> {
+            periode: &'a Periode,
+            origine: Origine<'a>,
+            token: Token,
+            did: u16,
+            titre: TitreTardif,
+        }
+
+        #[cfg(not(feature = "ethernet-oem-froid-ram"))]
+        pub(crate) struct Liaison<'a> {
+            pub periode: &'a Periode,
+            pub origine: Origine<'a>,
+            pub token: Token,
+            pub did: u16,
+            pub titre: TitreTardif,
+        }
+
+        // Sur l'échantillon seulement, conserver le masque de partage de la
+        // remise fermée. Le profil en mémoire du domaine ne contient pas GSTS.
+        fn verifier_drhd(cap: super::lecture::Capacites) -> Controle<()> {
+            if cap.gsts & 0xc780_0000 != 0xc700_0000
+                || cap.fsts != 0
+                || !cap.racine
+                || cap.mode_racine != 0
+                || cap.file != Some(true)
+                || cap.interruptions != Some(true)
+            {
+                return Err("etat DRHD discordant");
+            }
+            Ok(())
+        }
+
+        impl Confronte<'_> {
+            // Le même veto s'applique avant de solliciter le gel, puis après
+            // sa remise. Tout échec détruit le passage, même avant le transfert.
+            pub(crate) fn rapprocher(
+                self,
+                lien: Option<&Liaison<'_>>,
+                token: Token,
+                did: u16,
+                titre: TitreTardif,
+            ) -> Controle<Self> {
+                let suivi = self.comparer(lien, token, did, titre)?;
+                #[cfg(feature = "ethernet-oem-froid-ram")]
+                suivi.0.periode.rapprochement()?;
+                Ok(suivi)
+            }
+
+            fn comparer(
+                self,
+                lien: Option<&Liaison<'_>>,
+                token: Token,
+                did: u16,
+                titre: TitreTardif,
+            ) -> Controle<Self> {
+                let piece = &self.0;
+                piece.periode.verifier()?;
+                let lien = lien.ok_or("liaison tardive absente")?;
+                if !core::ptr::eq(piece.periode, lien.periode) {
+                    return Err("autre periode de remise");
+                }
+                if piece.origine != lien.origine {
+                    return Err("origine tardive discordante");
+                }
+                if lien.token != token
+                    || lien.did != did
+                    || did == 0
+                    || token.group.unit != piece.origine.unite
+                    || token.epoch == 0
+                    || token.demarrage == [0; 16]
+                    || crate::boot_id::current() != Some(token.demarrage)
+                {
+                    return Err("domaine tardif discordant");
+                }
+                if titre != lien.titre
+                    || titre.incarnation == 0
+                    || titre.titulaire == 0
+                    || titre.titulaire != token.owner
+                    || titre.incarnation != token.incarnation
+                    || titre.canal == 0
+                    || titre.noeud == 0
+                    || titre.endpoint == 0
+                {
+                    return Err("titre tardif discordant");
+                }
+                Ok(self)
+            }
+
+            // Le superviseur a lu le titre dans la table et le recontrôlera au
+            // retour. Ici seules ses identités sont comparées, sans emprunt de Core.
+            pub(crate) fn controler(
+                self,
+                mac: &TitreFroid<'_>,
+                lien: Option<Liaison<'_>>,
+                token: Token,
+                did: u16,
+                titre: TitreTardif,
+            ) -> Controle<()> {
+                let piece = self.comparer(lien.as_ref(), token, did, titre)?.0;
+                #[cfg(feature = "ethernet-oem-froid-ram")]
+                piece.periode.relecture()?;
+                let d = piece.origine;
+                let enfant = d.enfant;
+                mac.confronter(d.epoque, enfant, d.unite, d.carte, d.pas)?;
+                let cap = mac.capacites;
+                verifier_drhd(cap)?;
+                let (segment, bus, devfn) = enfant.adresse;
+                let periode = piece.periode;
+                periode.verifier()?;
+                // Aucun appel au gestionnaire sous UNITES. Ces trois mots
+                // rapprochent le profil de l'unité, sans certifier son état actuel.
+                natif::precontroler_oem_ferme(
+                    token,
+                    segment,
+                    u16::from_be_bytes([bus, devfn]),
+                    enfant.ident,
+                    enfant.classe,
+                    did,
+                    |profil| {
+                        profil == (cap.version, cap.cap, cap.ecap)
+                            && crate::boot_id::current() == Some(token.demarrage)
+                            && periode.continuer()
+                    },
+                )
+                .map_err(|_| "veto du domaine froid")?;
+                mac.verifier()?;
+                #[cfg(feature = "ethernet-oem-froid-ram")]
+                periode.domaine()?;
+                periode.verifier()
+            }
+        }
+
+        #[cfg(all(test, not(feature = "ethernet-oem-froid-ram")))]
+        mod tests {
+            use super::*;
+
+            #[test]
+            fn formes_de_racine_dans_le_releve_drhd() {
+                let cap = super::super::lecture::Capacites {
+                    version: 0x10,
+                    cap: (47 << 16) | (3 << 54) | (1 << 10),
+                    ecap: 11,
+                    gsts: 0xc700_0000,
+                    fsts: 0,
+                    racine: true,
+                    mode_racine: 0,
+                    file: Some(true),
+                    interruptions: Some(true),
+                };
+                assert_eq!(verifier_drhd(cap), Ok(()));
+                for bit in [31, 30, 26, 25, 24, 23] {
+                    let mut autre = cap;
+                    autre.gsts ^= 1 << bit;
+                    assert_eq!(verifier_drhd(autre), Err("etat DRHD discordant"));
+                }
+            }
+
+            fn source(carte: &[u8]) -> Origine<'_> {
+                Origine {
+                    epoque: Epoque {
+                        boot: [9; 32],
+                        generation: 11,
+                        cle_efi: 45,
+                        producteur: [1; 32],
+                    },
+                    carte,
+                    pas: 40,
+                    enfant: Enfant {
+                        racine: (0x7000_0000, 0x2000_0000),
+                        bar: (0x8000_0000, 0x20000),
+                        adresse: (0, 0, 8),
+                        ident: 0x15fc_8086,
+                        classe: 0x0200_0020,
+                    },
+                    unite: 0xfed9_1000,
+                    agents: c::Cible {
+                        racine: 1,
+                        nic: 2,
+                        enfant: 3,
+                        bus: c::Agent {
+                            binding: 4,
+                            image: 4,
+                            mesure: [5; 32],
+                        },
+                        pilote: c::Agent {
+                            binding: 6,
+                            image: 7,
+                            mesure: [8; 32],
+                        },
+                    },
+                }
+            }
+
+            #[test]
+            fn origine_incomplete_ou_ambigue_non_remplacable() {
+                let d = source(&[1; 40]);
+                for i in 0..10 {
+                    let periode = Periode::laboratoire();
+                    let mut v = d;
+                    match i {
+                        0 => v.carte = &[],
+                        1 => v.pas = 0,
+                        2 => v.epoque.generation = 0,
+                        3 => v.epoque.producteur = [0; 32],
+                        4 => v.epoque.boot = [0; 32],
+                        5 => v.unite += 1,
+                        6 => v.agents.enfant = v.agents.racine,
+                        7 => v.agents.pilote.image = v.agents.bus.image,
+                        8 => v.agents.bus.mesure = [0; 32],
+                        _ => v.agents.bus.image = v.agents.nic,
+                    }
+                    assert_eq!(periode.emettre(v).err(), Some("origine froide invalide"));
+                    assert_eq!(periode.emettre(d).err(), Some("origine froide deja emise"));
+                }
+            }
+
+            #[test]
+            fn retrait_du_guichet_avant_toute_comparaison() {
+                let d = source(&[1; 40]);
+                for rupture in [true, false] {
+                    let periode = Periode::laboratoire();
+                    let mut piece = Some(periode.emettre(d).unwrap());
+                    if rupture {
+                        periode.rompre();
+                        assert_eq!(prendre(&mut piece).err(), Some("continuite froide rompue"));
+                    } else {
+                        let mut epoque = d.epoque;
+                        epoque.boot[31] ^= 1;
+                        let autre = Etat {
+                            epoque,
+                            carte: d.carte,
+                            pas: d.pas,
+                            enfant: d.enfant,
+                            concurrents: &[],
+                        };
+                        assert_eq!(
+                            prendre(&mut piece).unwrap().confronter(&autre).err(),
+                            Some("designation PI discordante")
+                        );
+                    }
+                    assert_eq!(
+                        prendre(&mut piece).err(),
+                        Some("origine froide absente ou consommee")
+                    );
+                    assert!(periode.emettre(d).is_err());
+                }
             }
         }
     }
+    // Fin de la remise froide.
 }
-// Fin de la remise froide.
+
+#[cfg(all(
+    target_os = "none",
+    target_arch = "x86_64",
+    feature = "ethernet-oem-froid-ram"
+))]
+pub(crate) mod remise_froide {
+    pub(crate) use super::controle_froid::remise_froide::*;
+}

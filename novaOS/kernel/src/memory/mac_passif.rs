@@ -87,7 +87,7 @@ impl RemiseMac<'_> {
 
 // Le contrôle s'arrête avant le premier mot MAC. Ce type ne peut donc
 // jamais être présenté à la place du constat de lecture RemiseMac.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(any(all(test, target_os = "macos"), feature = "ethernet-oem-froid-ram"))]
 pub(crate) struct TitreFroid<'a> {
     lecture: delegation::Lecture<'a>,
     observation: &'a Observation<'a>,
@@ -96,7 +96,7 @@ pub(crate) struct TitreFroid<'a> {
     refus: core::cell::Cell<Option<&'static str>>,
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(any(all(test, target_os = "macos"), feature = "ethernet-oem-froid-ram"))]
 #[allow(dead_code)]
 impl TitreFroid<'_> {
     pub(crate) fn confronter(
@@ -204,9 +204,9 @@ impl Observation<'_> {
         resultat
     }
 
-    // Projection Darwin du seul précontrôle. Le résultat ne signifie jamais
+    // Projection Darwin ou Q35 du seul précontrôle. Le résultat ne signifie jamais
     // que les mots de la MAC ont été observés. Aucun emprunt ne sort du rappel.
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(any(all(test, target_os = "macos"), feature = "ethernet-oem-froid-ram"))]
     #[allow(dead_code)]
     pub(crate) fn avec_titre_froid<'a>(
         &self,
@@ -377,7 +377,7 @@ impl Observation<'_> {
                 &mut s,
                 titre,
                 ferme,
-                #[cfg(all(test, target_os = "macos"))]
+                #[cfg(any(all(test, target_os = "macos"), feature = "ethernet-oem-froid-ram"))]
                 false,
             );
             if let Err(e) = resultat {
@@ -435,7 +435,7 @@ impl Observation<'_> {
         s: &mut String,
         remise: Option<&'a mut delegation::Gel<'_>>,
         ferme: bool,
-        #[cfg(all(test, target_os = "macos"))] sans_acces: bool,
+        #[cfg(any(all(test, target_os = "macos"), feature = "ethernet-oem-froid-ram"))] sans_acces: bool,
     ) -> Releve<delegation::Lecture<'a>> {
         if self.traces.doute.get() {
             return Err("retrait incertain");
@@ -589,7 +589,7 @@ impl Observation<'_> {
                 return Err("alias CPU ou Limine enfant");
             }
         }
-        #[cfg(all(test, target_os = "macos"))]
+        #[cfg(any(all(test, target_os = "macos"), feature = "ethernet-oem-froid-ram"))]
         if sans_acces {
             verifier()?;
             return Ok(titre);
