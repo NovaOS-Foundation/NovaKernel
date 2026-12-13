@@ -592,3 +592,226 @@ fn alias_nvme_unicite_et_conflit_hors_prefixe() {
         Err(Error::Bar)
     ));
 }
+
+/// Vérification descriptive des vues voisines du banc hôte. Aucun BAR
+/// supplémentaire n'entre dans l'admission Q35 et aucun titre n'est émis.
+#[cfg(all(test, target_os = "macos", feature = "nvme-registre-lab"))]
+#[allow(dead_code)] // Les témoins historiques de registre ne demandent aucune vue voisine.
+pub(crate) mod vues {
+    use super::{Address, Demandeur, Error, Occupation, Registre, Span, Vec, inscrire};
+    use crate::memory::PAGE;
+
+    /// Segment, RID, identifiant PCI, classe sur 24 bits comme pour check_bars.
+    pub(crate) type Fonction = (u16, u16, u32, u32);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct Affectation {
+        pub(crate) fonction: Fonction,
+        pub(crate) index: usize,
+        pub(crate) bus: u64,
+        pub(crate) physique: u64,
+        pub(crate) octets: u64,
+        /// Base PCI de la fenêtre couvrante et nombre d’octets.
+        pub(crate) parent: (u64, u64),
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Refus {
+        Identite,
+        Indice,
+        Plage,
+        ConflitPci,
+        Translation,
+        Provenance,
+        Affectation,
+        Pages,
+        ConflitVirtuel,
+        Memoire,
+    }
+
+    pub(crate) struct RegistreVues {
+        largeur: u8,
+        pci: Vec<Occupation>,
+        affectations: Vec<Affectation>,
+    }
+
+    /// La provenance vient de l'emprunt du registre et de l'entrée unique
+    /// retrouvée dans ce registre, jamais de l'égalité de deux descriptions.
+    pub(crate) struct Reservation<'a> {
+        registre: &'a RegistreVues,
+        rang: usize,
+    }
+
+    pub(crate) struct Demande<'a> {
+        pub(crate) reservation: Reservation<'a>,
+        pub(crate) attendu: Affectation,
+        pub(crate) base_cpu: usize,
+        pub(crate) offsets: &'a [usize],
+        pub(crate) pages: &'a [(usize, u64, usize)],
+    }
+
+    fn demandeur((segment, rid, id, classe): Fonction, index: usize) -> Demandeur {
+        let [bus, df] = rid.to_be_bytes();
+        let adresse = Address {
+            segment,
+            bus,
+            device: df >> 3,
+            function: df & 7,
+        };
+        Demandeur::Fonction(adresse, index, (id, classe))
+    }
+
+    fn plage(base: u64, octets: u64, bits: u8) -> Result<Span, Refus> {
+        let last = Registre::fin_alignee(base, octets).map_err(|_| Refus::Plage)?;
+        if bits < 64 && last >> bits != 0 {
+            return Err(Refus::Plage);
+        }
+        Ok(Span { base, last })
+    }
+
+    impl RegistreVues {
+        /// Conserver l'étendue entière, y compris les pages sans alias. Le
+        /// profil requiert explicitement que chaque PA coïncide avec l'adresse
+        /// de bus. Un seul arbitrage couvre alors ces deux espaces.
+        pub(crate) fn verifier(affectations: &[Affectation], bits: u8) -> Result<Self, Refus> {
+            if !(12..=64).contains(&bits) {
+                return Err(Refus::Plage);
+            }
+            let mut pci = Vec::new();
+            for (i, a) in affectations.iter().enumerate() {
+                let (segment, rid, id, classe) = a.fonction;
+                if matches!(id as u16, 0 | 0xffff) || classe > 0x00ff_ffff {
+                    return Err(Refus::Identite);
+                }
+                // Six emplacements physiques d'un en-tête PCI terminal.
+                if a.index >= 6 {
+                    return Err(Refus::Indice);
+                }
+                for b in &affectations[..i] {
+                    if (segment, rid) == (b.fonction.0, b.fonction.1) {
+                        if a.fonction != b.fonction {
+                            return Err(Refus::Identite);
+                        }
+                        if a.index == b.index {
+                            return Err(Refus::Indice);
+                        }
+                    }
+                }
+                if a.bus != a.physique {
+                    return Err(Refus::Translation);
+                }
+                if !a.octets.is_power_of_two() || a.bus % a.octets != 0 {
+                    return Err(Refus::Plage);
+                }
+                let bus = plage(a.bus, a.octets, bits)?;
+                let parent = plage(a.parent.0, a.parent.1, bits)?;
+                if parent.base > bus.base || parent.last < bus.last {
+                    return Err(Refus::Plage);
+                }
+                inscrire(
+                    &mut pci,
+                    Occupation {
+                        io: false,
+                        plage: bus,
+                        demandeur: demandeur(a.fonction, a.index),
+                    },
+                )
+                .map_err(|e| match e {
+                    Error::Budget => Refus::Memoire,
+                    _ => Refus::ConflitPci,
+                })?;
+            }
+            let mut descriptions = Vec::new();
+            descriptions
+                .try_reserve_exact(affectations.len())
+                .map_err(|_| Refus::Memoire)?;
+            descriptions.extend_from_slice(affectations);
+            Ok(Self {
+                pci,
+                affectations: descriptions,
+                largeur: bits,
+            })
+        }
+
+        pub(crate) fn largeur(&self) -> u8 {
+            self.largeur
+        }
+
+        pub(crate) fn reservation(
+            &self,
+            fonction: Fonction,
+            index: usize,
+        ) -> Option<Reservation<'_>> {
+            let d = demandeur(fonction, index);
+            let rang = self.pci.iter().position(|o| o.demandeur == d)?;
+            Some(Reservation {
+                registre: self,
+                rang,
+            })
+        }
+
+        fn confronter(&self, d: &Demande<'_>, classe: u32) -> Result<(), Refus> {
+            if !core::ptr::eq(d.reservation.registre, self) {
+                return Err(Refus::Provenance);
+            }
+            let a = self.affectations[d.reservation.rang];
+            if a.fonction != d.attendu.fonction || a.fonction.3 != classe {
+                return Err(Refus::Identite);
+            }
+            if a.index != 0 || d.attendu.index != a.index {
+                return Err(Refus::Indice);
+            }
+            if a != d.attendu {
+                return Err(Refus::Affectation);
+            }
+            // L'appelant détient la géométrie des pilotes et la base VA de
+            // chaque arène indépendamment des propositions de feuilles.
+            let page = usize::try_from(PAGE).map_err(|_| Refus::Pages)?;
+            if d.base_cpu == 0
+                || d.base_cpu % page != 0
+                || d.pages.is_empty()
+                || d.pages.len() != d.offsets.len()
+                || d.offsets.windows(2).any(|p| p[0] >= p[1])
+            {
+                return Err(Refus::Pages);
+            }
+            for (&attendu, &(offset, pa, va)) in d.offsets.iter().zip(d.pages) {
+                let delta = u64::try_from(offset).map_err(|_| Refus::Pages)?;
+                if offset != attendu
+                    || offset % page != 0
+                    || delta.checked_add(PAGE).is_none_or(|fin| fin > a.octets)
+                    || a.physique.checked_add(delta) != Some(pa)
+                    || d.base_cpu.checked_add(offset) != Some(va)
+                    || va.checked_add(page - 1).is_none()
+                {
+                    return Err(Refus::Pages);
+                }
+            }
+            Ok(())
+        }
+
+        /// Les BAR tiers participent aux exclusions, jamais aux demandes.
+        /// Aucun rappel de feuille, aucune allocation à cette borne.
+        pub(crate) fn separer(
+            &self,
+            reseau: Demande<'_>,
+            stockage: Demande<'_>,
+        ) -> Result<(), Refus> {
+            self.confronter(&reseau, 0x020000)?;
+            self.confronter(&stockage, 0x010802)?;
+            // Pages alignées de même taille et strictement ordonnées dans
+            // chaque liste. Seules les VA demandées sont à départager. Les
+            // trous dans la vue Ethernet ne constituent pas des mappings.
+            let mut autres = stockage.pages.iter().peekable();
+            for &(_, _, va) in reseau.pages {
+                while autres.peek().is_some_and(|p| p.2 < va) {
+                    autres.next();
+                }
+                if autres.peek().is_some_and(|p| p.2 == va) {
+                    return Err(Refus::ConflitVirtuel);
+                }
+            }
+            Ok(())
+        }
+    }
+}

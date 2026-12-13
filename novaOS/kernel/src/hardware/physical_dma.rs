@@ -867,6 +867,195 @@ mod controle_froid {
             // ni les titres de ses pages. Une vue partielle reste absente.
             pub(crate) trait Superviseur {
                 fn observer(&self) -> Option<Detention<'_>>;
+
+                // Le témoin étendu exige que la source conserve le lien
+                // entre identité, fenêtre et détention lors du même emprunt.
+                #[cfg(vues_voisines)]
+                fn observer_decodeur(&self) -> Option<(Detention<'_>, (u32, u32), Fenetre)> {
+                    None
+                }
+            }
+
+            // Ce veto après vérification de la détention ne délivre aucun titre.
+            // Le même registre reste emprunté du premier contrôle au retour.
+            #[cfg(vues_voisines)]
+            pub(crate) mod vues {
+                use super::super::Enfant;
+                use super::{Controle, Detention, Fenetre};
+                pub(crate) use crate::hardware::pci_inventory::resources::lab::vues::{
+                    Affectation, Demande, Refus, RegistreVues, Reservation,
+                };
+                use crate::hardware::physical_dma::port_oem::lecture;
+                use crate::memory::{self, PAGE};
+                pub(crate) use lecture::Mac;
+
+                pub(crate) struct Plans<'a> {
+                    pub registre: &'a RegistreVues,
+                    pub reseau: Reservation<'a>,
+                    pub stockage: Reservation<'a>,
+                    pub pages_reseau: &'a [(usize, u64, usize)],
+                    pub pages_stockage: &'a [(usize, u64, usize)],
+                    pub base_reseau: usize,
+                    pub base_stockage: usize,
+                }
+
+                pub(crate) trait Observateur {
+                    fn relever(&self) -> Option<Plans<'_>>;
+                    fn correspond(&self, bus: u64, pa: u64, va: usize) -> bool;
+                }
+
+                pub(crate) enum Chemin<'a> {
+                    Historique,
+                    Voisinage(&'a dyn Observateur),
+                }
+
+                pub(super) struct Suivi<'a> {
+                    observateur: &'a dyn Observateur,
+                    enfant: Enfant,
+                    initial: Option<(&'a RegistreVues, usize, usize, Affectation, u32)>,
+                }
+
+                fn motif(r: Refus) -> &'static str {
+                    match r {
+                        Refus::Identite => "vues Identite",
+                        Refus::Indice => "vues Indice",
+                        Refus::Plage => "vues Plage",
+                        Refus::ConflitPci => "vues ConflitPci",
+                        Refus::Translation => "vues Translation",
+                        Refus::Provenance => "vues Provenance",
+                        Refus::Affectation => "vues Affectation",
+                        Refus::Pages => "vues Pages",
+                        Refus::ConflitVirtuel => "vues ConflitVirtuel",
+                        Refus::Memoire => "vues Memoire",
+                    }
+                }
+
+                impl<'a> Suivi<'a> {
+                    pub(super) fn ouvrir(chemin: Chemin<'a>, enfant: Enfant) -> Option<Self> {
+                        match chemin {
+                            Chemin::Historique => None,
+                            Chemin::Voisinage(observateur) => Some(Self {
+                                observateur,
+                                enfant,
+                                initial: None,
+                            }),
+                        }
+                    }
+
+                    // L'enfant vient de la prise, le décodeur et les mots d'identité
+                    // du même emprunt que la détention. Ne jamais les tirer des plans.
+                    pub(super) fn verifier(
+                        &mut self,
+                        d: &Detention<'_>,
+                        (id, classe_revision): (u32, u32),
+                        fenetre: Fenetre,
+                    ) -> Controle<()> {
+                        let e = self.enfant;
+                        let (segment, bus, devfn) = e.adresse;
+                        let mac = lecture::profil(e.ident, e.classe).ok_or("vues Identite")?;
+                        // Le relais suivi ici est réservé au couple TGP et NVMe.
+                        // Le témoin ALX garde son contrôle de feuilles et son voisin AHCI.
+                        if mac != Mac::Tgp {
+                            return Err("vues Identite");
+                        }
+                        let nic = Affectation {
+                            fonction: (
+                                segment,
+                                u16::from_be_bytes([bus, devfn]),
+                                e.ident,
+                                e.classe >> 8,
+                            ),
+                            index: 0,
+                            bus: e.bar.0,
+                            physique: e.bar.0,
+                            octets: e.bar.1,
+                            parent: e.racine,
+                        };
+                        let r = d.ressources;
+                        let nvme = Affectation {
+                            fonction: (r.adresse.segment, r.adresse.rid, id, classe_revision >> 8),
+                            index: 0,
+                            bus: r.bar.debut,
+                            physique: d.mapping.debut,
+                            octets: r.bar.octets,
+                            parent: (fenetre.pci.debut, fenetre.pci.octets),
+                        };
+                        if fenetre.cpu != fenetre.pci.debut || nvme.physique != nvme.bus {
+                            return Err("vues Translation");
+                        }
+                        let p = self.observateur.relever().ok_or("vues absentes")?;
+                        if p.registre.largeur() != d.largeur {
+                            return Err("vues Plage");
+                        }
+                        if let Some((registre, base_r, base_s, affectation, cr)) = self.initial {
+                            if !core::ptr::eq(p.registre, registre) {
+                                return Err("registre remplace");
+                            }
+                            if (p.base_reseau, p.base_stockage) != (base_r, base_s) {
+                                return Err("bases virtuelles remplacees");
+                            }
+                            if (nvme, classe_revision) != (affectation, cr) {
+                                return Err("vues Affectation");
+                            }
+                        }
+                        // Les deux seules fenêtres UC admises sont celles du profil
+                        // NVMe existant. Leur taille n'est pas celle de la réservation.
+                        let page = usize::try_from(PAGE).map_err(|_| "vues Pages")?;
+                        if d.mapping.octets != 2 * PAGE
+                            || Some(p.base_stockage) != crate::hardware::nvme_domain::base_vues()
+                        {
+                            return Err("vues Pages");
+                        }
+                        p.registre
+                            .separer(
+                                Demande {
+                                    reservation: p.reseau,
+                                    attendu: nic,
+                                    base_cpu: p.base_reseau,
+                                    offsets: mac.pages(),
+                                    pages: p.pages_reseau,
+                                },
+                                Demande {
+                                    reservation: p.stockage,
+                                    attendu: nvme,
+                                    base_cpu: p.base_stockage,
+                                    offsets: &[0, page],
+                                    pages: p.pages_stockage,
+                                },
+                            )
+                            .map_err(motif)?;
+
+                        // Aucune interrogation de feuille avant la validation des deux
+                        // plans. Le rappel du banc peut opposer un veto, jamais remplacer
+                        // la vérification du descripteur déjà présent dans l'arène.
+                        let feuille = |bus, pa, va| {
+                            self.observateur.correspond(bus, pa, va) && memory::vue_io_exacte(pa, va)
+                        };
+                        let taille = usize::try_from(nic.octets).map_err(|_| "vues Plage")?;
+                        if mac.vue_cpu(nic.bus, nic.physique, taille, p.pages_reseau, feuille)
+                            != Some(p.base_reseau)
+                        {
+                            return Err("feuille Ethernet discordante");
+                        }
+                        for &(offset, pa, va) in p.pages_stockage {
+                            let bus = u64::try_from(offset)
+                                .ok()
+                                .and_then(|o| nvme.bus.checked_add(o))
+                                .ok_or("vues Plage")?;
+                            if !feuille(bus, pa, va) {
+                                return Err("feuille NVMe discordante");
+                            }
+                        }
+                        self.initial = Some((
+                            p.registre,
+                            p.base_reseau,
+                            p.base_stockage,
+                            nvme,
+                            classe_revision,
+                        ));
+                        Ok(())
+                    }
+                }
             }
 
             // Le gestionnaire fournit son propre relevé de la fonction et
@@ -1375,6 +1564,8 @@ mod controle_froid {
                 inventaire: Inventaire<'a>,
                 courant: &'a Source<'a>,
                 superviseur: &'a dyn Superviseur,
+                #[cfg(vues_voisines)]
+                vues: Option<vues::Suivi<'a>>,
                 proprietaire: u64,
                 longueur_mappee: u64,
                 journal: &'a mut Chronique,
@@ -1422,6 +1613,15 @@ mod controle_froid {
                     // cumulatif à un nouvel emprunt du même superviseur.
                     // Le périmètre initial reste la référence du suivi, son
                     // équivalence après transition est vérifiée par proteger.
+                    #[cfg(vues_voisines)]
+                    let (d, decodeur) = if self.vues.is_some() {
+                        let (d, id, f) = self.superviseur.observer_decodeur()
+                            .ok_or("reference NVMe absente")?;
+                        (d, Some((id, f)))
+                    } else {
+                        (self.superviseur.observer().ok_or("reference NVMe absente")?, None)
+                    };
+                    #[cfg(not(vues_voisines))]
                     let d = self.superviseur.observer().ok_or("reference NVMe absente")?;
                     self.periode.verifier()?;
                     if n.proprietaire != self.proprietaire
@@ -1437,6 +1637,12 @@ mod controle_froid {
                         )
                     {
                         return Err("detention NVMe discordante");
+                    }
+                    #[cfg(vues_voisines)]
+                    if let Some(suivi) = self.vues.as_mut() {
+                        let (id, fenetre) = decodeur.ok_or("reference NVMe absente")?;
+                        suivi.verifier(&d, id, fenetre)?;
+                        self.periode.verifier()?;
                     }
                     Ok(c)
                 }
@@ -1484,6 +1690,7 @@ mod controle_froid {
                     maintenant: u64,
                     nvme: Option<Nvme>,
                     superviseur: Option<&'a dyn Superviseur>,
+                    #[cfg(vues_voisines)] chemin: vues::Chemin<'a>,
                 ) -> Controle<Self> {
                     let periode = prise.0.periode;
                     periode.verifier()?;
@@ -1514,6 +1721,8 @@ mod controle_froid {
                         inventaire,
                         courant: origine,
                         superviseur: superviseur.ok_or("reference NVMe absente")?,
+                        #[cfg(vues_voisines)]
+                        vues: vues::Suivi::ouvrir(chemin, o.enfant),
                         proprietaire: n.proprietaire,
                         longueur_mappee: n.longueur_mappee,
                         journal,
