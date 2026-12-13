@@ -61,6 +61,8 @@ nvme-registre-lab = ["nvme-lab"]
 # Proposition descriptive TGP sans NIC, mêmes modes NVMe de lecture seule.
 nvme-vues-lab = ["nvme-registre-lab"]
 nvme-titulaire-lab = ["nvme-vues-lab"]
+# Domaine OEM fermé en RAM, sans inscription dans le registre matériel.
+nvme-domaine-lab = ["nvme-titulaire-lab"]
 user-fpu = []
 thread-probe = ["user-fpu"]
 ethernet-bail-ram = ["thread-probe"]

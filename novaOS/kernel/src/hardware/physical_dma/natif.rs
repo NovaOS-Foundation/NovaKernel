@@ -5311,10 +5311,33 @@ enum BorneFroide {
     PendantPrise,
 }
 
+// Champs de l'unité nécessaires au seul contrôle du domaine. Les pages
+// de service et le remappeur restent sous la responsabilité de l'appelant.
+struct PorteeFroide {
+    disponible: bool,
+    boot: [u8; 16],
+    base: u64,
+    segment: u16,
+}
+
 fn verifier_domaine_oem_vide(u: &Unite, k: usize, token: Token, borne: BorneFroide) -> Result<()> {
-    let d = &u.domaines[k];
+    let portee = PorteeFroide {
+        disponible: u.disponible.get(),
+        boot: u.boot,
+        base: u.base,
+        segment: u.segment,
+    };
+    verifier_etat_oem_vide(&portee, &u.domaines[k], token, borne)
+}
+
+fn verifier_etat_oem_vide(
+    u: &PorteeFroide,
+    d: &Domaine,
+    token: Token,
+    borne: BorneFroide,
+) -> Result<()> {
     exige(
-        u.disponible.get()
+        u.disponible
             && d.quarantaine == matches!(borne, BorneFroide::PendantPrise)
             && u.boot == token.demarrage
             && u.boot != [0; 16]
@@ -5398,6 +5421,31 @@ pub(in crate::hardware) fn precontroler_oem_ferme(
             && super::port_oem::lecture::profil(id, classe_revision).is_some(),
     )?;
     exige(conclure((u.profil.version, u.profil.cap, u.profil.ecap)))
+}
+
+// Géométrie du seul enfant Ethernet de laboratoire. L'appelant a d'abord
+// soumis l'état du domaine et son jeton au contrôle commun.
+#[cfg(any(
+    all(target_arch = "x86_64", target_os = "none", feature = "ethernet-oem-froid-ram"),
+    all(
+        feature = "nvme-domaine-lab",
+        any(all(target_arch = "x86_64", target_os = "none"), all(test, target_os = "macos"))
+    )
+))]
+fn identite_oem_vide(
+    d: &Domaine,
+    did: u16,
+    incarnation: u64,
+    epoque: u64,
+) -> Option<(&Identite, super::port_oem::lecture::Mac)> {
+    let [nic] = d.identites.as_slice() else { return None };
+    (d.sid == 8
+        && d.did == did
+        && d.incarnation == incarnation
+        && d.epoque == epoque
+        && nic.commande == 0x402)
+        .then_some(())?;
+    Some((nic, super::port_oem::lecture::profil(nic.id, nic.classe_revision)?))
 }
 
 // Relevé du banc, sans référence au registre ni titre capable de l'ouvrir.
@@ -5484,12 +5532,7 @@ pub(crate) fn relever_froid(token: Token) -> Option<EtatFroid> {
     (u.segment == 0
         && u.largeur == 48
         && !u.x2apic
-        && d.sid == 8
-        && d.did == 1
-        && d.incarnation == 1
-        && d.epoque == 1
-        && nic.commande == 0x402
-        && super::port_oem::lecture::profil(nic.id, nic.classe_revision).is_some()
+        && identite_oem_vide(d, 1, 1, 1).is_some()
         && contexte.pa == u.service[1].pa
         && contexte.mem.base() == u.service[1].mem.base()
         && u.queue == 0
@@ -5550,6 +5593,402 @@ pub(crate) fn relever_froid(token: Token) -> Option<EtatFroid> {
             depots,
         ),
     })
+}
+
+/// Un seul domaine en RAM. La garde est l'emprunt exclusif de cet objet,
+/// sans lien avec le registre natif ni avec le domaine du stockage.
+#[cfg(all(
+    feature = "nvme-domaine-lab",
+    any(all(target_arch = "x86_64", target_os = "none"), all(test, target_os = "macos"))
+))]
+pub(crate) mod domaine_vide {
+    use super::*;
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    // Identifiant symbolique hors des bases de remappeur alignées.
+    const UNITE_RAM: u64 = 0x5241_4d5f_0000_0001;
+    const DID_RAM: u16 = 0x45;
+    const SID_RAM: u16 = 8;
+    static EPOQUES: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) struct DomaineRam {
+        portee: PorteeFroide,
+        domaines: Vec<Domaine>,
+        jeton: Option<Token>,
+    }
+
+    // Le domaine et ses listes sont hors de la pile du superviseur.
+    const _: () = assert!(core::mem::size_of::<DomaineRam>() <= 128);
+
+    pub(crate) struct Constat<'a> {
+        d: &'a Domaine,
+        nic: &'a Identite,
+    }
+
+    /// Utilisable une fois, seulement pour éprouver le rejet sur le suivant.
+    pub(crate) struct AncienneIdentite(Token);
+
+    impl AncienneIdentite {
+        pub(crate) fn titulaire(&self) -> u64 {
+            self.0.owner
+        }
+        pub(crate) fn incarnation(&self) -> u64 {
+            self.0.incarnation
+        }
+        pub(crate) fn epoque(&self) -> u64 {
+            self.0.epoch
+        }
+    }
+
+    fn epoque_suivante(compteur: &AtomicU64) -> Option<u64> {
+        compteur
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .ok()?
+            .checked_add(1)
+    }
+
+    fn unique<T>(valeur: T) -> Option<Vec<T>> {
+        let mut v = Vec::new();
+        v.try_reserve_exact(1).ok()?;
+        v.push(valeur);
+        Some(v)
+    }
+
+    fn examiner<'a>(
+        unite: &PorteeFroide,
+        domaines: &'a [Domaine],
+        t: Token,
+    ) -> Option<Constat<'a>> {
+        let [d] = domaines else { return None };
+        verifier_etat_oem_vide(unite, d, t, BorneFroide::AvantPrise).ok()?;
+        let (nic, mac) = identite_oem_vide(d, DID_RAM, t.incarnation, t.epoch)?;
+        (unite.base == UNITE_RAM
+            && unite.segment == 0
+            && d.budget_cadres == 0
+            && mac == super::super::port_oem::lecture::Mac::Tgp)
+            .then_some(Constat { d, nic })
+    }
+
+    impl DomaineRam {
+        pub(crate) fn constituer(
+            titulaire: u64,
+            incarnation: u64,
+            id: u32,
+            classe_revision: u32,
+        ) -> Option<Self> {
+            use super::super::port_oem::lecture::{Mac, profil};
+            let boot = crate::boot_id::current()?;
+            if titulaire == 0
+                || incarnation == 0
+                || boot == [0; 16]
+                || profil(id, classe_revision) != Some(Mac::Tgp)
+            {
+                return None;
+            }
+            let groupe = Group {
+                unit: UNITE_RAM,
+                group: u32::from(SID_RAM),
+            };
+            // Aucun octet de registre n'est accessible. La commande PCI
+            // est la valeur du modèle Ethernet fermé, sans lecture de carte.
+            let remise = Remise {
+                vecteur: VECTEUR,
+                groupe,
+                rid: SID_RAM,
+                segment: 0,
+                titulaire,
+                registres: EMPTY.mem,
+                largeur: 0,
+                x2apic: false,
+                budget_cadres: 0,
+            };
+            let nic = Identite {
+                rid: SID_RAM,
+                vue: EMPTY.mem,
+                id,
+                classe_revision,
+                commande: 0x402,
+            };
+            let mut d = Domaine::nouveau(&remise, DID_RAM, unique(SID_RAM)?, unique(nic)?);
+            let epoch = epoque_suivante(&EPOQUES)?;
+            let t = Token {
+                incarnation,
+                demarrage: boot,
+                group: groupe,
+                owner: titulaire,
+                epoch,
+            };
+            d.incarnation = incarnation;
+            d.epoque = epoch;
+            d.token = Some(t);
+            Some(Self {
+                portee: PorteeFroide {
+                    disponible: true,
+                    boot,
+                    base: UNITE_RAM,
+                    segment: 0,
+                },
+                domaines: unique(d)?,
+                jeton: Some(t),
+            })
+        }
+
+        // Hors de Core. Aucune nouvelle observation pendant la durée du
+        // constat prêté à la décision sérialisée.
+        pub(crate) fn controler(
+            &mut self,
+            titulaire: u64,
+            incarnation: u64,
+            id: u32,
+            classe_revision: u32,
+        ) -> Option<Constat<'_>> {
+            let constat = self
+                .jeton
+                .and_then(|t| examiner(&self.portee, &self.domaines, t))
+                .filter(|c| c.correspond(titulaire, incarnation, id, classe_revision));
+            if constat.is_none() {
+                self.portee.disponible = false;
+            }
+            constat
+        }
+
+        pub(crate) fn invalider(&mut self) {
+            self.portee.disponible = false;
+        }
+
+        /// Clôture de la désignation de test, sans restitution de ressource.
+        pub(crate) fn retirer(&mut self) -> Option<AncienneIdentite> {
+            self.invalider();
+            self.jeton.take().map(AncienneIdentite)
+        }
+
+        pub(crate) fn rejeter_ancien(&self, ancien: AncienneIdentite) -> bool {
+            let Some(t) = self.jeton else { return false };
+            // Un domaine courant déjà refusé ne prouve aucun rejet sélectif.
+            examiner(&self.portee, &self.domaines, t).is_some()
+                && examiner(&self.portee, &self.domaines, ancien.0).is_none()
+                && ancien.0.demarrage == t.demarrage
+                && ancien.0.group == t.group
+                && ancien.0.epoch < t.epoch
+        }
+    }
+
+    impl Constat<'_> {
+        pub(crate) fn correspond(
+            &self,
+            titulaire: u64,
+            incarnation: u64,
+            id: u32,
+            classe_revision: u32,
+        ) -> bool {
+            self.d.titulaire == titulaire
+                && self.d.incarnation == incarnation
+                && self.nic.id == id
+                && self.nic.classe_revision == classe_revision
+        }
+
+        pub(crate) fn titulaire(&self) -> u64 {
+            self.d.titulaire
+        }
+        pub(crate) fn incarnation(&self) -> u64 {
+            self.d.incarnation
+        }
+        pub(crate) fn epoque(&self) -> u64 {
+            self.d.epoque
+        }
+        pub(crate) fn unite(&self) -> u64 {
+            self.d.groupe.unit
+        }
+        pub(crate) fn did(&self) -> u16 {
+            self.d.did
+        }
+        pub(crate) fn sid(&self) -> u16 {
+            self.d.sid
+        }
+        pub(crate) fn bilan(
+            &self,
+        ) -> (usize, usize, usize, usize, bool, bool, bool, bool, bool, bool) {
+            let d = self.d;
+            (
+                d.pages.len(),
+                d.arbre.len(),
+                d.feuilles.len(),
+                d.traductions_attendues.len(),
+                d.emprunt,
+                d.moteurs,
+                d.did_present,
+                d.route.is_some(),
+                d.irq.is_some(),
+                d.destination_privee.is_some(),
+            )
+        }
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    mod tests {
+        use super::*;
+
+        const PID: u64 = 419;
+        const GENERATION: u64 = 71;
+        const ID: u32 = 0x15fc_8086;
+        const CLASSE: u32 = 0x0200_0020;
+
+        fn nouveau() -> DomaineRam {
+            DomaineRam::constituer(PID, GENERATION, ID, CLASSE).unwrap()
+        }
+
+        fn relever(d: &mut DomaineRam) -> Option<Constat<'_>> {
+            d.controler(PID, GENERATION, ID, CLASSE)
+        }
+
+        #[test]
+        fn domaine_seul_jeton_precedent_et_fin_unique() {
+            let mut premier = nouveau();
+            let c = relever(&mut premier).unwrap();
+            assert!(c.correspond(PID, GENERATION, ID, CLASSE));
+            assert_eq!((c.titulaire(), c.incarnation()), (PID, GENERATION));
+            assert_eq!((c.unite(), c.did(), c.sid()), (UNITE_RAM, DID_RAM, SID_RAM));
+            assert_eq!(c.bilan(), (0, 0, 0, 0, false, false, false, false, false, false));
+            let epoque = c.epoque();
+            assert_eq!(relever(&mut premier).unwrap().epoque(), epoque);
+            premier.invalider();
+            assert!(relever(&mut premier).is_none());
+            let ancien = premier.retirer().unwrap();
+            assert_eq!((ancien.titulaire(), ancien.incarnation()), (PID, GENERATION));
+            assert_eq!(ancien.epoque(), epoque);
+            assert!(premier.retirer().is_none());
+            assert!(relever(&mut premier).is_none());
+
+            // Même PID, même génération SEND et même modèle. Seule l'époque
+            // locale change afin d'isoler le rejet du premier jeton complet.
+            let mut suivant = nouveau();
+            assert!(suivant.rejeter_ancien(ancien));
+            assert!(relever(&mut suivant).unwrap().epoque() > epoque);
+            let mut indisponible = nouveau();
+            indisponible.invalider();
+            assert!(!indisponible.rejeter_ancien(suivant.retirer().unwrap()));
+        }
+
+        #[test]
+        fn refus_a_la_constitution_et_epoque_sans_bouclage() {
+            assert!(DomaineRam::constituer(0, GENERATION, ID, CLASSE).is_none());
+            assert!(DomaineRam::constituer(PID, 0, ID, CLASSE).is_none());
+            assert!(DomaineRam::constituer(PID, GENERATION, ID, CLASSE ^ 1).is_none());
+            assert!(DomaineRam::constituer(PID, GENERATION, 0xe0a1_1969, 0x0200_0010).is_none());
+            let compteur = AtomicU64::new(u64::MAX - 1);
+            assert_eq!(epoque_suivante(&compteur), Some(u64::MAX));
+            assert_eq!(epoque_suivante(&compteur), None);
+            assert_eq!(epoque_suivante(&compteur), None);
+        }
+
+        #[test]
+        fn appelant_etranger_et_perte_memorisee_aux_deux_bornes() {
+            for retour in [false, true] {
+                for (p, g, id, cr) in [
+                    (PID - 1, GENERATION, ID, CLASSE),
+                    (PID, GENERATION - 1, ID, CLASSE),
+                    (PID, GENERATION, ID ^ 1, CLASSE),
+                    (PID, GENERATION, ID, CLASSE ^ 1),
+                ] {
+                    let mut r = nouveau();
+                    if retour {
+                        assert!(relever(&mut r).is_some());
+                    }
+                    assert!(r.controler(p, g, id, cr).is_none());
+                    assert!(relever(&mut r).is_none());
+                }
+                // Un autre profil connu ne peut reprendre le domaine TGP
+                // même si le demandeur reproduit la nouvelle identité PCI.
+                let mut r = nouveau();
+                if retour {
+                    assert!(relever(&mut r).is_some());
+                }
+                let nic = &mut r.domaines[0].identites[0];
+                nic.id = 0xe0a1_1969;
+                nic.classe_revision = 0x0200_0010;
+                assert!(r.controler(PID, GENERATION, 0xe0a1_1969, 0x0200_0010).is_none());
+                let ancien = nouveau().retirer().unwrap();
+                let mut r = nouveau();
+                if retour {
+                    assert!(relever(&mut r).is_some());
+                }
+                r.domaines[0].token = Some(ancien.0);
+                assert!(relever(&mut r).is_none());
+                let mut r = nouveau();
+                if retour {
+                    assert!(relever(&mut r).is_some());
+                }
+                r.domaines[0].route = Some((VECTEUR, 1));
+                assert!(relever(&mut r).is_none());
+                r.domaines[0].route = None;
+                assert!(relever(&mut r).is_none());
+                assert!(r.retirer().is_some() && r.retirer().is_none());
+            }
+        }
+
+        #[test]
+        fn vetos_du_domaine_avant_constat_et_au_retour() {
+            let defauts: &[(&str, fn(&mut DomaineRam))] = &[
+                ("indisponible", |r| r.invalider()),
+                ("unite", |r| r.portee.base ^= 0x1000),
+                ("segment", |r| r.portee.segment ^= 1),
+                ("demarrage", |r| r.portee.boot[0] ^= 1),
+                ("epoque concordante mais etrangere au BSP", |r| {
+                    r.portee.boot[0] ^= 1;
+                    r.jeton.as_mut().unwrap().demarrage = r.portee.boot;
+                    r.domaines[0].token = r.jeton;
+                }),
+                ("absent", |r| r.domaines.clear()),
+                ("domaine surnumeraire", |r| r.domaines.append(&mut nouveau().domaines)),
+                ("jeton absent", |r| r.jeton = None),
+                ("jeton retire", |r| r.domaines[0].token = None),
+                ("epoque du jeton alteree", |r| r.domaines[0].token.as_mut().unwrap().epoch -= 1),
+                ("groupe", |r| r.domaines[0].groupe.group ^= 1),
+                ("titulaire", |r| r.domaines[0].titulaire -= 1),
+                ("incarnation", |r| r.domaines[0].incarnation -= 1),
+                ("epoque", |r| r.domaines[0].epoque -= 1),
+                ("quarantaine", |r| r.domaines[0].quarantaine = true),
+                ("vecteur", |r| r.domaines[0].vecteur ^= 1),
+                ("did nul", |r| r.domaines[0].did = 0),
+                ("did etranger", |r| r.domaines[0].did = 1),
+                ("sid", |r| r.domaines[0].sid ^= 1),
+                ("alias", |r| r.domaines[0].alias.push(SID_RAM)),
+                ("identite absente", |r| r.domaines[0].identites.clear()),
+                ("identite du sid", |r| r.domaines[0].identites[0].rid ^= 1),
+                ("commande", |r| r.domaines[0].identites[0].commande |= 4),
+                ("profil", |r| r.domaines[0].identites[0].id = 0),
+                ("budget", |r| r.domaines[0].budget_cadres = 1),
+                ("emprunt", |r| r.domaines[0].emprunt = true),
+                ("moteurs", |r| r.domaines[0].moteurs = true),
+                ("contexte", |r| r.domaines[0].did_present = true),
+                ("page", |r| r.domaines[0].pages.push(EMPTY)),
+                ("table", |r| r.domaines[0].arbre.push(EMPTY)),
+                ("traduction", |r| r.domaines[0].traductions_attendues.push(0x1000)),
+                ("feuille", |r| {
+                    r.domaines[0].feuilles.push(tables::Feuille {
+                        did: DID_RAM,
+                        iova: 0x1000,
+                        cadre: 0x2000,
+                        droits: 1,
+                    });
+                }),
+                ("route", |r| r.domaines[0].route = Some((VECTEUR, 1))),
+                ("irq", |r| r.domaines[0].irq = Some((5, VECTEUR))),
+                ("destination", |r| r.domaines[0].destination_privee = Some(1)),
+            ];
+            for retour in [false, true] {
+                for &(nom, fausser) in defauts {
+                    let mut r = nouveau();
+                    if retour {
+                        assert!(relever(&mut r).is_some());
+                    }
+                    fausser(&mut r);
+                    assert!(relever(&mut r).is_none(), "{nom}, retour={retour}");
+                    assert!(!r.portee.disponible, "{nom}, retour={retour}");
+                }
+            }
+        }
+    }
 }
 
 /// Prise et arrêt à froid par le courtier matériel. Aucune nouvelle racine, aucune

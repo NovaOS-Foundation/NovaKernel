@@ -12,6 +12,10 @@ mod broker;
 #[cfg(feature = "nvme-titulaire-lab")]
 mod coexistence {
     use super::*;
+    #[cfg(feature = "nvme-domaine-lab")]
+    pub(super) use crate::hardware::physical_dma::natif::domaine_vide::AncienneIdentite;
+    #[cfg(feature = "nvme-domaine-lab")]
+    use crate::hardware::physical_dma::natif::domaine_vide::{Constat, DomaineRam};
     use crate::hardware::physical_dma::natif::registre_reseau_vide;
     use core::cell::Cell;
     use ipc::depot_prive::{controler_froid, generation_froide, titre_froid};
@@ -19,6 +23,19 @@ mod coexistence {
     pub(super) const PERTES: u64 = u64::MAX;
     type Bail = (u64, u64);
     type Verdict<T> = Result<T, &'static str>;
+
+    // Même fonction TGP représentée que dans le plan des vues voisines.
+    // L'identité de son unité RAM ne provient jamais du moteur NVMe.
+    #[cfg(feature = "nvme-domaine-lab")]
+    const TGP: (u32, u32) = (0x15fc_8086, 0x0200_0020);
+
+    #[cfg(feature = "nvme-domaine-lab")]
+    struct Periode {
+        domaine: DomaineRam,
+        prochaine: &'static str,
+        epoque: Option<u64>,
+        caduque: bool,
+    }
 
     // N'emporte ni titre ni référence Ethernet. Le propriétaire du Domain
     // en garde l'accès exclusif en dehors de chaque emprunt partagé.
@@ -34,11 +51,180 @@ mod coexistence {
         racine_nvme: u64,
         perte: &'static str,
         collecte: Cell<bool>,
+        #[cfg(feature = "nvme-domaine-lab")]
+        ram: Cell<Option<Periode>>,
+        #[cfg(feature = "nvme-domaine-lab")]
+        ancienne: &'a Cell<Option<AncienneIdentite>>,
     }
 
     fn disponible(d: &Domain, bail: Bail) -> bool {
         d.emprunter_voisin().is_some_and(|v| v.bail() == bail)
             && d.registre_nvme().is_some_and(|r| r.bail() == bail)
+    }
+
+    #[cfg(feature = "nvme-domaine-lab")]
+    impl Controle<'_> {
+        // La seule pièce qui traverse la collecte ne sert qu'au rejet.
+        // Le PID et la génération de SEND ne reconstituent pas ce jeton.
+        fn refuser_ancien(&self, domaine: &DomaineRam) -> Verdict<Option<u64>> {
+            match (
+                self.precedent,
+                self.ancienne_generation,
+                self.ancienne.take(),
+            ) {
+                (None, None, None) => Ok(None),
+                (Some(_), Some(generation), Some(ancienne)) => {
+                    let eth = ancienne.titulaire();
+                    let periode = ancienne.epoque();
+                    if ancienne.incarnation() != generation
+                        || eth == self.pid().number
+                        || generation == self.generation
+                        || !domaine.rejeter_ancien(ancienne)
+                    {
+                        return Err("ancien jeton RAM non écarté");
+                    }
+                    hal::log(format_args!(
+                        "DOMAINE RAM ancien eth={eth} generation={generation} periode={periode} refuse=true"
+                    ));
+                    Ok(Some(periode))
+                }
+                _ => Err("identité RAM précédente incomplète"),
+            }
+        }
+
+        // Hors de Core et après libération d'UNITES. Le seul emprunt
+        // conservé pour la décision est immuable, sans garde de verrou.
+        #[inline(never)]
+        fn controler_ram<'r>(
+            &self,
+            ram: &'r mut Periode,
+            voisin: &crate::hardware::nvme_domain::Emprunt<'_>,
+            borne: &str,
+            issue: Option<(bool, bool)>,
+        ) -> Verdict<Option<Constat<'r>>> {
+            let eth = self.pid().number;
+            let generation = self.generation;
+            let (pilote, epoque) = voisin.bail();
+            let unite_nvme = voisin.unite().0;
+            let sid_nvme = voisin.identite().1;
+            let did_nvme = voisin.did().ok_or("contexte NVMe absent")?;
+            let mut precedente = None;
+            if issue.is_none() {
+                if borne != ram.prochaine {
+                    return Err("ordre des contrôles du domaine RAM");
+                }
+                ram.prochaine = match borne {
+                    "prepare" => {
+                        precedente = self.refuser_ancien(&ram.domaine)?;
+                        "actif"
+                    }
+                    "actif" => "avant_fin",
+                    "avant_fin" => "fin",
+                    _ => return Err("borne RAM inconnue"),
+                };
+            } else if issue.is_some_and(|(_, retour)| !retour) && !ram.caduque {
+                ram.domaine.invalider();
+                ram.caduque = true;
+            }
+            let constat = ram.domaine.controler(eth, generation, TGP.0, TGP.1);
+            if constat.is_none() != ram.caduque
+                || issue.is_some_and(|(_, retour)| retour != constat.is_some())
+            {
+                return Err("validité du domaine RAM discordante");
+            }
+            let tracer = |detail: core::fmt::Arguments<'_>| {
+                if let Some((decision, retour)) = issue {
+                    hal::log(format_args!(
+                        "DOMAINE RAM {borne} retour eth={eth} generation={generation} pilote={pilote} epoque={epoque} unite_nvme={unite_nvme:#x} did_nvme={did_nvme} sid_nvme={sid_nvme} natif_vide=true decision={decision} retour={retour} {detail}"
+                    ));
+                } else {
+                    hal::log(format_args!(
+                        "DOMAINE RAM {borne} avant eth={eth} generation={generation} pilote={pilote} epoque={epoque} unite_nvme={unite_nvme:#x} did_nvme={did_nvme} sid_nvme={sid_nvme} natif_vide=true {detail}"
+                    ));
+                }
+            };
+            if let Some(c) = &constat {
+                let periode = c.epoque();
+                if !c.correspond(eth, generation, TGP.0, TGP.1)
+                    || c.titulaire() != eth
+                    || c.incarnation() != generation
+                    || precedente.is_some_and(|p| p >= periode)
+                    || ram.epoque.is_some_and(|p| p != periode)
+                    || c.unite() == unite_nvme
+                    || c.did() == did_nvme
+                    || c.sid() == sid_nvme
+                {
+                    return Err("identité du domaine RAM discordante");
+                }
+                ram.epoque = Some(periode);
+                let (
+                    pages,
+                    arbre,
+                    feuilles,
+                    traductions,
+                    emprunt,
+                    moteurs,
+                    did_present,
+                    route,
+                    irq,
+                    destination,
+                ) = c.bilan();
+                tracer(format_args!(
+                    "disponible=true unite={:#x} did={} sid={} periode={periode} pages={pages} arbre={arbre} feuilles={feuilles} traductions={traductions} emprunt={emprunt} moteurs={moteurs} did_present={did_present} route={route} irq={irq} destination={destination}",
+                    c.unite(),
+                    c.did(),
+                    c.sid()
+                ));
+            } else {
+                tracer(format_args!("disponible=false"));
+            }
+            Ok(constat)
+        }
+
+        #[inline(never)]
+        fn terminer_ram(&self, mut ram: Periode, bail: Bail, quarantaine: bool) -> Verdict<()> {
+            let eth = self.pid().number;
+            let generation = self.generation;
+            let periode = ram.epoque.ok_or("période RAM absente à la fin")?;
+            if !ram.caduque {
+                ram.domaine.invalider();
+            }
+            let disponible = ram
+                .domaine
+                .controler(eth, generation, TGP.0, TGP.1)
+                .is_some();
+            let ancienne = ram
+                .domaine
+                .retirer()
+                .ok_or("identité RAM absente à la fin")?;
+            let reemploi = ram.domaine.retirer().is_some();
+            if disponible
+                || reemploi
+                || ancienne.titulaire() != eth
+                || ancienne.incarnation() != generation
+                || ancienne.epoque() != periode
+                || ram
+                    .domaine
+                    .controler(eth, generation, TGP.0, TGP.1)
+                    .is_some()
+            {
+                return Err("fin du domaine RAM non confirmée");
+            }
+            // Une annulation précoce doit également fermer ce témoin,
+            // mais ne valide ni le parcours ni un prochain titulaire.
+            if ram.prochaine != "fin" {
+                return Err("séquence RAM interrompue avant la fin");
+            }
+            if !quarantaine && self.ancienne.replace(Some(ancienne)).is_some() {
+                return Err("identité RAM précédente encore retenue");
+            }
+            let (pilote, epoque) = bail;
+            let etat = if quarantaine { "quarantaine" } else { "retire" };
+            hal::log(format_args!(
+                "DOMAINE RAM fin eth={eth} generation={generation} pilote={pilote} epoque={epoque} periode={periode} etat={etat} disponible={disponible} reemploi={reemploi}"
+            ));
+            Ok(())
+        }
     }
 
     impl<'a> Controle<'a> {
@@ -48,6 +234,7 @@ mod coexistence {
             pertes: bool,
             precedent: Option<Bail>,
             ancienne_generation: Option<u64>,
+            #[cfg(feature = "nvme-domaine-lab")] ancienne: &'a Cell<Option<AncienneIdentite>>,
         ) -> Verdict<Self> {
             let racine_nvme =
                 generation_froide(pilote, canal_nvme).ok_or("pilote sans racine SEND")?;
@@ -86,11 +273,31 @@ mod coexistence {
                 racine_nvme,
                 perte,
                 collecte: Cell::new(false),
+                #[cfg(feature = "nvme-domaine-lab")]
+                ram: Cell::new(None),
+                #[cfg(feature = "nvme-domaine-lab")]
+                ancienne,
             };
             let depuis = ticks();
             while generation != 0 && ticks().wrapping_sub(depuis) < u64::from(HZ) * 4 {
                 match with(|s| s.ipc.lab_pop(c.pid(), canal)) {
                     Ok(Some((1, p, 3))) if p == c.pid().number => {
+                        #[cfg(feature = "nvme-domaine-lab")]
+                        {
+                            let Some(domaine) = DomaineRam::constituer(p, generation, TGP.0, TGP.1)
+                            else {
+                                if !c.fermer() {
+                                    return Err("collecte après refus du domaine RAM");
+                                }
+                                return Err("constitution du domaine RAM");
+                            };
+                            c.ram.set(Some(Periode {
+                                domaine,
+                                prochaine: "prepare",
+                                epoque: None,
+                                caduque: false,
+                            }));
+                        }
                         hal::log(format_args!(
                             "COEX creation eth={p} generation={generation} pilote={} cpl=3 envoi=ok receive=refuse perte={perte}",
                             pilote.0.number
@@ -155,10 +362,17 @@ mod coexistence {
         }
 
         pub(super) fn fermer(self) -> bool {
+            #[cfg(feature = "nvme-domaine-lab")]
+            if let Some(mut ram) = self.ram.take() {
+                ram.domaine.invalider();
+            }
             self.collecter()
         }
 
         pub(super) fn verifier(&self, d: &Domain, bail: Bail, borne: &str) -> Verdict<()> {
+            // Une erreur sort sans replacer la période dans le superviseur.
+            #[cfg(feature = "nvme-domaine-lab")]
+            let mut ram = self.ram.take().ok_or("période RAM absente")?;
             let (pid, epoque) = bail;
             let constat = observer(d).ok_or("voisin indisponible")?;
             let voisin = constat.vue();
@@ -234,6 +448,15 @@ mod coexistence {
             if prendre(self.generation ^ 1).is_some() {
                 return Err("génération SEND étrangère");
             }
+            #[cfg(feature = "nvme-domaine-lab")]
+            let avant = self.controler_ram(&mut ram, voisin, borne, None)?;
+            #[cfg(feature = "nvme-domaine-lab")]
+            let meme_domaine = || {
+                meme_domaine()
+                    && avant.as_ref().is_some_and(|c| {
+                        c.correspond(self.pid().number, self.generation, TGP.0, TGP.1)
+                    })
+            };
             let retour = if let Some(t) = prendre(self.generation) {
                 let eth = t.titre();
                 let nvme = t.titre_nvme();
@@ -248,6 +471,13 @@ mod coexistence {
                     t,
                     |courant| {
                         if courant != Some(eth) || !registre_reseau_vide() {
+                            return false;
+                        }
+                        #[cfg(feature = "nvme-domaine-lab")]
+                        if !meme_domaine()
+                            || eth.titulaire != self.pid().number
+                            || eth.incarnation != self.generation
+                        {
                             return false;
                         }
                         if perte == "decision" {
@@ -280,6 +510,11 @@ mod coexistence {
             {
                 return Err("revalidation des titulaires");
             }
+            #[cfg(feature = "nvme-domaine-lab")]
+            {
+                let _ = self.controler_ram(&mut ram, voisin, borne, Some((decision, retour)))?;
+                self.ram.set(Some(ram));
+            }
             hal::log(format_args!(
                 "COEX {borne} eth={} generation={} pilote={pid} epoque={epoque} domaine=true vide=true send_eth={send_eth} send_nvme={send_nvme} decision={decision} retour={retour} reference={reference} retrait_vivant={}",
                 self.pid().number,
@@ -290,6 +525,8 @@ mod coexistence {
         }
 
         pub(super) fn terminer(&self, d: &Domain, bail: Bail, quarantaine: bool) -> Verdict<()> {
+            #[cfg(feature = "nvme-domaine-lab")]
+            let ram = self.ram.take().ok_or("fin sans période RAM")?;
             if self.bail.take() != Some(bail)
                 || disponible(d, bail)
                 || d.emprunter_voisin().is_some()
@@ -299,6 +536,8 @@ mod coexistence {
                 return Err("constat survivant à la fin du bail");
             }
             let etat = if quarantaine { "quarantaine" } else { "retire" };
+            #[cfg(feature = "nvme-domaine-lab")]
+            self.terminer_ram(ram, bail, quarantaine)?;
             hal::log(format_args!(
                 "COEX fin eth={} generation={} pilote={} epoque={} etat={etat} domaine=false constat=false vide=true",
                 self.pid().number,
@@ -663,6 +902,9 @@ fn session(
     #[cfg(feature = "nvme-vues-lab")] precedent: &mut Option<(u64, u64)>,
     #[cfg(feature = "nvme-titulaire-lab")] pertes: bool,
     #[cfg(feature = "nvme-titulaire-lab")] generation: &mut Option<u64>,
+    #[cfg(feature = "nvme-domaine-lab")] ancienne: &core::cell::Cell<
+        Option<coexistence::AncienneIdentite>,
+    >,
 ) -> Result<(), &'static str> {
     let base = crate::memory::pinned_dma_frames()
         .checked_sub(domain.witness_pages() as u64)
@@ -696,6 +938,8 @@ fn session(
         pertes,
         *precedent,
         *generation,
+        #[cfg(feature = "nvme-domaine-lab")]
+        ancienne,
     )
     .and_then(|controle| {
         *generation = Some(controle.generation());
@@ -1388,6 +1632,8 @@ pub(crate) fn run(mode: u64, admission: Admission) -> bool {
     let mut precedent = None;
     #[cfg(feature = "nvme-titulaire-lab")]
     let mut generation = None;
+    #[cfg(feature = "nvme-domaine-lab")]
+    let ancienne = core::cell::Cell::new(None);
     #[cfg(feature = "nvme-vues-lab")]
     let mut session = |domain: &mut Domain, origine: &Origine, mode| {
         session(
@@ -1399,6 +1645,8 @@ pub(crate) fn run(mode: u64, admission: Admission) -> bool {
             pertes,
             #[cfg(feature = "nvme-titulaire-lab")]
             &mut generation,
+            #[cfg(feature = "nvme-domaine-lab")]
+            &ancienne,
         )
     };
     let result = (|| {
