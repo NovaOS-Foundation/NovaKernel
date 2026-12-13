@@ -1678,6 +1678,7 @@ pub mod partage {
     /// incomplète doit échouer avant sa réduction à cette forme.
     pub mod cooperation {
         use super::*;
+        use crate::pcie::roles;
         type Empreinte = [u8; 32];
         #[derive(Clone, Copy, PartialEq, Eq)]
         pub struct Agent {
@@ -2149,38 +2150,31 @@ pub mod partage {
 
         impl Relations {
             fn role(&self, u: &Usage, aux: Option<u64>) -> Role {
-                let Some(c) = u.controleur else {
-                    return Role::Autre;
-                };
-                if u.compte != 1 {
-                    return Role::Autre;
-                }
-                if u.protocole == Protocole::Racine && u.hote == self.racine && u.agent == self.bus.0 {
-                    if u.attribut == 16 && c == self.racine {
-                        return Role::Pont;
+                let source = match u.protocole {
+                    Protocole::Racine if u.hote == self.racine && u.agent == self.bus.0 => {
+                        roles::Source::Racine
                     }
-                    if u.attribut == 8 && c == self.nic {
-                        return Role::VersNic;
-                    }
-                }
-                if u.agent == self.pilote.0 {
-                    if u.protocole == Protocole::Pci && u.hote == self.nic {
-                        if u.attribut == 16 && c == self.nic {
-                            return Role::Pilote;
-                        }
-                        if u.attribut == 8 && c == self.enfant {
-                            return Role::VersEnfant;
-                        }
-                    }
-                    if u.protocole == Protocole::Auxiliaire
-                        && aux == Some(u.hote)
-                        && c == u.hote
-                        && u.attribut == 16
+                    Protocole::Pci if u.agent == self.pilote.0 => roles::Source::Pci,
+                    Protocole::Auxiliaire
+                        if u.agent == self.pilote.0
+                            && aux == Some(u.hote)
+                            && u.controleur == Some(u.hote)
+                            && u.attribut == 16
+                            && u.compte == 1 =>
                     {
                         return Role::Auxiliaire;
                     }
+                    _ => return Role::Autre,
+                };
+                match roles::role(source, self.nic, u.hote, u.controleur, u.attribut, u.compte) {
+                    roles::Role::Pont => Role::Pont,
+                    roles::Role::VersNic => Role::VersNic,
+                    roles::Role::Pilote => Role::Pilote,
+                    roles::Role::VersEnfant if u.controleur == Some(self.enfant) => {
+                        Role::VersEnfant
+                    }
+                    _ => Role::Autre,
                 }
-                Role::Autre
             }
 
             fn analyser(
@@ -2230,17 +2224,37 @@ pub mod partage {
                     premier.compte = p[1].compte;
                     premier == p[1]
                 });
+                // Même diagnostic local que sur une liste PCI empruntée.
+                // L'identité des rôles et la couverture sont vérifiées à part.
+                let pci = |u: &Usage| u.protocole == Protocole::Pci && u.hote == self.nic;
+                let mut direct = roles::Pli::nouveau(self.nic);
+                direct.liste(
+                    roles::Source::Pci,
+                    self.nic,
+                    v.usages.iter().filter(|u| pci(u)).map(|u| {
+                        (
+                            (u.agent != 0).then_some(u.agent),
+                            u.controleur,
+                            u.attribut,
+                            u.compte,
+                        )
+                    }),
+                );
+                let direct = direct.diagnostic();
+                a.consultation = direct.consultation;
                 let (mut bus, mut gestion, mut enfant, mut auxiliaire) = (false, false, false, false);
                 for u in &v.usages {
                     a.invalide |= u.hote == 0
-                        || u.agent == 0
-                        || u.compte == 0
                         || u.controleur == Some(0)
-                        || !matches!(u.attribut, 1 | 2 | 4 | 8 | 16 | 32 | 48)
-                        || matches!(u.attribut, 8 | 16 | 48) && u.controleur.is_none();
+                        || roles::invalide(
+                            u.hote,
+                            (u.agent != 0).then_some(u.agent),
+                            u.controleur,
+                            u.attribut,
+                            u.compte,
+                        );
                     if u.attribut == 8 {
                         if let Some(c) = u.controleur {
-                            a.invalide |= u.hote == c;
                             graphe.rattacher(Controleur(c), u.hote)?;
                         }
                     }
@@ -2270,6 +2284,7 @@ pub mod partage {
                     }
                 }
                 a.forme = !bus
+                    || avant && direct.agent_discordant
                     || gestion != avant
                     || enfant != avant
                     || auxiliaire != (avant && aux.is_some())
@@ -2297,7 +2312,7 @@ pub mod partage {
                             matches!(u.attribut, 16 | 32 | 48) || u.attribut == 8 && u.agent != self.bus.0;
                     }
                     if (role == Role::Autre && concerne(Controleur(u.hote))) || (!avant && role.retire()) {
-                        a.consultation |= matches!(u.attribut, 1 | 2 | 4);
+                        a.consultation |= !pci(u) && matches!(u.attribut, 1 | 2 | 4);
                         a.gestion |= matches!(u.attribut, 8 | 16 | 32 | 48);
                         a.descendant |= u.attribut == 8 && [self.nic, self.enfant].contains(&u.hote);
                     }
@@ -2663,6 +2678,18 @@ pub mod partage {
                         assert!(comparer(y, faux, avant, None).is_none());
                     }
                 }
+            }
+
+            #[test]
+            fn gestion_et_enfant_de_meme_compte_mais_agents_distincts() {
+                let mut v = Source::nouvelle(true);
+                assert_eq!(v.analyse().motif(), "ok");
+                v.usages.iter_mut().find(|u| **u == FILS).unwrap().agent = 9;
+                let a = v.analyse();
+                assert!(a.forme && a.gestion && a.descendant);
+                assert!(v.juger(true, None).is_none());
+                v.usages.reverse();
+                assert_eq!(a, v.analyse());
             }
 
             #[test]

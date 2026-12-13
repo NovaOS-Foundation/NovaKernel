@@ -20,7 +20,8 @@ pub mod reprise_native;
 pub mod remise_plateforme;
 pub use garde::{Perimetre, ProfilUnite, commande_emission, vierge};
 pub use ponts::{PontIsole, trajets};
-pub use pcie::{CapacitesEndpoint, configuration_pci_conventionnelle};
+use pcie::Resultat;
+pub use pcie::{CapacitesEndpoint, Refus, configuration_pci_conventionnelle};
 
 /// Limite de travail du résolveur de démarrage (inventaire, affectations et
 /// bitsets RMRR), ajustable par le noyau selon la mémoire disponible.
@@ -77,26 +78,6 @@ pub struct Fonction {
     pub classe: u32,
     pub pont: Option<(u8, u8)>,
 }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Refus {
-    Limite,
-    Table,
-    Portee,
-    Ambigu,
-    Couverture,
-    Alias,
-    Role,
-    Unite,
-    Domaine,
-    Plage,
-    Permission,
-    Reservation,
-    Stockage,
-    Continuite,
-}
-
-type Resultat<T> = Result<T, Refus>;
 
 /// Localisation dans les octets ACPI ou dans l'inventaire PCI remis par le firmware.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
