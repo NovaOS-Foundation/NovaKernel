@@ -485,6 +485,10 @@ impl Observation<'_> {
                             verifier()?;
                             mots[i] =
                                 unsafe { mac.lire(va, delta, o) }.ok_or("mot MAC inaccessible")?;
+                            // Observation du mot réellement lu sur le bus de laboratoire.
+                            // Aucun compteur ne participe à la décision du courtier.
+                            #[cfg(all(target_arch = "x86_64", feature = "ethernet-oem-amont-ram"))]
+                            crate::projection_fermee::mot_lu(o);
                         }
                     }
                     Ok(())
