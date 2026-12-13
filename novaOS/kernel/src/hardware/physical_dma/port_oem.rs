@@ -20,6 +20,115 @@ enum Etat {
     Quarantaine,
 }
 
+// Instrumentation du Port exercé sur la RAM du banc Darwin. Les indices
+// désignent les gestes réellement effectués, y compris les écritures à zéro.
+#[cfg(all(test, target_os = "macos"))]
+#[allow(dead_code)]
+pub(super) mod trace_froide {
+    use core::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Trace {
+        pub pci: usize,
+        pub lectures: usize,
+        pub premiere: Option<usize>,
+        pub ecritures: usize,
+        pub ordres: [(usize, u32); 5],
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Perte {
+        Apres(usize),
+        Retour,
+    }
+    std::thread_local! {
+        static TRACE: Cell<Option<Trace>> = const { Cell::new(None) };
+        static PERTE: Cell<Option<Perte>> = const { Cell::new(None) };
+    }
+    pub(super) fn interrompre() -> bool {
+        TRACE
+            .get()
+            .is_some_and(|t| PERTE.get() == Some(Perte::Apres(t.pci + t.lectures + t.ecritures)))
+    }
+    pub(super) fn au_retour() -> bool {
+        TRACE.get().is_some() && PERTE.get() == Some(Perte::Retour)
+    }
+    pub(crate) fn debut(perte: Option<Perte>) {
+        PERTE.set(perte);
+        TRACE.set(Some(Trace::default()));
+    }
+    pub(crate) fn fin() -> Trace {
+        TRACE.take().unwrap()
+    }
+    pub(super) fn noter(o: usize, pci: bool, ecriture: Option<u32>) {
+        if let Some(mut t) = TRACE.get() {
+            if pci {
+                t.pci += 1;
+            } else if let Some(v) = ecriture {
+                t.ordres[t.ecritures] = (o, v);
+                t.ecritures += 1;
+            } else {
+                t.premiere.get_or_insert(o);
+                t.lectures += 1;
+            }
+            TRACE.set(Some(t));
+        }
+    }
+}
+
+// Données épinglées du même détenteur. Le signal est local au noyau.
+// Son état ne peut que retirer l'usage des faits, jamais établir leur origine.
+pub(super) struct VeilleTgp {
+    pub(super) commande_statut: u32,
+    pub(super) pmcsr: u16,
+    pub(super) mots: [u32; 8],
+    etat: core::sync::atomic::AtomicU8,
+}
+
+impl VeilleTgp {
+    const DISPONIBLE: u8 = 0;
+    const EN_COURS: u8 = 1;
+    const TERMINEE: u8 = 2;
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn temoin(commande_statut: u32, pmcsr: u16, mots: [u32; 8]) -> Self {
+        Self {
+            commande_statut,
+            pmcsr,
+            mots,
+            etat: core::sync::atomic::AtomicU8::new(Self::DISPONIBLE),
+        }
+    }
+
+    fn avancer(&self, avant: u8, apres: u8) -> Option<()> {
+        use core::sync::atomic::Ordering::{AcqRel, Acquire};
+        self.etat
+            .compare_exchange(avant, apres, AcqRel, Acquire)
+            .ok()
+            .map(|_| ())
+    }
+    pub(super) fn commencer(&self) -> Option<()> {
+        self.avancer(Self::DISPONIBLE, Self::EN_COURS)
+    }
+    pub(super) fn verifier(&self) -> Option<()> {
+        #[cfg(all(test, target_os = "macos"))]
+        if trace_froide::interrompre() {
+            self.rompre();
+        }
+        (self.etat.load(core::sync::atomic::Ordering::Acquire) == Self::EN_COURS).then_some(())
+    }
+    pub(super) fn conclure(&self) -> Option<()> {
+        #[cfg(all(test, target_os = "macos"))]
+        if trace_froide::au_retour() {
+            self.rompre();
+        }
+        self.avancer(Self::EN_COURS, Self::TERMINEE)
+    }
+    pub(super) fn rompre(&self) {
+        self.etat
+            .store(Self::TERMINEE, core::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Identité opaque du bail côté courtier. Elle comprend l'incarnation et
 /// l'époque. Pas de restauration, duplication ou changement de titulaire.
 pub struct Port<'a, K> {
@@ -36,6 +145,7 @@ pub struct Port<'a, K> {
     initial: u32,
     // Première paire FWSM/MANC stable, conservée jusqu'au retour du port TGP.
     gestion_initiale: Option<(u32, u32)>,
+    veille: Option<&'a VeilleTgp>,
     // Trace par instance des accès PCI, MAC et MDIO du trajet d'identification.
     #[cfg(test)]
     pub(super) io_locales: core::sync::atomic::AtomicUsize,
@@ -272,8 +382,26 @@ impl<'a, K: Eq> Port<'a, K> {
         cr: u32,
         titres: &'a [(u16, u32)],
     ) -> Option<Self> {
+        unsafe { Self::lier_surveille(cle, cfg, bar, taille, bus, id, cr, titres, None) }
+    }
+
+    /// # Safety
+    /// Même contrat que lier. Le courtier froid fournit de plus la veille
+    /// du détenteur TGP. Elle ne modifie aucun droit du Port.
+    pub(super) unsafe fn lier_surveille(
+        cle: K,
+        cfg: usize,
+        bar: usize,
+        taille: usize,
+        bus: u64,
+        id: u32,
+        cr: u32,
+        titres: &'a [(u16, u32)],
+        veille: Option<&'a VeilleTgp>,
+    ) -> Option<Self> {
         let mac = profil(id, cr)?;
-        if cfg == 0
+        if (veille.is_some() && mac != Mac::Tgp)
+            || cfg == 0
             || bar == 0
             || cfg % 4096 != 0
             || bar % 4096 != 0
@@ -299,6 +427,7 @@ impl<'a, K: Eq> Port<'a, K> {
             etat: Etat::Libre,
             initial: 0,
             gestion_initiale: None,
+            veille,
             #[cfg(test)]
             io_locales: core::sync::atomic::AtomicUsize::new(0),
         };
@@ -310,7 +439,15 @@ impl<'a, K: Eq> Port<'a, K> {
         self.io_locales
             .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
+    fn surveiller(&self) -> Option<()> {
+        if let Some(v) = self.veille {
+            v.verifier()?;
+        }
+        Some(())
+    }
     fn pci(&self, o: usize) -> u32 {
+        #[cfg(all(test, target_os = "macos"))]
+        trace_froide::noter(o, true, None);
         #[cfg(test)]
         self.noter_io();
         unsafe { ((self.cfg + o) as *const u32).read_volatile() }
@@ -327,6 +464,9 @@ impl<'a, K: Eq> Port<'a, K> {
         if o.checked_add(4)? > self.taille {
             return None;
         }
+        self.surveiller()?;
+        #[cfg(all(test, target_os = "macos"))]
+        trace_froide::noter(o, false, None);
         unsafe { self.mac.lire(self.bar + page, page, o) }
     }
     fn verifier(&self) -> Option<()> {
@@ -351,13 +491,18 @@ impl<'a, K: Eq> Port<'a, K> {
                     .then_some(if o == 4 { x | bme } else { x })
             };
             let c = lecture::config(self.id, self.cr, vu, |o| {
+                self.surveiller()?;
                 let mot = self.pci(o);
+                if o == 4 && self.veille.is_some_and(|v| v.commande_statut != mot) {
+                    return None;
+                }
                 // Interrupt Status peut rester signalé sous masque INTx,
                 // même si le relevé et la relecture PCI concordent.
                 (self.mac != Mac::Tgp || o != 4 || mot & (1 << 19) == 0).then_some(mot)
             })
             .ok()?;
             if c.base != self.bus
+                || self.veille.is_some_and(|v| v.pmcsr != c.pm)
                 || c.commande & 0x407 != (0x402 | bme as u16)
                 || c.msi.is_some_and(|v| v & 1 != 0)
                 || c.msix.is_some_and(|v| v & 0x8000 != 0)
@@ -366,7 +511,10 @@ impl<'a, K: Eq> Port<'a, K> {
             }
             let gestion = if self.mac == Mac::Tgp {
                 let g = (self.mot(0x5b54)?, self.mot(0x5820)?);
-                if gestion_suspecte(g.0, g.1) || self.gestion_initiale.is_some_and(|v| v != g) {
+                if gestion_suspecte(g.0, g.1)
+                    || self.veille.is_some_and(|v| (v.mots[6], v.mots[5]) != g)
+                    || self.gestion_initiale.is_some_and(|v| v != g)
+                {
                     return None;
                 }
                 Some(g)
@@ -416,11 +564,15 @@ impl<'a, K: Eq> Port<'a, K> {
         };
         ok.then_some(())
     }
-    fn ecrire(&mut self, o: usize, x: u32) {
+    fn ecrire(&mut self, o: usize, x: u32) -> Option<()> {
+        self.surveiller()?;
+        #[cfg(all(test, target_os = "macos"))]
+        trace_froide::noter(o, false, Some(x));
         #[cfg(test)]
         self.noter_io();
         // Uniquement depuis les branches constantes ci-dessous.
         unsafe { ((self.bar + o) as *mut u32).write_volatile(x) }
+        Some(())
     }
     fn transition(&mut self, prise: bool, a: u32, z: u32) -> Option<()> {
         // ALX n'a pas de sémaphore équivalent. La garde exclusive vient
@@ -429,7 +581,11 @@ impl<'a, K: Eq> Port<'a, K> {
             Mac::Alx => (0, false),
             Mac::Tgp => (32, prise),
         };
-        if a ^ z != bit || (z & bit != 0) != position || (!prise && z != self.initial) {
+        if a ^ z != bit
+            || (z & bit != 0) != position
+            || (!prise && z != self.initial)
+            || (prise && self.veille.is_some_and(|v| v.mots[4] != a))
+        {
             return None;
         }
         for _ in 0..2 {
@@ -441,7 +597,7 @@ impl<'a, K: Eq> Port<'a, K> {
         }
         match self.mac {
             Mac::Alx => {}
-            Mac::Tgp => self.ecrire(0xf00, z),
+            Mac::Tgp => self.ecrire(0xf00, z)?,
         }
         for _ in 0..2 {
             self.verifier()?;
@@ -469,7 +625,7 @@ impl<'a, K: Eq> Port<'a, K> {
         let (o, masque) = match (self.mac, i) {
             (Mac::Tgp, 0) => {
                 // IMC commande uniquement. Relire STATUS, jamais ICR.
-                self.ecrire(0xd8, u32::MAX);
+                self.ecrire(0xd8, u32::MAX)?;
                 self.mot(8)?;
                 return self.detention();
             }
@@ -492,7 +648,7 @@ impl<'a, K: Eq> Port<'a, K> {
         if self.mot(o)? != v {
             return None;
         }
-        self.ecrire(o, v & !masque);
+        self.ecrire(o, v & !masque)?;
         if self.mot(o)? != v & !masque {
             return None;
         }
@@ -1110,7 +1266,7 @@ pub(crate) mod retrait {
         Alx { mac: u32, mdio: u32 },
     }
     impl ReposActif {
-        fn conforme(self, mac: Mac) -> Option<Self> {
+        pub(in super::super) fn conforme(self, mac: Mac) -> Option<Self> {
             match (self, mac) {
                 (Self::Tgp { anneaux, mdic }, Mac::Tgp)
                     if anneaux != u16::MAX

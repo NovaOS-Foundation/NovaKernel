@@ -4700,18 +4700,30 @@ pub(in crate::hardware) mod reservation {
 
     impl RemiseFermee {
         fn rapprocher(&self, cible: acquits::Cible) -> Option<(u64, usize)> {
+            self.rapprocher_enfant(cible.boot, cible.unite, cible.segment, cible.sid, cible.pci)
+        }
+
+        // Même identité et géométrie à froid, sans inventer un lot ou une IRTE.
+        pub(super) fn rapprocher_enfant(
+            &self,
+            boot: [u8; 16],
+            unite: u64,
+            segment_unite: u16,
+            sid: u16,
+            pci: (u32, u32),
+        ) -> Option<(u64, usize)> {
             let (segment, bus, devfn) = self.adresse;
             let (base, taille) = self.bar;
             let mac = profil(self.pci.0, self.pci.1)?;
             let n = usize::try_from(taille).ok()?;
             let fin = base.checked_add(taille)?;
-            (self.boot == cible.boot
-                && self.unite == cible.unite
+            (self.boot == boot
+                && self.unite == unite
                 && self.unite != 0
                 && self.unite % PAGE as u64 == 0
-                && segment == cible.segment
-                && u16::from_be_bytes([bus, devfn]) == cible.sid
-                && self.pci == cible.pci
+                && segment == segment_unite
+                && u16::from_be_bytes([bus, devfn]) == sid
+                && self.pci == pci
                 && base != 0
                 && n.is_power_of_two()
                 && n >= mac.minimum()
@@ -5991,6 +6003,83 @@ pub(crate) mod domaine_vide {
     }
 }
 
+/// Emprunt d'une seule période du détenteur. Aucun constructeur natif.
+/// Le responsable doit déjà garantir le stepping applicable, l'historique
+/// de puissance sans reset concurrent, la garde MAC/PHY, les écritures
+/// terminées et le silence IRQ. Il épingle ses faits indépendants avant
+/// UNITES et signale irréversiblement une perte avant de céder la garde.
+/// Les échantillons ne peuvent pas établir cette histoire.
+pub(in crate::hardware) struct GardeTgp {
+    titulaire: Token,
+    did: u16,
+    enfant: reservation::RemiseFermee,
+    veille: super::port_oem::VeilleTgp,
+    // Observations du détenteur sans instruction MDIO ni lecture E4 ici.
+    phy: [u32; 2],
+    mdic: u32,
+    anneaux: u16,
+}
+
+impl GardeTgp {
+    #[allow(dead_code)]
+    pub(in crate::hardware) fn rompre(&self) {
+        self.veille.rompre();
+    }
+
+    fn confronter(&self, u: &Unite, k: usize, token: Token, bar: (u64, usize)) -> Option<()> {
+        use super::port_oem::{lecture, retrait::ReposActif};
+        self.veille.verifier()?;
+        let d = u.domaines.get(k)?;
+        let [nic] = d.identites.as_slice() else {
+            return None;
+        };
+        if self.titulaire != token
+            || self.did != d.did
+            || self.enfant.rapprocher_enfant(
+                u.boot,
+                u.base,
+                u.segment,
+                d.sid,
+                (nic.id, nic.classe_revision),
+            )? != bar
+        {
+            return None;
+        }
+        let v = &self.veille;
+        let indices = lecture::indices_tgp(v.mots)?;
+        if nic.commande != v.commande_statut as u16
+            || v.pmcsr & 3 != 0
+            || v.commande_statut & (0x407 | (1 << 19)) != 0x402
+            || indices.gestion
+            || indices.verrou
+            || !indices.irq_masquees
+            || !indices.rx_tx_arretes
+            || !indices.vidange_observee
+            || self.phy[0] != self.phy[1]
+            || matches!(self.phy[0] >> 4, 0 | 0x0fff_ffff)
+        {
+            return None;
+        }
+        ReposActif::Tgp {
+            anneaux: self.anneaux,
+            mdic: self.mdic,
+        }
+        .conforme(lecture::Mac::Tgp)?;
+        self.veille.verifier()
+    }
+}
+
+// Le premier emprunt consomme la période même si le domaine est refusé.
+// La sortie ne remet jamais le signal à disposition. Seul l'échange atomique
+// final ordonne le retour par rapport à une révocation concurrente.
+struct PassageTgp<'a>(&'a GardeTgp);
+
+impl Drop for PassageTgp<'_> {
+    fn drop(&mut self) {
+        self.0.rompre();
+    }
+}
+
 /// Prise et arrêt à froid par le courtier matériel. Aucune nouvelle racine, aucune
 /// programmation DMA, aucune route IRQ et aucun octet émis. Ne rend aucun
 /// cadre. Le détenteur ne peut invoquer cette opération depuis Ring 3.
@@ -6002,6 +6091,9 @@ pub(crate) mod domaine_vide {
 /// gestion, les sources masquées (y compris INTx), les alias et les purges.
 /// Le domaine livré est déjà drainé, sans référence héritée ni prêt client.
 /// Maintenir la garde même sur erreur. Aucun fournisseur OEM dans le Live.
+/// Sur TGP, fournir la période épinglée avant l'appel. La révocation
+/// empêche la poursuite dès qu'elle est constatée. Elle ne remplace pas
+/// l'exclusion matérielle entre le contrôle logiciel et le geste suivant.
 #[allow(dead_code)]
 pub(in crate::hardware) unsafe fn prendre_et_rendre_oem_ferme(
     token: Token,
@@ -6009,16 +6101,36 @@ pub(in crate::hardware) unsafe fn prendre_et_rendre_oem_ferme(
     taille: usize,
     bus: u64,
     titres: &[(u16, u32)],
+    garde: Option<&GardeTgp>,
 ) -> Result<()> {
-    use super::port_oem::Port;
+    use super::port_oem::{Port, lecture::Mac};
+    let passage = match garde {
+        Some(g) => {
+            g.veille.commencer().ok_or(Error::Denied)?;
+            Some(PassageTgp(g))
+        }
+        None => None,
+    };
     let mut slot = UNITES.lock();
     let (u, k) = domaine_oem_vide(&mut slot, token)?;
     u.domaines[k].quarantaine = true;
-    u.verifier()?;
     let nic = &u.domaines[k].identites[0];
-    let cfg = nic.vue.sub(0, PAGE).map_err(|_| Error::Quarantined)?.base();
     let mac =
         super::port_oem::lecture::profil(nic.id, nic.classe_revision).ok_or(Error::Quarantined)?;
+    let veille = match (mac, passage.as_ref()) {
+        (Mac::Tgp, Some(p)) => Some(p.0),
+        (Mac::Alx, None) => None,
+        _ => return Err(Error::Quarantined),
+    };
+    let maintenir = || {
+        if let Some(g) = veille {
+            g.confronter(u, k, token, (bus, taille))?;
+        }
+        Some(())
+    };
+    maintenir().ok_or(Error::Quarantined)?;
+    u.verifier()?;
+    let cfg = nic.vue.sub(0, PAGE).map_err(|_| Error::Quarantined)?.base();
     if pages_bar.len() != mac.pages().len() {
         return Err(Error::Quarantined);
     }
@@ -6037,8 +6149,9 @@ pub(in crate::hardware) unsafe fn prendre_et_rendre_oem_ferme(
             .ok_or(Error::Quarantined)
     };
     let vue = verifier()?;
+    maintenir().ok_or(Error::Quarantined)?;
     let port = unsafe {
-        Port::lier(
+        Port::lier_surveille(
             token,
             cfg,
             vue,
@@ -6047,15 +6160,21 @@ pub(in crate::hardware) unsafe fn prendre_et_rendre_oem_ferme(
             nic.id,
             nic.classe_revision,
             titres,
+            veille.map(|g| &g.veille),
         )
     }
     .ok_or(Error::Quarantined)?;
     port.cycle_ferme(&token, || {
+        maintenir()?;
         verifier_domaine_oem_vide(u, k, token, BorneFroide::PendantPrise).ok()?;
         u.verifier().ok()?;
-        (verifier().ok()? == vue).then_some(())
+        (verifier().ok()? == vue).then_some(())?;
+        maintenir()
     })
     .ok_or(Error::Quarantined)?;
+    if let Some(g) = veille {
+        g.veille.conclure().ok_or(Error::Quarantined)?;
+    }
     u.domaines[k].quarantaine = false;
     Ok(())
 }
