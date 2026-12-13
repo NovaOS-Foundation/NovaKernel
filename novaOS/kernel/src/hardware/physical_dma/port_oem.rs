@@ -34,6 +34,8 @@ pub struct Port<'a, K> {
     mac: Mac,
     etat: Etat,
     initial: u32,
+    // Première paire FWSM/MANC stable, conservée jusqu'au retour du port TGP.
+    gestion_initiale: Option<(u32, u32)>,
     // Trace par instance des accès PCI, MAC et MDIO du trajet d'identification.
     #[cfg(test)]
     pub(super) io_locales: core::sync::atomic::AtomicUsize,
@@ -284,7 +286,7 @@ impl<'a, K: Eq> Port<'a, K> {
             return None;
         }
         bus.checked_add(taille as u64)?;
-        let s = Self {
+        let mut s = Self {
             titres,
             cle,
             cfg,
@@ -296,10 +298,11 @@ impl<'a, K: Eq> Port<'a, K> {
             mac,
             etat: Etat::Libre,
             initial: 0,
+            gestion_initiale: None,
             #[cfg(test)]
             io_locales: core::sync::atomic::AtomicUsize::new(0),
         };
-        s.verifier()?;
+        s.gestion_initiale = s.relever_commande(false)?.1;
         Some(s)
     }
     #[cfg(test)]
@@ -332,6 +335,9 @@ impl<'a, K: Eq> Port<'a, K> {
     // Profil actif strictement borné au modèle. Seul BME peut différer du
     // relevé fermé. INTx reste masqué, MSI/MSI-X désactivés (sondage).
     fn verifier_commande(&self, actif: bool) -> Option<()> {
+        self.relever_commande(actif).map(|_| ())
+    }
+    fn relever_commande(&self, actif: bool) -> Option<(lecture::Config, Option<(u32, u32)>)> {
         let bme = if actif { 4 } else { 0 };
         let mut precedent = None;
         for _ in 0..2 {
@@ -344,7 +350,13 @@ impl<'a, K: Eq> Port<'a, K> {
                     .is_none()
                     .then_some(if o == 4 { x | bme } else { x })
             };
-            let c = lecture::config(self.id, self.cr, vu, |o| Some(self.pci(o))).ok()?;
+            let c = lecture::config(self.id, self.cr, vu, |o| {
+                let mot = self.pci(o);
+                // Interrupt Status peut rester signalé sous masque INTx,
+                // même si le relevé et la relecture PCI concordent.
+                (self.mac != Mac::Tgp || o != 4 || mot & (1 << 19) == 0).then_some(mot)
+            })
+            .ok()?;
             if c.base != self.bus
                 || c.commande & 0x407 != (0x402 | bme as u16)
                 || c.msi.is_some_and(|v| v & 1 != 0)
@@ -354,7 +366,7 @@ impl<'a, K: Eq> Port<'a, K> {
             }
             let gestion = if self.mac == Mac::Tgp {
                 let g = (self.mot(0x5b54)?, self.mot(0x5820)?);
-                if gestion_suspecte(g.0, g.1) {
+                if gestion_suspecte(g.0, g.1) || self.gestion_initiale.is_some_and(|v| v != g) {
                     return None;
                 }
                 Some(g)
@@ -366,7 +378,7 @@ impl<'a, K: Eq> Port<'a, K> {
                 return None;
             }
         }
-        Some(())
+        precedent
     }
     fn valeur(&self) -> Option<u32> {
         match self.mac {
@@ -375,6 +387,10 @@ impl<'a, K: Eq> Port<'a, K> {
         }
     }
     fn repos(&self) -> Option<()> {
+        // Hors transition, le contrôle intervient sous détention.
+        self.repos_attendu(self.initial | 32)
+    }
+    fn repos_attendu(&self, ext_attendu: u32) -> Option<()> {
         let ok = match self.mac {
             Mac::Alx => {
                 self.mot(0x1604)? == 0
@@ -389,7 +405,13 @@ impl<'a, K: Eq> Port<'a, K> {
                     *m = self.mot(o)?;
                 }
                 let t = lecture::indices_tgp(mots)?;
-                !t.gestion && t.irq_masquees && t.rx_tx_arretes && t.vidange_observee
+                let [_, _, _, _, ext, manc, fwsm, _] = mots;
+                ext == ext_attendu
+                    && self.gestion_initiale == Some((fwsm, manc))
+                    && !t.gestion
+                    && t.irq_masquees
+                    && t.rx_tx_arretes
+                    && t.vidange_observee
             }
         };
         ok.then_some(())
@@ -412,7 +434,7 @@ impl<'a, K: Eq> Port<'a, K> {
         }
         for _ in 0..2 {
             self.verifier()?;
-            self.repos()?;
+            self.repos_attendu(a)?;
             if self.valeur()? != a {
                 return None;
             }
@@ -426,7 +448,7 @@ impl<'a, K: Eq> Port<'a, K> {
             if self.valeur()? != z {
                 return None;
             }
-            self.repos()?;
+            self.repos_attendu(z)?;
         }
         if prise {
             self.initial = a;
@@ -2254,6 +2276,117 @@ mod tests {
             assert_eq!(p.etat, Etat::Quarantaine);
         }
     }
+    #[test]
+    fn d5_irq_pci_sous_masque_avant_liaison() {
+        let (mut b, mut titres) = banc(true);
+        // Le même état est présent dans le relevé et dans la fonction.
+        // L'égalité des deux sources et le masque INTx ne le soldent pas.
+        b.pci[1] |= 1 << 19;
+        titres[1].1 = b.pci[1];
+        let avant = (b.pci, b.bar);
+        if let Some(p) = unsafe { ouvrir(&raw mut *b, &titres) } {
+            let mut bornes = 0;
+            let rendu = p.cycle_ferme(&7, || {
+                bornes += 1;
+                Some(())
+            });
+            panic!("IRQ PCI acceptée à la liaison, bornes={bornes} rendu={rendu:?}");
+        }
+        assert_eq!(b.pci, avant.0);
+        assert!(b.bar == avant.1);
+    }
+
+    fn changement_gestion_d5(offset: usize, bit: u32) {
+        for cible in [3, 6] {
+            let (mut b, titres) = banc(true);
+            let ptr = &raw mut *b;
+            let port = unsafe { ouvrir(ptr, &titres) }.unwrap();
+            let mut bornes = 0;
+            let rendu = port.cycle_ferme(&7, || {
+                bornes += 1;
+                if bornes == cible {
+                    // Deux valeurs individuellement acceptables, avant IMC
+                    // puis, dans le second cas, juste avant le retour local.
+                    unsafe { (*ptr).bar[offset / 4] ^= bit };
+                }
+                Some(())
+            });
+            assert!(
+                rendu.is_none(),
+                "gestion modifiée, bornes={bornes} rendu={rendu:?}"
+            );
+            assert_eq!(bornes, cible);
+            assert_eq!(b.bar[0xf00 / 4], 0x12340020);
+            assert_eq!(b.bar[0xd8 / 4], if cible == 3 { 0 } else { u32::MAX });
+            assert_eq!(b.pci[1], 0x80100402);
+        }
+    }
+
+    #[test]
+    fn d5_fwsm_change_sous_garde() {
+        changement_gestion_d5(0x5b54, 0x40);
+    }
+
+    #[test]
+    fn d5_manc_change_sous_garde() {
+        changement_gestion_d5(0x5820, 4);
+    }
+
+    #[test]
+    fn d5_selection_et_etat_courant_tgp() {
+        for produit in [0x15f4u32, 0x15f5, 0x15f9, 0x15fa, 0x15fb, 0x15fc] {
+            let id = (produit << 16) | 0x8086;
+            for rev in 0..=255 {
+                assert_eq!(
+                    profil(id, 0x02000000 | rev),
+                    (rev == 0x20).then_some(Mac::Tgp)
+                );
+            }
+            // D0 stable, D1, D2, D3 et relecture indisponible.
+            for pm in [0x2008, 1, 2, 3, u32::MAX] {
+                let (mut b, mut titres) = banc(true);
+                b.pci[0] = id;
+                titres[0].1 = id;
+                b.pci[33] = pm;
+                // Un état initial non nul mais stable reste admissible.
+                b.bar[0x5b54 / 4] = 0x40;
+                b.bar[0x5820 / 4] = 4;
+                let (pci, mut bar) = (b.pci, b.bar);
+                let port = unsafe { ouvrir(&raw mut *b, &titres) };
+                assert_eq!(port.is_some(), pm == 0x2008);
+                if let Some(port) = port {
+                    let mut bornes = 0;
+                    port.cycle_ferme(&7, || {
+                        bornes += 1;
+                        Some(())
+                    })
+                    .unwrap();
+                    assert_eq!(bornes, 7);
+                    bar[0xd8 / 4] = u32::MAX;
+                }
+                assert_eq!(b.pci, pci);
+                assert!(b.bar == bar);
+            }
+        }
+    }
+
+    #[test]
+    fn d5_relecture_swflag_au_repos() {
+        let (mut b, titres) = banc(true);
+        let mut p = unsafe { ouvrir(&raw mut *b, &titres) }.unwrap();
+        let (prise, _) = p.prendre_sous_garde(&7, &mut || Some(())).unwrap();
+        p.detention().unwrap();
+        p.repos().unwrap();
+        // La lecture de repos suit la vérification de détention. Elle voit
+        // ici une perte, même si la lecture suivante reprend la valeur initiale.
+        b.bar[0xf00 / 4] = prise[0];
+        let repos = p.repos();
+        b.bar[0xf00 / 4] = prise[1];
+        p.detention().unwrap();
+        assert!(repos.is_none(), "SWFLAG perdu pendant la lecture de repos");
+        assert_eq!(b.bar[0xd8 / 4], 0);
+    }
+
     #[test]
     fn veto_gestion_titre_et_alimentation() {
         for (o, x) in [
