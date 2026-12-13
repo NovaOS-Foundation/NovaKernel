@@ -847,6 +847,154 @@ impl Emprunt<'_> {
         self.moteur.route
     }
 }
+
+// Résultats descriptifs seulement. Aucune adresse virtuelle, clé de
+// réservation, référence de feuille ou capacité ne sort des emprunts.
+#[cfg(feature = "nvme-vues-lab")]
+pub(crate) struct VuesVoisines {
+    pub(crate) sid: u16,
+    pub(crate) index: usize,
+    pub(crate) base: u64,
+    pub(crate) octets: u64,
+    pub(crate) mapping: u64,
+    pub(crate) feuilles: usize,
+    pub(crate) tgp: u64,
+    pub(crate) offsets: [usize; 2],
+    pub(crate) tiers: u64,
+    pub(crate) alias: lab::vues::Refus,
+    pub(crate) suffixe: lab::vues::Refus,
+}
+
+#[cfg(feature = "nvme-vues-lab")]
+impl Domain {
+    /// Les seuls descripteurs consultés sont ceux des deux poses du
+    /// domaine. Les propositions restent des nombres, même en collision.
+    #[inline(never)]
+    pub(crate) fn verifier_vues(
+        &self,
+        bail: (u64, u64),
+    ) -> core::result::Result<Option<VuesVoisines>, &'static str> {
+        use lab::vues::{Affectation, Plan, Refus};
+        let (reservation, voisin) = match (self.registre_nvme(), self.emprunter_voisin()) {
+            (None, None) if !matches!(self.state, State::Prepared | State::Active) => {
+                return Ok(None);
+            }
+            (Some(r), Some(v)) => (r, v),
+            _ => return Err("emprunts NVMe incomplets"),
+        };
+        let (segment, sid, id, classe) = voisin.identite();
+        let a = reservation.adresse();
+        let (base, octets) = reservation.plage();
+        let (va, mapping) = voisin.mapping();
+        if self.phase2_media
+            || reservation.bail() != voisin.bail()
+            || reservation.identite() != (id, classe)
+            || (segment, sid)
+                != (
+                    a.segment,
+                    u16::from_be_bytes([a.bus, a.device << 3 | a.function]),
+                )
+            || reservation.index() != 0
+            || voisin.bar_pci() != (base, octets)
+            || octets != lab::NVME_SIZE
+            || mapping != 2 * memory::PAGE
+        {
+            return Err("ressources NVMe discordantes");
+        }
+        if bail != voisin.bail() {
+            return Ok(None);
+        }
+        let registre = self.registre.as_ref().ok_or("registre absent")?;
+        // registre_nvme a déjà contrôlé alias_domaine, la clé de la même
+        // admission et la concordance des deux reçus de pose avec Bar::va.
+        let [Some((pa0, va0)), Some((pa1, va1))] = self.bar.poses else {
+            return Err("poses NVMe incomplètes");
+        };
+        if va != va0 {
+            return Err("base NVMe discordante");
+        }
+        let adresse = |n| usize::try_from(n).map_err(|_| "adresse NVMe hors limites");
+        let pages = [(0, pa0, adresse(va0)?), (PAGE, pa1, adresse(va1)?)];
+        let nvme = Plan {
+            base_cpu: adresse(va)?,
+            offsets: &[0, PAGE],
+            pages: &pages,
+        };
+
+        // Candidat fictif, distinct de tout inventaire Q35. Sa fenêtre
+        // n'atteste aucun pont. Les décalages proviennent du pilote.
+        let tgp = Affectation {
+            fonction: (0, 8, 0x15fc_8086, 0x020000),
+            index: 0,
+            bus: 0x8100_0000,
+            physique: 0x8100_0000,
+            octets: 128 * 1024,
+            parent: (0x8100_0000, 128 * 1024),
+        };
+        let offsets = super::physical_dma::plan_tgp(tgp.fonction.2, tgp.fonction.3, tgp.octets)
+            .ok_or("plan TGP inconnu")?;
+        // La dernière page est hors du préfixe CPU. Une fonction fictive
+        // de 4 Kio peut la revendiquer sans désaligner un BAR TGP de 128 Kio.
+        let fin = base.checked_add(octets).ok_or("fin PCI hors limites")?;
+        let tiers = fin
+            .checked_sub(memory::PAGE)
+            .filter(|&p| base.checked_add(mapping).is_some_and(|limite| p >= limite))
+            .ok_or("suffixe NVMe absent")?;
+        let pretention = Affectation {
+            fonction: (0, 16, 0x1234_abcd, 0xff0000),
+            index: 0,
+            bus: tiers,
+            physique: tiers,
+            octets: memory::PAGE,
+            parent: (tiers, memory::PAGE),
+        };
+        let confronter = |origine: usize, autres: &[Affectation]| {
+            let page = |o: usize| {
+                let pa = tgp.physique.checked_add(u64::try_from(o).ok()?)?;
+                Some((o, pa, origine.checked_add(o)?))
+            };
+            let demandes = [
+                page(offsets[0]).ok_or(Refus::Pages)?,
+                page(offsets[1]).ok_or(Refus::Pages)?,
+            ];
+            let mac = Plan {
+                base_cpu: origine,
+                offsets: &offsets,
+                pages: &demandes,
+            };
+            registre.separer_vues(&reservation, voisin.unite().1, tgp, autres, mac, nvme)
+        };
+        // Deuxième VA proposée juste après le préfixe, puis sur sa dernière
+        // page. Aucune des deux propositions n'est envoyée au gestionnaire MMU.
+        let collision = pages[1].2.checked_sub(offsets[1]).ok_or("base VA TGP")?;
+        let libre = collision.checked_add(PAGE).ok_or("fin VA TGP")?;
+        confronter(libre, &[]).map_err(|_| "plan TGP disjoint refusé")?;
+        let Err(alias @ Refus::ConflitVirtuel) = confronter(collision, &[]) else {
+            return Err("conflit de vues non établi");
+        };
+        let Err(suffixe @ Refus::ConflitPci) = confronter(libre, &[pretention]) else {
+            return Err("conflit du suffixe non établi");
+        };
+        for &(_, pa, va) in &pages {
+            if !memory::vue_io_exacte(pa, va) {
+                return Err("feuille NVMe discordante");
+            }
+        }
+        Ok(Some(VuesVoisines {
+            sid,
+            index: reservation.index(),
+            base,
+            octets,
+            mapping,
+            feuilles: pages.len(),
+            tgp: tgp.bus,
+            offsets,
+            tiers,
+            alias,
+            suffixe,
+        }))
+    }
+}
 // Fin emprunt voisin.
 
 impl Domain {

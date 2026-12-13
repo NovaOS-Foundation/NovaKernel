@@ -191,13 +191,14 @@ struct Occupation {
     demandeur: Demandeur,
 }
 
-// Même arbitre pour les BAR admis et les demandes logicielles ultérieures.
 // Les bornes de Span sont inclusives. Les espaces mémoire et E/S sont disjoints.
+fn conflit(a: &Occupation, b: &Occupation) -> bool {
+    a.io == b.io && a.plage.intersects(b.plage)
+}
+
+// Même arbitre pour les BAR admis et les demandes logicielles ultérieures.
 fn inscrire(occupations: &mut Vec<Occupation>, nouvelle: Occupation) -> Result<(), Error> {
-    if occupations
-        .iter()
-        .any(|o| o.io == nouvelle.io && o.plage.intersects(nouvelle.plage))
-    {
+    if occupations.iter().any(|o| conflit(o, &nouvelle)) {
         return Err(Error::Bar);
     }
     occupations.try_reserve(1).map_err(|_| Error::Budget)?;
@@ -593,12 +594,19 @@ fn alias_nvme_unicite_et_conflit_hors_prefixe() {
     ));
 }
 
-/// Vérification descriptive des vues voisines du banc hôte. Aucun BAR
-/// supplémentaire n'entre dans l'admission Q35 et aucun titre n'est émis.
-#[cfg(all(test, target_os = "macos", feature = "nvme-registre-lab"))]
-#[allow(dead_code)] // Les témoins historiques de registre ne demandent aucune vue voisine.
+/// Vérification descriptive des vues voisines. Aucune inscription
+/// supplémentaire dans le registre Q35 et aucun titre émis.
+#[cfg(any(
+    all(test, target_os = "macos", feature = "nvme-registre-lab"),
+    feature = "nvme-vues-lab"
+))]
+#[cfg_attr(test, allow(dead_code))] // Témoins de registre sans vues voisines.
 pub(crate) mod vues {
-    use super::{Address, Demandeur, Error, Occupation, Registre, Span, Vec, inscrire};
+    use super::{Address, Demandeur, Occupation, Registre, Span};
+    #[cfg(all(test, target_os = "macos"))]
+    use super::{Error, Vec, inscrire};
+    #[cfg(feature = "nvme-vues-lab")]
+    use super::{ReservationNvme, conflit};
     use crate::memory::PAGE;
 
     /// Segment, RID, identifiant PCI, classe sur 24 bits comme pour check_bars.
@@ -626,9 +634,18 @@ pub(crate) mod vues {
         Affectation,
         Pages,
         ConflitVirtuel,
+        #[cfg(all(test, target_os = "macos"))]
         Memoire,
     }
 
+    #[derive(Clone, Copy)]
+    pub(crate) struct Plan<'a> {
+        pub(crate) base_cpu: usize,
+        pub(crate) offsets: &'a [usize],
+        pub(crate) pages: &'a [(usize, u64, usize)],
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) struct RegistreVues {
         largeur: u8,
         pci: Vec<Occupation>,
@@ -637,11 +654,13 @@ pub(crate) mod vues {
 
     /// La provenance vient de l'emprunt du registre et de l'entrée unique
     /// retrouvée dans ce registre, jamais de l'égalité de deux descriptions.
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) struct Reservation<'a> {
         registre: &'a RegistreVues,
         rang: usize,
     }
 
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) struct Demande<'a> {
         pub(crate) reservation: Reservation<'a>,
         pub(crate) attendu: Affectation,
@@ -669,54 +688,124 @@ pub(crate) mod vues {
         Ok(Span { base, last })
     }
 
+    fn bar(base: u64, octets: u64, bits: u8) -> Result<Span, Refus> {
+        if !octets.is_power_of_two() || base % octets != 0 {
+            return Err(Refus::Plage);
+        }
+        plage(base, octets, bits)
+    }
+
+    fn distinct(a: Demandeur, b: Demandeur) -> Result<(), Refus> {
+        if let (Demandeur::Fonction(f, i, id), Demandeur::Fonction(g, j, autre)) = (a, b) {
+            if f == g {
+                if id != autre {
+                    return Err(Refus::Identite);
+                }
+                if i == j {
+                    return Err(Refus::Indice);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn cible(classe: u32, index: usize, attendue: u32) -> Result<(), Refus> {
+        if classe != attendue {
+            return Err(Refus::Identite);
+        }
+        if index != 0 {
+            return Err(Refus::Indice);
+        }
+        Ok(())
+    }
+
+    impl Affectation {
+        /// Le profil exige l'identité PCI vers PA. Le contrôle de conflit
+        /// sur tout le BAR couvre alors les deux espaces, même hors alias.
+        fn decrire(&self, bits: u8, autres: &[Occupation]) -> Result<Occupation, Refus> {
+            let (_, _, id, classe) = self.fonction;
+            if matches!(id as u16, 0 | 0xffff) || classe > 0x00ff_ffff {
+                return Err(Refus::Identite);
+            }
+            // Six emplacements physiques d'un en-tête PCI terminal.
+            if self.index >= 6 {
+                return Err(Refus::Indice);
+            }
+            let demandeur = demandeur(self.fonction, self.index);
+            for o in autres {
+                distinct(demandeur, o.demandeur)?;
+            }
+            if self.bus != self.physique {
+                return Err(Refus::Translation);
+            }
+            let bus = bar(self.bus, self.octets, bits)?;
+            let parent = plage(self.parent.0, self.parent.1, bits)?;
+            if parent.base > bus.base || parent.last < bus.last {
+                return Err(Refus::Plage);
+            }
+            Ok(Occupation {
+                io: false,
+                plage: bus,
+                demandeur,
+            })
+        }
+    }
+
+    impl Plan<'_> {
+        fn verifier(&self, physique: u64, octets: u64) -> Result<(), Refus> {
+            // L'appelant détient la géométrie des pilotes et la base VA de
+            // chaque arène indépendamment des propositions de feuilles.
+            let page = usize::try_from(PAGE).map_err(|_| Refus::Pages)?;
+            if self.base_cpu == 0
+                || self.base_cpu % page != 0
+                || self.pages.is_empty()
+                || self.pages.len() != self.offsets.len()
+                || self.offsets.windows(2).any(|p| p[0] >= p[1])
+            {
+                return Err(Refus::Pages);
+            }
+            for (&attendu, &(offset, pa, va)) in self.offsets.iter().zip(self.pages) {
+                let delta = u64::try_from(offset).map_err(|_| Refus::Pages)?;
+                if offset != attendu
+                    || offset % page != 0
+                    || delta.checked_add(PAGE).is_none_or(|fin| fin > octets)
+                    || physique.checked_add(delta) != Some(pa)
+                    || self.base_cpu.checked_add(offset) != Some(va)
+                    || va.checked_add(page - 1).is_none()
+                {
+                    return Err(Refus::Pages);
+                }
+            }
+            Ok(())
+        }
+
+        fn separer(&self, stockage: &Self) -> Result<(), Refus> {
+            // Pages alignées de même taille et strictement ordonnées dans
+            // chaque liste. Seules les VA demandées sont à départager. Les
+            // trous dans la vue Ethernet ne constituent pas des mappings.
+            let mut autres = stockage.pages.iter().peekable();
+            for &(_, _, va) in self.pages {
+                while autres.peek().is_some_and(|p| p.2 < va) {
+                    autres.next();
+                }
+                if autres.peek().is_some_and(|p| p.2 == va) {
+                    return Err(Refus::ConflitVirtuel);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
     impl RegistreVues {
-        /// Conserver l'étendue entière, y compris les pages sans alias. Le
-        /// profil requiert explicitement que chaque PA coïncide avec l'adresse
-        /// de bus. Un seul arbitrage couvre alors ces deux espaces.
         pub(crate) fn verifier(affectations: &[Affectation], bits: u8) -> Result<Self, Refus> {
             if !(12..=64).contains(&bits) {
                 return Err(Refus::Plage);
             }
             let mut pci = Vec::new();
-            for (i, a) in affectations.iter().enumerate() {
-                let (segment, rid, id, classe) = a.fonction;
-                if matches!(id as u16, 0 | 0xffff) || classe > 0x00ff_ffff {
-                    return Err(Refus::Identite);
-                }
-                // Six emplacements physiques d'un en-tête PCI terminal.
-                if a.index >= 6 {
-                    return Err(Refus::Indice);
-                }
-                for b in &affectations[..i] {
-                    if (segment, rid) == (b.fonction.0, b.fonction.1) {
-                        if a.fonction != b.fonction {
-                            return Err(Refus::Identite);
-                        }
-                        if a.index == b.index {
-                            return Err(Refus::Indice);
-                        }
-                    }
-                }
-                if a.bus != a.physique {
-                    return Err(Refus::Translation);
-                }
-                if !a.octets.is_power_of_two() || a.bus % a.octets != 0 {
-                    return Err(Refus::Plage);
-                }
-                let bus = plage(a.bus, a.octets, bits)?;
-                let parent = plage(a.parent.0, a.parent.1, bits)?;
-                if parent.base > bus.base || parent.last < bus.last {
-                    return Err(Refus::Plage);
-                }
-                inscrire(
-                    &mut pci,
-                    Occupation {
-                        io: false,
-                        plage: bus,
-                        demandeur: demandeur(a.fonction, a.index),
-                    },
-                )
-                .map_err(|e| match e {
+            for a in affectations {
+                let occupation = a.decrire(bits, &pci)?;
+                inscrire(&mut pci, occupation).map_err(|e| match e {
                     Error::Budget => Refus::Memoire,
                     _ => Refus::ConflitPci,
                 })?;
@@ -750,68 +839,108 @@ pub(crate) mod vues {
             })
         }
 
-        fn confronter(&self, d: &Demande<'_>, classe: u32) -> Result<(), Refus> {
+        fn confronter<'a>(&self, d: Demande<'a>, classe: u32) -> Result<Plan<'a>, Refus> {
             if !core::ptr::eq(d.reservation.registre, self) {
                 return Err(Refus::Provenance);
             }
             let a = self.affectations[d.reservation.rang];
-            if a.fonction != d.attendu.fonction || a.fonction.3 != classe {
+            if a.fonction != d.attendu.fonction {
                 return Err(Refus::Identite);
             }
-            if a.index != 0 || d.attendu.index != a.index {
+            cible(a.fonction.3, a.index, classe)?;
+            if d.attendu.index != a.index {
                 return Err(Refus::Indice);
             }
             if a != d.attendu {
                 return Err(Refus::Affectation);
             }
-            // L'appelant détient la géométrie des pilotes et la base VA de
-            // chaque arène indépendamment des propositions de feuilles.
-            let page = usize::try_from(PAGE).map_err(|_| Refus::Pages)?;
-            if d.base_cpu == 0
-                || d.base_cpu % page != 0
-                || d.pages.is_empty()
-                || d.pages.len() != d.offsets.len()
-                || d.offsets.windows(2).any(|p| p[0] >= p[1])
-            {
-                return Err(Refus::Pages);
-            }
-            for (&attendu, &(offset, pa, va)) in d.offsets.iter().zip(d.pages) {
-                let delta = u64::try_from(offset).map_err(|_| Refus::Pages)?;
-                if offset != attendu
-                    || offset % page != 0
-                    || delta.checked_add(PAGE).is_none_or(|fin| fin > a.octets)
-                    || a.physique.checked_add(delta) != Some(pa)
-                    || d.base_cpu.checked_add(offset) != Some(va)
-                    || va.checked_add(page - 1).is_none()
-                {
-                    return Err(Refus::Pages);
-                }
-            }
-            Ok(())
+            let plan = Plan {
+                base_cpu: d.base_cpu,
+                offsets: d.offsets,
+                pages: d.pages,
+            };
+            plan.verifier(a.physique, a.octets)?;
+            Ok(plan)
         }
 
-        /// Les BAR tiers participent aux exclusions, jamais aux demandes.
-        /// Aucun rappel de feuille, aucune allocation à cette borne.
         pub(crate) fn separer(
             &self,
             reseau: Demande<'_>,
             stockage: Demande<'_>,
         ) -> Result<(), Refus> {
-            self.confronter(&reseau, 0x020000)?;
-            self.confronter(&stockage, 0x010802)?;
-            // Pages alignées de même taille et strictement ordonnées dans
-            // chaque liste. Seules les VA demandées sont à départager. Les
-            // trous dans la vue Ethernet ne constituent pas des mappings.
-            let mut autres = stockage.pages.iter().peekable();
-            for &(_, _, va) in reseau.pages {
-                while autres.peek().is_some_and(|p| p.2 < va) {
-                    autres.next();
+            let mac = self.confronter(reseau, 0x020000)?;
+            let nvme = self.confronter(stockage, 0x010802)?;
+            mac.separer(&nvme)
+        }
+    }
+
+    #[cfg(feature = "nvme-vues-lab")]
+    impl Registre {
+        /// Confronter les seuls plans proposés. Le registre de l'admission
+        /// reste intact. L'inventaire Q35 ne donne pas de fenêtre parente
+        /// pour le NVMe, ni de preuve de présence de la fonction Ethernet.
+        pub(crate) fn separer_vues(
+            &self,
+            reservation: &ReservationNvme<'_>,
+            bits: u8,
+            reseau: Affectation,
+            tiers: &[Affectation],
+            mac: Plan<'_>,
+            nvme: Plan<'_>,
+        ) -> Result<(), Refus> {
+            // Les références portent sur le couple stocké dans chaque
+            // registre. Deux baux de valeurs identiques restent distincts.
+            let courant = self.observer(reservation.bail()).ok_or(Refus::Provenance)?;
+            if !core::ptr::eq(courant.bail, reservation.bail) {
+                return Err(Refus::Provenance);
+            }
+            if courant.adresse() != reservation.adresse()
+                || courant.identite() != reservation.identite()
+            {
+                return Err(Refus::Identite);
+            }
+            cible(courant.identite().1, courant.index(), 0x010802)?;
+            if courant.index() != reservation.index() {
+                return Err(Refus::Indice);
+            }
+            if courant.plage() != reservation.plage() {
+                return Err(Refus::Affectation);
+            }
+            if !(12..=64).contains(&bits) {
+                return Err(Refus::Plage);
+            }
+            let (base, octets) = courant.plage();
+            bar(base, octets, bits)?;
+            cible(reseau.fonction.3, reseau.index, 0x020000)?;
+
+            // Les propositions sont comparées à toutes les occupations
+            // réelles puis entre elles, sans copie du registre ni allocation.
+            let propositions = core::iter::once(&reseau).chain(tiers);
+            for (i, a) in propositions.clone().enumerate() {
+                let occ = a.decrire(bits, &self.occupations)?;
+                if self.occupations.iter().any(|o| conflit(o, &occ)) {
+                    return Err(Refus::ConflitPci);
                 }
-                if autres.peek().is_some_and(|p| p.2 == va) {
-                    return Err(Refus::ConflitVirtuel);
+                for b in propositions.clone().take(i) {
+                    let autre = b.decrire(bits, &[])?;
+                    distinct(occ.demandeur, autre.demandeur)?;
+                    if conflit(&occ, &autre) {
+                        return Err(Refus::ConflitPci);
+                    }
                 }
             }
-            Ok(())
+
+            // Les deux pages Q35 sont les seules admises dans l'arène
+            // conservée dès la pose. Le domaine vérifie ses reçus de pose.
+            let page = usize::try_from(PAGE).map_err(|_| Refus::Pages)?;
+            if nvme.offsets != [0, page]
+                || self.base_cpu != Some(u64::try_from(nvme.base_cpu).map_err(|_| Refus::Pages)?)
+            {
+                return Err(Refus::Pages);
+            }
+            mac.verifier(reseau.physique, reseau.octets)?;
+            nvme.verifier(base, octets)?;
+            mac.separer(&nvme)
         }
     }
 }

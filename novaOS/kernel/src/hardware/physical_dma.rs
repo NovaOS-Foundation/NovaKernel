@@ -789,6 +789,21 @@ pub(crate) mod superviseur_nvme {
         }
     }
 }
+
+// Projet de vue du seul laboratoire de lecture. Le pilote reste l'unique
+// source des décalages. Aucune consultation du BAR ni de la table des pages.
+#[cfg(feature = "nvme-vues-lab")]
+pub(super) fn plan_tgp(id: u32, classe: u32, taille: u64) -> Option<[usize; 2]> {
+    use port_oem::lecture::{Mac, profil};
+    if classe > 0x00ff_ffff {
+        return None;
+    }
+    let mac = profil(id, classe << 8 | 0x20)?;
+    if mac != Mac::Tgp || usize::try_from(taille).ok()? < mac.minimum() {
+        return None;
+    }
+    mac.pages().try_into().ok()
+}
 // Fin superviseur NVMe.
 
 // Le banc Darwin extrait le bloc délimité ci-dessous dans sa projection

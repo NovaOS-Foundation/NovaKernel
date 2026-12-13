@@ -349,7 +349,12 @@ impl Actors {
     }
 }
 
-fn session(domain: &mut Domain, origine: &Origine, mode: u64) -> Result<(), &'static str> {
+fn session(
+    domain: &mut Domain,
+    origine: &Origine,
+    mode: u64,
+    #[cfg(feature = "nvme-vues-lab")] precedent: &mut Option<(u64, u64)>,
+) -> Result<(), &'static str> {
     let base = crate::memory::pinned_dma_frames()
         .checked_sub(domain.witness_pages() as u64)
         .ok_or("bilan initial des temoins")?;
@@ -363,7 +368,15 @@ fn session(domain: &mut Domain, origine: &Origine, mode: u64) -> Result<(), &'st
         app,
     };
     measure("nvme_session");
-    let result = exercise(&actors, domain, origine, mode, base);
+    let result = exercise(
+        &actors,
+        domain,
+        origine,
+        mode,
+        base,
+        #[cfg(feature = "nvme-vues-lab")]
+        precedent,
+    );
     if !actors.close() {
         return Err("collecte des processus non confirmee");
     }
@@ -498,6 +511,42 @@ impl EpreuveRegistre {
             "NVME registre {borne} pid={pid} epoque={epoque} sid={sid} index={index} base={base:#x} etendue={etendue} demandeur={} debut={debut:#x} octets={octets} conflit=true maintien=true",
             self.demandeur
         ));
+        #[cfg(feature = "nvme-vues-lab")]
+        self.verifier_vues(domaine, borne, sid, index)?;
+        Ok(())
+    }
+
+    // Un nouvel emprunt par borne. Le succès de la proposition TGP
+    // exige aussi les refus des deux collisions, sans pose Ethernet.
+    #[cfg(feature = "nvme-vues-lab")]
+    #[inline(never)]
+    fn verifier_vues(
+        &self,
+        domaine: &Domain,
+        borne: &str,
+        sid: u16,
+        index: usize,
+    ) -> Result<(), &'static str> {
+        let (pid, epoque) = (self.pid, self.epoque);
+        let v = domaine
+            .verifier_vues((pid, epoque))?
+            .ok_or("vues NVMe absentes sur le bail courant")?;
+        if (v.sid, v.index) != (sid, index) || (v.base, v.octets) != self.plage {
+            return Err("vues NVMe étrangères à la réservation");
+        }
+        hal::log(format_args!(
+            "VUES NVME {borne} pid={pid} epoque={epoque} sid={sid} index={index} base={:#x} etendue={} mapping={} feuilles={} tgp={:#x} tiers={:#x} plan=TGP-propose offsets={},{:#x} ethernet_feuilles=0 disjoint=ok alias={:?} suffixe={:?}",
+            v.base,
+            v.octets,
+            v.mapping,
+            v.feuilles,
+            v.tgp,
+            v.tiers,
+            v.offsets[0],
+            v.offsets[1],
+            v.alias,
+            v.suffixe
+        ));
         Ok(())
     }
 
@@ -512,6 +561,16 @@ impl EpreuveRegistre {
             "NVME registre fin pid={} epoque={} etat={etat} disponible=false demandeur={} debut={debut:#x} octets={octets} conflit=true",
             self.pid, self.epoque, self.demandeur
         ));
+        #[cfg(feature = "nvme-vues-lab")]
+        {
+            let (pid, epoque) = (self.pid, self.epoque);
+            if domaine.verifier_vues((pid, epoque))?.is_some() {
+                return Err("vues NVMe encore disponibles après fermeture");
+            }
+            hal::log(format_args!(
+                "VUES NVME fin pid={pid} epoque={epoque} etat={etat} disponible=false"
+            ));
+        }
         Ok(())
     }
 }
@@ -522,6 +581,7 @@ fn exercise(
     origine: &Origine,
     mode: u64,
     base: u64,
+    #[cfg(feature = "nvme-vues-lab")] precedent: &mut Option<(u64, u64)>,
 ) -> Result<(), &'static str> {
     let peers = &actors.peers;
     let pid = peers.pids[0].number;
@@ -576,6 +636,22 @@ fn exercise(
             plage,
         };
         test.verifier(domain, "prepare", plage.1)?;
+        #[cfg(feature = "nvme-vues-lab")]
+        if let Some((ancien, generation)) = *precedent {
+            if ancien == pid || generation >= epoque {
+                return Err("renouvellement du bail NVMe non confirmé");
+            }
+            // L'ancien couple puis chaque substitution isolée doivent
+            // être rejetés avant toute interrogation de feuille.
+            for bail in [(ancien, generation), (ancien, epoque), (pid, generation)] {
+                if domain.verifier_vues(bail)?.is_some() {
+                    return Err("ancienne vue NVMe réutilisable");
+                }
+            }
+            hal::log(format_args!(
+                "VUES NVME ancien pid={ancien} epoque={generation} nouveau_pid={pid} nouvelle_epoque={epoque} disponible=false ancien_pid_seul=false ancienne_epoque_seule=false"
+            ));
+        }
         test
     };
     let clore = |d: &mut Domain, suivi: Option<Suivi<'_>>, quarantaine| {
@@ -887,6 +963,12 @@ fn exercise(
     {
         return Err("comptabilite finale");
     }
+    // Après retrait confirmé, ne retenir que les coordonnées du bail
+    // précédent pour les refus de la session suivante.
+    #[cfg(feature = "nvme-vues-lab")]
+    {
+        *precedent = Some((pid, epoque));
+    }
     Ok(())
 }
 
@@ -935,6 +1017,12 @@ pub(crate) fn run(mode: u64, admission: Admission) -> bool {
         }
     };
     let service_pages = crate::memory::pinned_dma_frames();
+    #[cfg(feature = "nvme-vues-lab")]
+    let mut precedent = None;
+    #[cfg(feature = "nvme-vues-lab")]
+    let mut session = |domain: &mut Domain, origine: &Origine, mode| {
+        session(domain, origine, mode, &mut precedent)
+    };
     let result = (|| {
         if mode == profile::REUSE {
             domain

@@ -58,6 +58,8 @@ vtd-lab = ["materiel-lab"]
 nvme-lab = ["vtd-lab"]
 # Réservations logicielles de la seule admission Q35 en lecture.
 nvme-registre-lab = ["nvme-lab"]
+# Proposition descriptive TGP sans NIC, mêmes modes NVMe de lecture seule.
+nvme-vues-lab = ["nvme-registre-lab"]
 user-fpu = []
 thread-probe = ["user-fpu"]
 ethernet-bail-ram = ["thread-probe"]

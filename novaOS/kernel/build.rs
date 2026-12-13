@@ -15,7 +15,7 @@ fn main() {
         assert_eq!(env::var("TARGET").unwrap(), "x86_64-unknown-none", "Registre NVMe réservé à Q35");
         for (nom, _) in env::vars_os() {
             if let Some(f) = nom.to_str().and_then(|n| n.strip_prefix("CARGO_FEATURE_")) {
-                assert!(matches!(f, "NVME_REGISTRE_LAB" | "NVME_LAB" | "VTD_LAB" | "MATERIEL_LAB"),
+                assert!(matches!(f, "NVME_VUES_LAB" | "NVME_REGISTRE_LAB" | "NVME_LAB" | "VTD_LAB" | "MATERIEL_LAB"),
                         "Registre NVMe incompatible avec {}", f);
             }
         }
