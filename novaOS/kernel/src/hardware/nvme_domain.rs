@@ -35,6 +35,8 @@ fn write_command(command: u16) {
 /// (0x2000) et son PBA (0x3000) restent hors de cet alias.
 struct Bar {
     physical: u64,
+    extent: u64,
+    identity: (u16, u16, u32, u32),
     mapped: usize,
     command: u16,
 }
@@ -178,8 +180,8 @@ impl Admission {
     pub(crate) fn identity(&self) -> [u64; 4] {
         [
             u64::from(self.drhd.sid()),
-            u64::from(ID),
-            0x010802,
+            u64::from(self.bar.identity.2),
+            u64::from(self.bar.identity.3),
             self.bar.physical,
         ]
     }
@@ -210,11 +212,10 @@ pub(crate) fn discover() -> Option<Admission> {
     if !complete {
         return None;
     }
-    let (physical, old) = lab::qualify_nvme(&functions)
-        .map_err(|e| log(format_args!("NVME admission PCI refusee {e:?}")))
-        .ok()?;
+    let (mut bar, old) = Bar::admitted(&functions)?;
+    let physical = bar.physical;
     let drhd = vtd::q35_drhd(lab::Q35_LAB_SLOT)?;
-    if drhd.sid() != SID || !memory::firmware::unlisted_extent(physical, lab::NVME_SIZE) {
+    if drhd.sid() != SID || !memory::firmware::unlisted_extent(physical, bar.extent) {
         return None;
     }
     let ahci = functions
@@ -228,11 +229,6 @@ pub(crate) fn discover() -> Option<Admission> {
     {
         return None;
     }
-    let mut bar = Bar {
-        physical,
-        mapped: 0,
-        command: (old & !4) | 0x400,
-    };
     if !bar.snapshot(old) {
         return None;
     }
@@ -306,6 +302,108 @@ pub(crate) struct Domain {
     state: State,
     reuse: Option<reuse::Probe>,
 }
+
+// Debut emprunt voisin.
+impl Bar {
+    /// La géométrie vient du profil Q35 déjà qualifié. Ce traitement de
+    /// l'inventaire en mémoire n'effectue aucun nouveau cycle PCI.
+    fn admitted(functions: &[(pci::Address, pci::Function)]) -> Option<(Self, u16)> {
+        let (physical, old) = lab::qualify_nvme(functions)
+            .map_err(|e| log(format_args!("NVME admission PCI refusee {e:?}")))
+            .ok()?;
+        let (a, f) = functions.iter().find(|(a, _)| *a == lab::Q35_LAB_SLOT)?;
+        let (_, extent) = lab::profile_extent(*a, f, 0, f.bars[0]?).ok()?;
+        let rid = u16::from_be_bytes([a.bus, (a.device << 3) | a.function]);
+        let id = (u32::from(f.device) << 16) | u32::from(f.vendor);
+        let class = u32::from_be_bytes([0, f.class, f.subclass, f.interface]);
+        Some((
+            Self {
+                physical,
+                extent,
+                identity: (a.segment, rid, id, class),
+                mapped: 0,
+                command: (old & !4) | 0x400,
+            },
+            old,
+        ))
+    }
+}
+
+/// Vue sans mutation ni nouvelle observation matérielle. L'emprunt garde
+/// ensemble le domaine et le bail publié. Seul le banc hôte la consomme.
+/// Elle ne prouve ni titre par page, ni origine antérieure au démarrage.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct Emprunt<'a> {
+    domaine: &'a Domain,
+    moteur: super::vtd_lab::EmpruntNvme<'a>,
+    fenetre: (u64, u64),
+}
+
+impl Domain {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn emprunter_voisin(&self) -> Option<Emprunt<'_>> {
+        if !matches!(self.state, State::Prepared | State::Active) || self.bar.mapped != 2 {
+            return None;
+        }
+        let moteur = self.engine.emprunter_nvme(self.lease?)?;
+        let mem = self.memory.as_ref()?;
+        let bar = &self.bar;
+        let va = u64::try_from(mem.bar).ok()?;
+        let octets = u64::try_from(mem.len).ok()?;
+        let dernier = bar.physical.checked_add(bar.extent.checked_sub(1)?)?;
+        if moteur.sid != bar.identity.1
+            || !(12..=64).contains(&moteur.largeur)
+            || (moteur.largeur < 64 && dernier >= 1u64 << moteur.largeur)
+            || bar.physical == 0
+            || !bar.extent.is_power_of_two()
+            || bar.physical % bar.extent != 0
+            || mem.epoch != moteur.bail.epoch()
+            || mem.phase2_media != self.phase2_media
+            || mem.len != bar.mapped.checked_mul(PAGE)?
+            || va != Bar::va(0)
+            || va.checked_add(octets.checked_sub(1)?).is_none()
+            || octets > bar.extent
+        {
+            return None;
+        }
+        Some(Emprunt {
+            domaine: self,
+            moteur,
+            fenetre: (va, octets),
+        })
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl Emprunt<'_> {
+    pub(crate) fn bar_pci(&self) -> (u64, u64) {
+        (self.domaine.bar.physical, self.domaine.bar.extent)
+    }
+    /// Base virtuelle CPU et longueur en octets du seul préfixe mappé.
+    pub(crate) fn mapping(&self) -> (u64, u64) {
+        self.fenetre
+    }
+    pub(crate) fn identite(&self) -> (u16, u16, u32, u32) {
+        self.domaine.bar.identity
+    }
+    pub(crate) fn bail(&self) -> (u64, u64) {
+        (self.moteur.bail.owner(), self.moteur.bail.epoch())
+    }
+    pub(crate) fn actif(&self) -> bool {
+        matches!(self.domaine.state, State::Active)
+    }
+    pub(crate) fn unite(&self) -> (u64, u8) {
+        (self.moteur.unite, self.moteur.largeur)
+    }
+    pub(crate) fn did(&self) -> Option<u16> {
+        self.moteur.did
+    }
+    pub(crate) fn route(&self) -> Option<(u16, u8, u32)> {
+        self.moteur.route
+    }
+}
+// Fin emprunt voisin.
+
 impl Domain {
     pub(crate) fn new(mut admission: Admission) -> Result<Self> {
         if !admission.bar.fenced() {

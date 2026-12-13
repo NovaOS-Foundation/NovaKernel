@@ -167,6 +167,10 @@ pub(crate) struct Engine {
     record: usize,
     cache_line: usize,
     lease: Option<Lease>, // conserve aussi l'identité de la dernière incarnation retirée
+    #[cfg(feature = "nvme-lab")]
+    drhd_nvme: (u64, u16, u8), // base, SID et largeur hôte de la découverte
+    #[cfg(feature = "nvme-lab")]
+    publication_nvme: Option<(Lease, u16)>, // dernier DID relu, lié à son bail
     state: State,
     pages: [Option<Mapping>; SLOTS],
     tail: u16,
@@ -175,6 +179,57 @@ pub(crate) struct Engine {
     consumed_irqs: u64,
     records: usize,
 }
+
+// Debut emprunt NVMe.
+/// Vue descriptive du superviseur. Elle ne confirme ni l'état matériel
+/// actuel, ni une continuité, ni un droit d'accès supplémentaire.
+#[cfg(feature = "nvme-lab")]
+#[allow(dead_code)]
+pub(super) struct EmpruntNvme<'a> {
+    pub(super) bail: &'a Lease,
+    pub(super) unite: u64,
+    pub(super) sid: u16,
+    pub(super) largeur: u8,
+    pub(super) did: Option<u16>,
+    pub(super) route: Option<(u16, u8, u32)>,
+}
+
+#[cfg(feature = "nvme-lab")]
+impl Engine {
+    #[allow(dead_code)]
+    pub(super) fn emprunter_nvme(&self, attendu: Lease) -> Option<EmpruntNvme<'_>> {
+        // La dernière identité subsiste après retrait pour avancer l'époque.
+        // Exiger la publication de ce bail et l'absence de commande
+        // d'invalidation en attente dans le suivi logiciel.
+        let bail = self.lease.as_ref()?;
+        let (publie, did) = self.publication_nvme?;
+        let (unite, sid, largeur) = self.drhd_nvme;
+        if self.state != State::Published
+            || self.in_queue
+            || *bail != attendu
+            || *bail != publie
+            || bail.owner == 0
+            || format::next_epoch(bail.epoch.checked_sub(1)?) != Some(bail.epoch)
+            || did == 0
+            || unite == 0
+            || unite & (PAGE - 1) != 0
+            || largeur > 64
+            || (largeur < 64 && unite >= 1u64 << largeur)
+        {
+            return None;
+        }
+        Some(EmpruntNvme {
+            bail,
+            unite,
+            sid,
+            largeur,
+            did: Some(did),
+            // La MSI de faute du DRHD ne décrit aucune route du contrôleur.
+            route: None,
+        })
+    }
+}
+// Fin emprunt NVMe.
 
 fn free(frame: Frame) {
     // Sûreté : appelants limités à un cadre jamais publié ou un retrait entièrement acquitté.
@@ -292,6 +347,10 @@ impl Engine {
             cache_line,
             state: State::Empty,
             lease: None,
+            #[cfg(feature = "nvme-lab")]
+            drhd_nvme: (drhd.base(), drhd.sid(), drhd.host_bits()),
+            #[cfg(feature = "nvme-lab")]
+            publication_nvme: None,
             pages: [None; SLOTS],
             tail: 0,
             cookie: 0,
@@ -361,9 +420,20 @@ impl Engine {
             && self.regs.r64(0x20) == self.service[0].pa
             && self.regs.r64(0x90) == self.service[6].pa
     }
+    fn lire_did(&self) -> Option<u16> {
+        // Même ordre et même court-circuit que le contrôle du contexte.
+        // Conserver le DID du mot effectivement relu après validation entière.
+        if self.service[1].mem.r64(CTX) != self.service[2].pa | 1 {
+            return None;
+        }
+        let haut = self.service[1].mem.r64(CTX + 8);
+        if haut != (u64::from(DID) << 8) | 2 {
+            return None;
+        }
+        u16::try_from(haut >> 8).ok()
+    }
     fn context(&self) -> bool {
-        self.service[1].mem.r64(CTX) == self.service[2].pa | 1
-            && self.service[1].mem.r64(CTX + 8) == (u64::from(DID) << 8) | 2
+        self.lire_did().is_some()
     }
     pub(crate) fn parked(&self) -> bool {
         self.running()
@@ -722,8 +792,13 @@ impl Engine {
         self.service[1].mem.w64(CTX, self.service[2].pa | 1);
         self.submit_invalidation(Invalidation::Global)?;
         self.confirm()?;
-        if !self.context() || !self.running() || self.fault_pending() {
+        let did = self.lire_did();
+        if did.is_none() || !self.running() || self.fault_pending() {
             return Err(Error::Quarantine);
+        }
+        #[cfg(feature = "nvme-lab")]
+        {
+            self.publication_nvme = did.map(|id| (lease, id));
         }
         self.state = State::Published;
         Ok(())

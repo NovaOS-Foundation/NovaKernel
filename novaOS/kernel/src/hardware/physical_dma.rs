@@ -744,6 +744,100 @@ mod controle_froid {
                 fn observer(&self) -> Option<Detention<'_>>;
             }
 
+            // Les deux sources de la projection suivent la même règle de
+            // complétude. L'époque du bail local n'est pas, à elle seule,
+            // l'attribution des pages de la fonction.
+            pub(crate) struct Attribution<'a> {
+                pub adresse: Adresse,
+                pub unite: (u64, u8),
+                pub bail: (u64, u64),
+                pub did: Option<u16>,
+                pub bar: novaos_vtd_multi::Plage,
+                // Longueur du préfixe depuis la base PCI, jamais une VA.
+                pub mapping: novaos_vtd_multi::Plage,
+                pub route: Option<(u16, u8, u32)>,
+                pub titres:
+                    Option<&'a [novaos_vtd_multi::remise_plateforme::partage::voisin::TitreBar]>,
+                pub origine: Option<([u8; 32], [u8; 32])>,
+            }
+
+            impl<'a> Attribution<'a> {
+                // Il reste à comparer tous ces champs et la couverture au
+                // périmètre indépendant dans Detention::confronter.
+                pub(crate) fn reference(self) -> Option<Detention<'a>> {
+                    let (proprietaire, generation) = self.bail;
+                    let (unite, largeur) = self.unite;
+                    let did = self.did?;
+                    let (index, vecteur, destination) = self.route?;
+                    let titres = self.titres.filter(|t| !t.is_empty())?;
+                    let (boot, producteur) = self.origine?;
+                    Some(Detention {
+                        ressources: Ressources {
+                            adresse: self.adresse,
+                            unite,
+                            did,
+                            bar: self.bar,
+                            index,
+                            vecteur,
+                            destination,
+                            generation,
+                        },
+                        proprietaire,
+                        largeur,
+                        titres,
+                        producteur,
+                        boot,
+                        mapping: self.mapping,
+                    })
+                }
+            }
+
+            // Seule la projection privée compile les deux parcours ensemble.
+            // Le contexte du moteur est celui de son propre dernier publish.
+            // Aucune appartenance à UNITES n'en est déduite.
+            #[cfg(feature = "nvme-lab")]
+            impl<'a> Attribution<'a> {
+                fn du_domaine(d: &'a crate::hardware::nvme_domain::Domain) -> Option<Self> {
+                    let vue = d.emprunter_voisin()?;
+                    let (segment, rid, _, classe) = vue.identite();
+                    if classe != 0x010802 {
+                        return None;
+                    }
+                    let (debut, octets) = vue.bar_pci();
+                    Some(Self {
+                        adresse: Adresse { segment, rid },
+                        unite: vue.unite(),
+                        bail: vue.bail(),
+                        did: vue.did(),
+                        bar: novaos_vtd_multi::Plage { debut, octets },
+                        mapping: novaos_vtd_multi::Plage {
+                            debut,
+                            octets: vue.mapping().1,
+                        },
+                        route: vue.route(),
+                        // Ni délégation page par page ni source de la période
+                        // dans le moteur. Aucun appoint du registre réseau.
+                        titres: None,
+                        origine: None,
+                    })
+                }
+
+                // Le diagnostic ne restitue aucun moyen de compléter la vue.
+                pub(crate) fn manques(
+                    d: &'a crate::hardware::nvme_domain::Domain,
+                ) -> Option<(bool, bool, bool)> {
+                    let v = Self::du_domaine(d)?;
+                    Some((v.titres.is_none(), v.route.is_none(), v.origine.is_none()))
+                }
+            }
+
+            #[cfg(feature = "nvme-lab")]
+            impl Superviseur for crate::hardware::nvme_domain::Domain {
+                fn observer(&self) -> Option<Detention<'_>> {
+                    Attribution::du_domaine(self)?.reference()
+                }
+            }
+
             // Une lecture ponctuelle de l'identité du voisin ne prouve rien
             // sur le maintien de ses ressources. L'observateur du stockage
             // répond sur tout [0, maintenant), y compris les incidents passés.
