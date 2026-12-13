@@ -977,7 +977,7 @@ fn tracer_voisin(
         return;
     };
     let vue = constat.vue();
-    let decision = constat.completude();
+    let ((sans_titres, sans_affectation, sans_origine, sans_route), decision) = constat.examiner();
     let reference = decision.is_ok();
     let Err(motif) = decision else {
         hal::log(format_args!("NVME voisin {borne} reference={reference}"));
@@ -999,7 +999,11 @@ fn tracer_voisin(
     let (unite, largeur) = vue.unite();
     // L'étendue PCI et le préfixe CPU ne prouvent aucun titre. Le
     // masquage et la scrutation ne fournissent pas de route d'IRQ.
-    let (sans_titres, sans_affectation, sans_origine, sans_route) = constat.manques();
+    let locale = matches!(vue.titres(), Ok(Some(_)));
+    hal::log(format_args!(
+        "ATTRIBUTION {borne} pid={pid} epoque={epoque} sid={sid} did={did} octets={etendue} locale={locale} titres={} motif={motif:?}",
+        !sans_titres
+    ));
     hal::log(format_args!(
         "NVME voisin {borne} pid={pid} epoque={epoque} segment={segment} sid={sid} id={id:08x} classe={classe:06x} bar={bar:#x} etendue={etendue} mapping={mapping} unite={unite:#x} largeur={largeur} did={did} titres={} affectation={} origine={} route={} motif={motif:?} reference={reference}",
         !sans_titres, !sans_affectation, !sans_origine, !sans_route
@@ -1018,6 +1022,9 @@ fn fin_suivi(
             return Err("emprunt terminal discordant");
         }
         let etat = if quarantaine { "quarantaine" } else { "retire" };
+        hal::log(format_args!(
+            "ATTRIBUTION fin pid={pid} epoque={epoque} etat={etat} emprunt=ferme"
+        ));
         hal::log(format_args!(
             "NVME emprunt fin pid={pid} epoque={epoque} etat={etat} disponible=false"
         ));

@@ -203,6 +203,8 @@ impl DataPage {
 }
 
 pub(crate) struct Admission {
+    // Une sortie anticipée de discover ou new n'autorise aucune réattribution.
+    stockage: ManuallyDrop<Stockage>,
     source: Option<bool>,
     phase2_media: bool,
     retirement: Invalidation,
@@ -289,6 +291,18 @@ pub(crate) fn discover() -> Option<Admission> {
     if !bar.snapshot(old) {
         return None;
     }
+    // La fonction et le BAR ont traversé le profil PCI, les exclusions
+    // et la relecture. Le gestionnaire local retient l'étendue entière
+    // avant tout alias NVMe. Il ne reçoit aucun titre du firmware.
+    let stockage = ManuallyDrop::new(Stockage::reserver(
+        attribution_pci::Source::prendre().ok()?,
+        &bar,
+        (drhd.base(), drhd.host_bits()),
+    )?);
+    log(format_args!(
+        "ATTRIBUTION admission sid={} index=0 octets={} titulaire=absent",
+        bar.identity.1, bar.extent
+    ));
     // Si le BAR ou le domaine est incertain, aucune autre adoption dans ce boot.
     #[cfg(not(feature = "nvme-registre-lab"))]
     let pose = bar.map();
@@ -316,6 +330,7 @@ pub(crate) fn discover() -> Option<Admission> {
     retrait(&mut bar, false).ok()?;
     let scenario = crate::boot::scenario();
     Some(Admission {
+        stockage,
         bar,
         drhd,
         #[cfg(feature = "nvme-registre-lab")]
@@ -358,6 +373,7 @@ impl Unstarted<'_> {
     }
 }
 pub(crate) struct Domain {
+    stockage: Option<Stockage>,
     source: Option<bool>,
     phase2_media: bool,
     retirement: Invalidation,
@@ -373,6 +389,59 @@ pub(crate) struct Domain {
 }
 
 // Debut emprunt voisin.
+use super::attribution_pci;
+
+// Le même propriétaire logiciel suit la plage pendant l'admission,
+// entre deux baux et après la dernière dépose. Ni l'identité de domaine
+// ni le propriétaire ne sont disponibles au moment de la réservation.
+struct Stockage {
+    source: attribution_pci::Source,
+    jeton: attribution_pci::Jeton,
+    unite: (u64, u8),
+}
+
+impl Stockage {
+    fn reserver(mut source: attribution_pci::Source, bar: &Bar, unite: (u64, u8)) -> Option<Self> {
+        // BAR0 physique est imposé par l'admission NVMe, sans index PI déduit.
+        let jeton = source
+            .reserver(bar.identity, 0, (bar.physical, bar.extent), unite)
+            .ok()?;
+        Some(Self {
+            source,
+            jeton,
+            unite,
+        })
+    }
+
+    fn disponible(&self, bar: &Bar, unite: (u64, u8)) -> bool {
+        self.unite == unite
+            && self.source.reservee(
+                &self.jeton,
+                bar.identity,
+                0,
+                (bar.physical, bar.extent),
+                unite,
+            )
+    }
+
+    fn lier(&mut self, bar: &Bar, vue: &super::vtd_lab::EmpruntNvme<'_>) -> bool {
+        self.disponible(bar, (vue.unite, vue.largeur))
+            && bar.identity.1 == vue.sid
+            && self
+                .source
+                .lier(&self.jeton, (vue.bail.owner(), vue.bail.epoch()), vue.did)
+                .is_ok()
+    }
+
+    fn retirer(&mut self, bar: &Bar, bail: (u64, u64)) -> bool {
+        self.source.retirer_confirme(&self.jeton, bail).is_ok() && self.disponible(bar, self.unite)
+    }
+
+    fn conserver(&mut self) {
+        self.source.conserver(&self.jeton);
+    }
+}
+
 #[cfg(feature = "nvme-registre-lab")]
 pub(crate) use super::pci_inventory::Error as ErreurRegistre;
 
@@ -745,6 +814,18 @@ impl Domain {
     /// Après préparation réussie, confronter le résultat de la fermeture
     /// au dernier bail. L'absence de vue seule ne prouve aucun drainage.
     pub(crate) fn fin_emprunt(&self, quarantaine: bool, bail: (u64, u64), did: u16) -> bool {
+        if let Some(local) = self.stockage.as_ref() {
+            let attendu = if quarantaine {
+                attribution_pci::Refus::Conservee
+            } else {
+                attribution_pci::Refus::SansBail
+            };
+            if local.source.emprunter(&local.jeton).err() != Some(attendu)
+                || local.disponible(&self.bar, local.unite) == quarantaine
+            {
+                return false;
+            }
+        }
         if self.emprunter_voisin().is_some() || !self.engine.fin_emprunt(quarantaine, bail, did) {
             return false;
         }
@@ -793,6 +874,18 @@ impl Domain {
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl Emprunt<'_> {
+    /// L'emprunt expire avant toute transition du moteur. L'absence du
+    /// gestionnaire dans les anciens témoins reste distincte d'un refus.
+    pub(crate) fn titres(
+        &self,
+    ) -> core::result::Result<Option<attribution_pci::Emprunt<'_>>, attribution_pci::Refus> {
+        self.domaine
+            .stockage
+            .as_ref()
+            .map(|s| s.source.emprunter(&s.jeton))
+            .transpose()
+    }
+
     /// Le PID vient du groupe de processus. Les adresses de Memory sont
     /// deux copies du même résultat de prepare, sans nouvelle lecture DMA.
     pub(crate) fn concorde(&self, origine: &Origine, pid: u64, ressources: &Memory) -> bool {
@@ -999,7 +1092,11 @@ impl Domain {
 
 impl Domain {
     pub(crate) fn new(mut admission: Admission) -> Result<Self> {
-        if !admission.bar.fenced() {
+        if !admission.stockage.disponible(
+            &admission.bar,
+            (admission.drhd.base(), admission.drhd.host_bits()),
+        ) || !admission.bar.fenced()
+        {
             return Err(Error::Denied);
         }
         #[cfg(not(feature = "nvme-registre-lab"))]
@@ -1032,6 +1129,7 @@ impl Domain {
             }
         };
         Ok(Self {
+            stockage: Some(ManuallyDrop::into_inner(admission.stockage)),
             data_page: admission.data_page,
             source: admission.source,
             phase2_media: admission.phase2_media,
@@ -1116,7 +1214,14 @@ impl Domain {
     }
 
     pub(crate) fn prepare(&mut self, owner: u64) -> Result<Memory> {
-        if !matches!(self.state, State::Parked) || !self.bar.fenced() || !self.bar.virgin() {
+        if !matches!(self.state, State::Parked)
+            || !self
+                .stockage
+                .as_ref()
+                .is_some_and(|s| s.disponible(&self.bar, s.unite))
+            || !self.bar.fenced()
+            || !self.bar.virgin()
+        {
             return Err(Error::Denied);
         }
         let lease = self.engine.attach(owner)?;
@@ -1142,6 +1247,17 @@ impl Domain {
         }
         self.engine.publish(lease)?;
         if !self.engine.exact_nvme(lease, self.layout()) {
+            return Err(Error::Quarantine);
+        }
+        // Seule la publication relue par le moteur donne le DID du bail.
+        // Les erreurs restent en quarantaine, sans présenter de vue préparée.
+        let vue = self.engine.emprunter_nvme(lease).ok_or(Error::Quarantine)?;
+        if lease.owner() != owner
+            || !self
+                .stockage
+                .as_mut()
+                .is_some_and(|s| s.lier(&self.bar, &vue))
+        {
             return Err(Error::Quarantine);
         }
         let mut cpu = [0; 6];
@@ -1181,6 +1297,27 @@ impl Domain {
         }
         Ok(memory)
     }
+    // Les deux chemins de fin appellent ceci après confirmation du
+    // moteur et retrait de la liaison de laboratoire éventuelle. Aucun
+    // retrait de l'attribution depuis une simple absence de vue.
+    fn fin_stockage(&mut self, lease: Lease) -> Result<()> {
+        let bail = (lease.owner(), lease.epoch());
+        if self.lease != Some(lease)
+            || !matches!(self.state, State::Quarantine)
+            || !self
+                .stockage
+                .as_mut()
+                .is_some_and(|s| s.retirer(&self.bar, bail))
+        {
+            return Err(Error::Quarantine);
+        }
+        log(format_args!(
+            "ATTRIBUTION retrait pid={} epoque={} reservation=maintenue",
+            bail.0, bail.1
+        ));
+        Ok(())
+    }
+
     pub(crate) fn cancel_prepared(&mut self) -> Result<()> {
         let _guard = Guard::new();
         if !matches!(self.state, State::Prepared) {
@@ -1211,6 +1348,7 @@ impl Domain {
         if !self.retirer_registre(lease) {
             return Err(Error::Quarantine);
         }
+        self.fin_stockage(lease)?;
         self.lease = None;
         self.memory = None;
         self.state = State::Parked;
@@ -1310,6 +1448,7 @@ impl Domain {
         if !self.retirer_registre(lease) {
             return Err(Error::Quarantine);
         }
+        self.fin_stockage(lease)?;
         self.lease = None;
         self.memory = None;
         self.state = State::Parked;
@@ -1328,6 +1467,9 @@ impl Domain {
     pub(crate) fn quarantine(&mut self) {
         if matches!(self.state, State::Finished) {
             return;
+        }
+        if let Some(stockage) = self.stockage.as_mut() {
+            stockage.conserver();
         }
         if let Some(lease) = self.lease {
             let _ = self.engine.close(lease);
@@ -1418,6 +1560,15 @@ impl Domain {
             PhaseAlias::Domaine,
             false,
         )?;
+        // La fin des deux alias ne restitue pas l'affectation PCI du
+        // contrôleur. Le remappeur possède encore ses cadres de service.
+        if !self
+            .stockage
+            .as_ref()
+            .is_some_and(|s| s.disponible(&self.bar, s.unite))
+        {
+            return Err(Error::Quarantine);
+        }
         self.state = State::Finished;
         Ok(())
     }
@@ -1427,11 +1578,12 @@ impl Domain {
 /// bail. Une sortie du banc conserve le propriétaire des tables et de tous
 /// les cadres de quarantaine. CLAIMED ne permet qu'un seul Engine par machine.
 #[cfg(not(feature = "nvme-registre-lab"))]
-type Retenus = (Engine, Option<reuse::Probe>);
+type Retenus = (Engine, Option<reuse::Probe>, Option<Stockage>);
 #[cfg(feature = "nvme-registre-lab")]
 type Retenus = (
     Engine,
     Option<reuse::Probe>,
+    Option<Stockage>,
     Option<lab::Registre>,
     Option<lab::CleAdmission>,
     EtatAlias,
@@ -1458,12 +1610,16 @@ impl Drop for Domain {
                 self.bar.alias = EtatAlias::Retenu;
             }
         }
+        if let Some(stockage) = self.stockage.as_mut() {
+            stockage.conserver();
+        }
         let mut retained = RETAINED.lock();
         debug_assert!(retained.is_none());
         // Sûreté : unique déplacement dans Drop, aucun Drop implicite d'Engine.
         *retained = Some((
             unsafe { ManuallyDrop::take(&mut self.engine) },
             self.reuse.take(),
+            self.stockage.take(),
             #[cfg(feature = "nvme-registre-lab")]
             self.registre.take(),
             #[cfg(feature = "nvme-registre-lab")]

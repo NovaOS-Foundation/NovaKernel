@@ -539,7 +539,7 @@ pub mod partage {
         /// Emprunt de titres MMIO sous la garde du stockage. Un titre peut
         /// couvrir plusieurs pages contiguës du même détenteur. Les plages
         /// sont en coordonnées PCI, sans translation CPU dans ce profil.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", all(target_os = "none", target_arch = "x86_64")))]
         #[derive(Clone, Copy)]
         pub struct TitreBar {
             pub adresse: Adresse,
@@ -551,7 +551,7 @@ pub mod partage {
 
         /// Constat sur les seuls titres fournis par le stockage. La route,
         /// le mapping CPU et la continuité restent à vérifier séparément.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", all(target_os = "none", target_arch = "x86_64")))]
         #[derive(Debug, Clone, Copy, Eq, PartialEq)]
         pub enum CouvertureBar {
             Absente,
@@ -562,7 +562,7 @@ pub mod partage {
         /// Le BAR vient de l'affectation PCI. La source indépendante des
         /// titres fournit ses plages ordonnées, sans limite de taille fixe.
         /// Une liste vide ne couvre aucune page, même si le BAR est mappé.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", all(target_os = "none", target_arch = "x86_64")))]
         pub fn couverture_bar(
             adresse: Adresse,
             did: u16,
