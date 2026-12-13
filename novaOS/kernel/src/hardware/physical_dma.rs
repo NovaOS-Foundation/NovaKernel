@@ -796,6 +796,8 @@ mod controle_froid {
                 Affectation,
                 Route,
                 #[cfg(emprunt_nvme)]
+                PasseEtrangere,
+                #[cfg(emprunt_nvme)]
                 Parcours,
                 #[cfg(emprunt_nvme)]
                 Incertitude,
@@ -824,7 +826,7 @@ mod controle_froid {
                     ponts: &[(u16, u8, u8)],
                     mut lire: impl FnMut((u16, u8, u8)) -> Result<Option<natives::Vue>, &'static str>,
                 ) -> Result<Detention<'a>, MotifAttribution> {
-                    use self::MotifAttribution::{Incertitude, Parcours, Projection};
+                    use self::MotifAttribution::{Incertitude, Parcours};
                     let mut visite = false;
                     let mut opaque = false;
                     let bilan =
@@ -845,15 +847,56 @@ mod controle_froid {
                     if !visite {
                         return Err(Parcours);
                     }
+                    if opaque {
+                        return Err(Incertitude);
+                    }
+                    Self::examiner_bilan(stockage, periode, &bilan, &releve, ponts)
+                }
+
+                // La clé lie le relevé et son bilan au rappel en cours de
+                // recenser_nvme. Elle ne prouve pas l'époque du stockage.
+                // Seule la détention déjà acquise peut ressortir, après
+                // confrontation sans relire le bus ni réutiliser les traces.
+                #[cfg(emprunt_nvme)]
+                pub(crate) fn examiner_passe(
+                    stockage: Option<(Self, (u32, u32))>,
+                    periode: Option<PeriodeBar>,
+                    cle: super::mmio::ClePasse<'_>,
+                    passe: super::mmio::PasseNvme<'_>,
+                ) -> Result<Detention<'a>, MotifAttribution> {
+                    if !passe.correspond(&cle) {
+                        return Err(MotifAttribution::PasseEtrangere);
+                    }
+                    Self::examiner_bilan(
+                        stockage,
+                        periode,
+                        passe.bilan(),
+                        passe.releve(),
+                        passe.ponts(),
+                    )
+                }
+
+                #[cfg(emprunt_nvme)]
+                fn examiner_bilan(
+                    stockage: Option<(Self, (u32, u32))>,
+                    periode: Option<PeriodeBar>,
+                    bilan: &natives::Bilan,
+                    releve: &natives::ReleveNvme<'_>,
+                    ponts: &[natives::Adresse],
+                ) -> Result<Detention<'a>, MotifAttribution> {
+                    use self::MotifAttribution::{Incertitude, Parcours, Projection};
+                    if bilan.fonctions != releve.fonctions().len() {
+                        return Err(Parcours);
+                    }
                     // Bilan::retour signale une chaîne de capacités non
                     // monotone. L'énumérateur refuse lui-même les cycles.
-                    if opaque || bilan.incertitudes != 0 {
+                    if bilan.incertitudes != 0 || releve.vue().opaque.is_some() {
                         return Err(Incertitude);
                     }
 
                     let detail = core::cell::Cell::new(None);
                     let p =
-                        natives::projeter_nvme(&releve, ponts, &detail).map_err(|_| Projection)?;
+                        natives::projeter_nvme(releve, ponts, &detail).map_err(|_| Projection)?;
                     let (actuel, identite) = stockage.ok_or(MotifAttribution::SansAffectation)?;
                     let f = p.fonction();
                     let adresse = |(segment, bus, devfn)| Adresse {
