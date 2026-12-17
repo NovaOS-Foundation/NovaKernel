@@ -336,6 +336,10 @@ fn main() {
             rust.args(["--cfg", "novaauth_sessions_lab"]);
             println!("cargo::rerun-if-env-changed=NOVA_VFS_OBJECTS");
         }
+        // Veilleur des profils 22 et 23 du banc NovaAuth R2.
+        if name == "system_service" && env::var_os("CARGO_FEATURE_NOVAAUTH_SESSIONS_LAB").is_some() {
+            rust.args(["--cfg", "novaauth_sessions_lab"]);
+        }
         if name == "journal_service" && env::var_os("CARGO_FEATURE_JOURNAL_PANNES_LAB").is_some() {
             rust.args(["--cfg", "journal_pannes"]);
         }
@@ -590,6 +594,12 @@ fn main() {
         cli.args(["build", "--features", "nsh-hid-6e"]);
     } else {
         cli.arg("build");
+    }
+    // Banc NovaAuth R2 : nsh reçoit l'administration de Bob, les redirections
+    // et les flux catalogués. La construction ordinaire n'active rien.
+    if env::var_os("CARGO_FEATURE_NOVAAUTH_SESSIONS_LAB").is_some() {
+        println!("cargo::rerun-if-changed=../user/novaauth/service/administration_bob_shell.rs");
+        cli.args(["--features", "novaauth-sessions-lab"]);
     }
     let result = cli.args(["--release", "--locked", "--target", &target])
         .current_dir(&components)
