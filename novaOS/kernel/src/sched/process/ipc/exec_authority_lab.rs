@@ -44,6 +44,17 @@ pub(super) fn cancel(t:&mut Ticket) {
 pub(super) fn start(t:&mut Ticket)->Res<()> {
     if let Some(r)=t.remote.as_mut() {r.gate.start().map_err(code)?;}Ok(())
 }
+pub(super) fn child_scope(ticket: &Ticket) -> Res<[u8;16]> {
+    if ticket.scope == [0; 3] { return Ok([0; 16]); }
+    let remote = ticket.remote.as_ref().ok_or(REVOKED)?;
+    let op = remote.gate.operation();
+    if remote.gate.phase() != Phase::Creating || op == [0;16] ||
+        ticket.flow.0 != 1 || ticket.administrative.is_some() {
+        return Err(REVOKED);
+    }
+    Ok(op)
+}
+
 pub(super) fn created(s:&mut Core,owner:Pid,child:Pid)->Res<()> {
     let identity=full(s,child)?;
     if let Some(r)=s.processes.get_mut(owner).exec[0].remote.as_mut() {r.gate.created(identity).map_err(code)?;}
@@ -126,10 +137,50 @@ fn metadata(s:&Core,owner:Pid,index:usize)->Res<u64> {
     let op=r.gate.operation();for i in 0..2 {words[26+i]=u64::from_le_bytes(op[8*i..8*i+8].try_into().unwrap());}
     words.get(index).copied().ok_or(BAD_ARGUMENT)
 }
+const CHILD_READ:u64=0x4e58434852440000;
+
+fn child_metadata(s:&Core, registry:Pid, number:u64, index:usize)->Res<u64> {
+    let child=s.processes.slots.iter().flatten().find(|process|
+        process.pid.number==number && process.outcome.is_none() && process.space.is_some()).ok_or(REVOKED)?;
+    let (owner, session)=child.session_origin.ok_or(REVOKED)?;
+    if !super::session_relay::bound_file_child(s,owner,child.pid,session) {
+        return Err(REVOKED);
+    }
+    let parent=current(s,owner)?;
+    let ticket=parent.exec.first().ok_or(REVOKED)?;
+    let remote=ticket.remote.as_ref().ok_or(REVOKED)?;
+    if ticket.revoked || !matches!(ticket.state,State::Published(found) if found==child.pid)
+        || ticket.owner!=parent.instance || ticket.binding.session!=session || ticket.scope==[0;3]
+        || remote.registry!=registry || current(s,registry)?.instance!=remote.registry_instance
+        || !matches!(remote.gate.phase(),Phase::Created|Phase::Settled)
+    {
+        return Err(REVOKED);
+    }
+    let op=remote.gate.operation();
+    if op==[0;16]{return Err(REVOKED);}
+    let mut words=[0u64;16];
+    words[..3].copy_from_slice(&ticket.scope);
+    for (at,field) in [(3,op.as_slice()),(5,ticket.binding.holder.as_slice()),
+        (7,session.as_slice()),(11,full(s,owner)?.as_slice())] {
+        for (out,bytes) in words[at..].iter_mut().zip(field.chunks_exact(8)) {
+            *out=u64::from_le_bytes(bytes.try_into().unwrap());
+        }
+    }
+    words[15]=ticket.authentication_epoch;
+    words.get(index).copied().ok_or(BAD_ARGUMENT)
+}
+
 pub(in crate::sched::process::ipc) fn intercept(s:&mut Core,p:Pid,id:u64,args:[u64;3])->Option<Res<u64>> {
     let manager=s.processes.manager?;
     let process=s.processes.get(p);
     if process.service_id!=22 || process.service_owner!=Some(manager.manager) || process.outcome.is_some() {return None;}
+    if id==IPC_NOTIFY && args[1]&!255==CHILD_READ {
+        return Some((|| {
+            let node=s.ipc.lookup(p,args[0],SEND)?;
+            if s.ipc.ends.get(node.endpoint.slot()).owner!=p.number {return Err(DENIED);}
+            child_metadata(s,p,args[2],(args[1]&255) as usize)
+        })());
+    }
     if id==IPC_NOTIFY && args[1]==ALL {
         return Some((||{
             let node=s.ipc.lookup(p,args[0],SEND)?;
@@ -137,6 +188,14 @@ pub(in crate::sched::process::ipc) fn intercept(s:&mut Core,p:Pid,id:u64,args:[u
             Ok(s.processes.slots.iter().flatten().filter_map(|v|v.exec.first().and_then(|t|
                 t.remote.as_ref().filter(|r|r.registry==p && current(s,p).is_ok_and(|v|v.instance==r.registry_instance)
                     && r.leaf>args[2] && r.gate.phase()!=Phase::Settled).map(|r|r.leaf))).min().unwrap_or(0))
+        })());
+    }
+    if id==IPC_NOTIFY && args[1]==0x4e584348494c4446 {
+        return Some((|| {
+            if args[2]!=0 { return Err(BAD_ARGUMENT); }
+            let node=s.ipc.lookup(p,args[0],SEND)?;
+            if s.ipc.ends.get(node.endpoint.slot()).owner!=p.number {return Err(DENIED);}
+            Ok(u64::from(super::session_relay::has_file_child(s)))
         })());
     }
     if id==IPC_NOTIFY && args[1]==LIST {
@@ -171,6 +230,24 @@ pub(in crate::sched::process::ipc) fn intercept(s:&mut Core,p:Pid,id:u64,args:[u
         let op:[u8;16]=data[16..32].try_into().unwrap();
         let value=u64::from_le_bytes(data[32..40].try_into().unwrap());
         let child:[u8;32]=data[40..72].try_into().unwrap();
+        if data[8]==5 {
+            let t=s.processes.get_mut(owner).exec.first_mut().ok_or(REVOKED)?;
+            let r=t.remote.as_mut().ok_or(REVOKED)?;
+            if t.scope==[0;3] || op==[0;16] || op!=r.gate.operation() || value!=0 || child!=[0;32] {
+                return Err(DENIED);
+            }
+            if r.waiting || r.gate.phase()!=Phase::Dormant {
+                if matches!(r.gate.phase(),Phase::Requested|Phase::Admitted) {
+                    r.gate.cancel_before_creation().map_err(code)?;
+                }
+                return Err(WOULD_BLOCK);
+            }
+            // Porte encore Dormant et jamais demandée : aucune admission ne
+            // peut exister. Invalidation sous le verrou avant toute consommation.
+            invalidate(t,REVOKED);
+            hal::log(format_args!("NXEXFS retrait ticket dormant owner={}",owner.number));
+            return Ok(128);
+        }
         if data[8]==4{validate(s,owner,ticket(s,owner,s.processes.get(owner).exec[0].key)?)?;}
         let r=s.processes.get_mut(owner).exec[0].remote.as_mut().ok_or(REVOKED)?;
         match data[8] {

@@ -73,6 +73,17 @@ pub(in crate::sched::process) struct Route {
     receipt: Option<(Offer, Res<u64>)>,
 }
 
+pub(super) fn bound_file_child(s:&Core, shell:Pid, child:Pid, id:[u8;32])->bool {
+    s.processes.relays.iter().flatten().any(|route|route.shell==shell
+        && route.live.is_some_and(|lease|lease.id==id && lease.limit>time_ms())
+        && live(s,shell).is_ok_and(|process|process.instance==route.shell_instance)
+        && !route.down && display::bound_files(s,route,child))
+}
+
+pub(super) fn has_file_child(s: &Core) -> bool {
+    s.processes.relays.iter().flatten().any(|route|display::has_file_child(s,route))
+}
+
 fn live(s: &Core, pid: Pid) -> Res<&Process> {
     s.processes.slots[pid.slot]
         .as_ref()
@@ -470,13 +481,20 @@ fn authorized(s: &mut Core, r: &mut Route, seq: u64, q: &[u8]) -> Res<u64> {
             record[16..48].copy_from_slice(&instance);record[48..].copy_from_slice(&id);
             nova_r2_session_observe(record.as_ptr(),record.len());
         }
-        b"NXMGEXE1" => {
+        b"NXMGEXE1" | b"NXMGEXE2" => {
             let lease=r.live.filter(|l|l.id==id).ok_or(REVOKED)?;
             if q[72..88]!=lease.subject || q[88..104]==[0;16] || word(q,104)>=1<<63
                 || q[112..128]==[0;16] {return Err(DENIED);}
             // Aucune décision d'origine sur une image encore en construction.
             if r.admission.is_some() || r.reader.is_some() {return Err(WOULD_BLOCK);}
-            exec::membership_independent(s,r.issuer,lease.subject,[7;16])?;
+            if &q[..8]==b"NXMGEXE2" {
+                // Le registre authentifié a contrôlé les portes EXEC avant
+                // cette demande. Cette étape constate séparément la route et
+                // l'absence locale de délégation fichier enfant ou préparée.
+                if display::has_file_child(s,r) {return Err(WOULD_BLOCK);}
+            } else {
+                exec::membership_independent(s,r.issuer,lease.subject,[7;16])?;
+            }
         }
         b"NXRSTOP1" => {
             if q[72..] != [0; 56] || r.live.is_some_and(|l| l.id != id) {
@@ -683,7 +701,7 @@ pub(super) fn intercept_route(s: &mut Core, at: usize, p: Pid, sys: u64, args: [
             return None;
         }
         if dword(&frame, 24) != 128
-            || !matches!(&frame[32..40], b"NXRBIND1" | b"NXRSTOP1" | b"NXROFFR1" | b"NXMGEXE1")
+            || !matches!(&frame[32..40], b"NXRBIND1" | b"NXRSTOP1" | b"NXROFFR1" | b"NXMGEXE1" | b"NXMGEXE2")
         {
             return Some(Err(DENIED));
         }

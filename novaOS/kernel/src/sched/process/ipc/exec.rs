@@ -360,7 +360,7 @@ pub(in crate::sched::process) fn consume(key: u64) -> Res<u64> {
                 #[cfg(feature="novaauth-sessions-lab")]
                 if role!=0 {
                     let t=ticket(s,owner,key)?;
-                    super::session_relay::attach_display(s,owner,child.0,t.binding,t.scope,role&3!=3,role&4!=0)?;
+                    super::session_relay::attach_display(s,owner,child.0,t.binding,t.scope,role&3!=3,role&4!=0,authority::child_scope(t)?)?;
                     if role&3>=2 {super::session_relay::attach_pipeline(s,owner,child.0,role&3,control)?;}
                 }
                 let p = s.processes.get_mut(owner);

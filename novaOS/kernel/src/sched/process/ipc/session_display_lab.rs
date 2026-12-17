@@ -20,6 +20,7 @@ pub(in crate::sched::process::ipc) fn attach(
     scope: [u64; 3],
     stdout: bool,
     stdin: bool,
+    operation: [u8;16],
 ) -> Res<()> {
     let mask = crate::terminal::OUTPUT | crate::terminal::ERROR;
     let at = route_for(s, shell)?;
@@ -81,6 +82,8 @@ pub(in crate::sched::process::ipc) fn attach(
             *dst = u64::from_le_bytes(word.try_into().unwrap());
         }
         service::config(s, storage, 97 + available * 16, &data);
+        let operation: [u64;2] = core::array::from_fn(|i|u64::from_le_bytes(operation[i*8..i*8+8].try_into().unwrap()));
+        service::config(s, storage, 110 + available * 16, &operation);
         service::config(s, storage, 96 + available * 16, &[child.number]);
     }
     let (input, writer) = if stdin {
@@ -133,6 +136,19 @@ pub(super) fn attach_catalog_reader(s:&mut Core,shell:Pid,child:Pid,session:[u8;
     let r=s.processes.relays[at].as_mut().unwrap();
     r.captures[available]=Some(Capture{child,input:None,writer:0,files:[None;2],roots,reads:[out.1,err.1]});
     Ok(())
+}
+
+pub(super) fn bound_files(s:&Core, route:&Route, child:Pid)->bool {
+    route.captures.iter().flatten().any(|capture| capture.child==child
+        && capture.files.iter().all(|root|
+            root.is_some_and(|root|s.ipc.node(root).is_some_and(|node|
+                s.ipc.ends.get(node.endpoint.slot()).owner==child.number))
+        ))
+}
+
+pub(super) fn has_file_child(s: &Core, r: &Route) -> bool {
+    r.captures.iter().flatten().any(|c|c.files.iter().flatten().any(|n|s.ipc.node(*n).is_some())
+        && live(s,c.child).is_ok())
 }
 
 pub(super) fn retire_input(s: &mut Core, route: &mut Route, child: Pid) {

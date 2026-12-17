@@ -134,6 +134,10 @@ pub(super) fn operation(s: &mut Core, r: &mut Route, p: Pid, q: &[u8]) -> Res<u6
                 return Err(BAD_ARGUMENT);
             }
             a.scope = [word(q, 72), word(q, 80), word(q, 88)];
+            if a.scope != [0;3] && (a.role!=1 || a.scope[0]==0 || a.scope[1]==0 ||
+                a.scope[0]==a.scope[1] || a.scope[0]!=a.scope[2]) {
+                return Err(DENIED);
+            }
             b.epoch = word(q, 64);
             b.object.length = usize::try_from(word(q, 24)).map_err(|_| LIMIT)?;
             b.digest = q[32..64].try_into().unwrap();
