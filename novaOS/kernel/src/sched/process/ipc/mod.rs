@@ -1793,6 +1793,8 @@ pub(super) fn canal_titulaire(pid: Pid) -> Res<u64> {
 
 pub(super) fn retire_unpublished(child: Child) {
     with(|s| {
+        #[cfg(feature="novaauth-sessions-lab")]
+        session_relay::drain_files(s,child.0);
         s.ipc.death(child.0, ticks());
         s.ipc.collect();
     });

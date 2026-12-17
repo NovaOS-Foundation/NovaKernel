@@ -6,6 +6,8 @@ use crate::{
     memory::user::{self, UserSpace},
 };
 
+#[cfg(feature="novaauth-sessions-lab")]
+mod duplex_file_pool;
 mod abi_probe;
 mod demo;
 mod instances;
@@ -98,6 +100,8 @@ pub(super) struct Table {
     cache: cache::Broker,
     #[cfg(feature="novaauth-sessions-lab")]
     relays: [Option<ipc::session_relay::Route>; 2],
+    #[cfg(feature="novaauth-sessions-lab")]
+    duplex_files: duplex_file_pool::FilePool,
     manager: Option<ipc::service::Session>,
     pub(super) syscall_switches: u64,
     blocked_waits: u64,
@@ -114,6 +118,8 @@ impl Table {
             cache: cache::Broker::new(),
             #[cfg(feature="novaauth-sessions-lab")]
             relays: [None, None],
+            #[cfg(feature="novaauth-sessions-lab")]
+            duplex_files: duplex_file_pool::FilePool::new(),
             manager: None,
             syscall_switches: 0,
             blocked_waits: 0,

@@ -397,6 +397,8 @@ pub(in crate::sched::process) fn consume(key: u64) -> Res<u64> {
                         super::session_relay::observe_display(s,owner,child.0);
                     }
                 }
+                #[cfg(feature="novaauth-sessions-lab")]
+                super::session_relay::publish_files(s,owner,child.0);
                 Ok(wait.key())
             })
         });

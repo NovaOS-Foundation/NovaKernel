@@ -27,7 +27,10 @@ pub(in crate::sched::process::ipc) fn attach(
     let selected = s.processes.relays[at].as_ref().ok_or(REVOKED)?;
     if !owns_session(s, shell, binding.session)
         || (selected.console_route && live(s, shell)?.terminal & mask != mask)
-        || (!selected.console_route && (scope != [0;3] || stdin)) {
+        || selected.down || live(s, shell)?.instance != selected.shell_instance
+        || (!selected.console_route && stdin)
+        || (scope != [0; 3] && (scope[0] == 0 || scope[1] == 0 || operation == [0; 16]
+            || selected.live.is_none_or(|lease| lease.subject != binding.holder))) {
         return Err(DENIED);
     }
     let r = s.processes.relays[at].as_ref().ok_or(REVOKED)?;
@@ -37,19 +40,26 @@ pub(in crate::sched::process::ipc) fn attach(
         .position(|entry| {
             entry.is_none_or(|c| {
                 let p = s.processes.get(shell);
-                ![p.wait_right, p.pipe_reader_wait]
+                s.processes.duplex_files.position(c.child.number).is_none() && ![p.wait_right, p.pipe_reader_wait]
                     .into_iter()
                     .flatten()
                     .any(|w| w.target == c.child)
             })
         })
         .ok_or(LIMIT)?;
+    let storage = r.storage;
+    let physical = if scope != [0; 3] {
+        live(s, storage)?;
+        Some(s.processes.duplex_files.reserve(storage.number, child.number).ok_or(LIMIT)?)
+    } else { None };
     let output = if stdout {
         service::channel(s, child, Some(shell), SEND)?
     } else {
         (0, 0)
     };
+    if physical.is_some() { pool_sample(s,child,"sortie"); }
     let error = service::channel(s, child, Some(shell), SEND)?;
+    if physical.is_some() { pool_sample(s,child,"erreur"); }
     let roots = [
         if stdout {
             Some(s.ipc.lookup(child, output.0, SEND)?.id)
@@ -60,13 +70,11 @@ pub(in crate::sched::process::ipc) fn attach(
     ];
     service::config(s, child, 2, &[output.0, error.0]);
     let mut files = [None; 2];
-    let storage = s.processes.relays[at].as_ref().ok_or(REVOKED)?.storage;
-    if s.processes.relays[at].as_ref().ok_or(REVOKED)?.console_route {
-        service::config(s, storage, 96 + available * 16, &[0]);
-    }
-    if scope[0] != 0 && scope[1] != 0 {
+    if let Some(physical) = physical {
         let tx = service::channel(s, child, Some(storage), SEND)?;
+        pool_sample(s,child,"fichier_tx");
         let rx = service::channel(s, child, Some(storage), RECEIVE)?;
+        pool_sample(s,child,"fichier_rx");
         files = [
             Some(s.ipc.lookup(child, tx.0, SEND)?.id),
             Some(s.ipc.lookup(child, rx.0, RECEIVE)?.id),
@@ -81,10 +89,10 @@ pub(in crate::sched::process::ipc) fn attach(
         for (dst, word) in data[5..].iter_mut().zip(ids.chunks_exact(8)) {
             *dst = u64::from_le_bytes(word.try_into().unwrap());
         }
-        service::config(s, storage, 97 + available * 16, &data);
+        service::config(s, storage, 97 + physical * 16, &data);
         let operation: [u64;2] = core::array::from_fn(|i|u64::from_le_bytes(operation[i*8..i*8+8].try_into().unwrap()));
-        service::config(s, storage, 110 + available * 16, &operation);
-        service::config(s, storage, 96 + available * 16, &[child.number]);
+        service::config(s, storage, 110 + physical * 16, &operation);
+        // Le marqueur sera publié après l’enregistrement de l’enfant.
     }
     let (input, writer) = if stdin {
         // Le shell a déjà son contrôleur inter-étages pour le producteur.
@@ -127,7 +135,7 @@ pub(super) fn attach_catalog_reader(s:&mut Core,shell:Pid,child:Pid,session:[u8;
     let r=s.processes.relays[at].as_ref().ok_or(REVOKED)?;
     let available=r.captures.iter().position(|entry|entry.is_none_or(|c|{
         let parent=s.processes.get(shell);
-        ![parent.wait_right,parent.pipe_reader_wait].into_iter().flatten().any(|w|w.target==c.child)
+        s.processes.duplex_files.position(c.child.number).is_none() && ![parent.wait_right,parent.pipe_reader_wait].into_iter().flatten().any(|w|w.target==c.child)
     })).ok_or(LIMIT)?;
     let out=service::channel(s,child,Some(shell),SEND)?;
     let err=service::channel(s,child,Some(shell),SEND)?;
@@ -138,6 +146,28 @@ pub(super) fn attach_catalog_reader(s:&mut Core,shell:Pid,child:Pid,session:[u8;
     Ok(())
 }
 
+fn pool_sample(s: &Core, child: Pid, phase: &str) {
+    let max_roots = s.processes.slots.iter().flatten()
+        .map(|p| s.ipc.root_count(p.pid.number)).max().unwrap_or(0);
+    let (ends, nodes, handles, waits) = s.ipc.budget_usage(child);
+    let free = heap::with_pages(|m| Ok(m.free_pages()));
+    hal::log(format_args!("NXDUPLEX phase={phase} child={} roots={} max_roots={max_roots} endpoints={ends} nodes={nodes} handles={handles} waits={waits} cadres_ipc={} cadres_libres={free:?}", child.number,s.ipc.root_count(child.number),s.ipc.pages()));
+}
+pub(in crate::sched::process::ipc) fn publish(s:&mut Core, owner:Pid, child:Pid) {
+    if s.processes.duplex_files.position(child.number).is_none() { return; }
+    // Route et stockage sont épinglés sous Core de la réservation à la création.
+    let at = route_for(s,owner).expect("route de la création");
+    let storage = s.processes.relays[at].as_ref().unwrap().storage;
+    let lane = s.processes.duplex_files.activate(storage.number,child.number).expect("réservation de la création");
+    service::config(s, storage, 96 + 16 * lane, &[child.number]);
+    pool_sample(s,child,"actif");
+}
+pub(in crate::sched::process::ipc) fn drain(s:&mut Core, storage:Pid, child:Pid) {
+    if let Some(lane) = s.processes.duplex_files.drain(storage.number,child.number)
+        && live(s,storage).is_ok() {
+        service::config(s,storage,96+16*lane,&[child.number | (1u64<<63)]);
+    }
+}
 pub(super) fn bound_files(s:&Core, route:&Route, child:Pid)->bool {
     route.captures.iter().flatten().any(|capture| capture.child==child
         && capture.files.iter().all(|root|
@@ -166,6 +196,7 @@ pub(super) fn retire_input(s: &mut Core, route: &mut Route, child: Pid) {
 
 pub(super) fn revoke(s: &mut Core, r: &mut Route) {
     for c in r.captures.iter_mut().filter_map(Option::take) {
+        drain(s, r.storage, c.child);
         super::super::administration_output_probe::forget(s, c.child);
         for root in c
             .roots

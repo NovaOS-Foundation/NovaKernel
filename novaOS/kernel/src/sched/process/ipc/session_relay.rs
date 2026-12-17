@@ -13,6 +13,12 @@ mod snapshot;
 pub(super) mod administration;
 pub(super) use administration::attach as attach_administration;
 pub(super) use display::attach as attach_display;
+pub(super) use display::publish as publish_files;
+pub(super) fn drain_files(s:&mut Core, child:Pid) {
+    if s.processes.duplex_files.position(child.number).is_none() { return; }
+    let stores = s.processes.relays.each_ref().map(|route| route.as_ref().map(|r|r.storage));
+    for storage in stores.into_iter().flatten() { display::drain(s,storage,child); }
+}
 pub(super) use display::observe_child as observe_display;
 pub(super) use pipeline::attach as attach_pipeline;
 
@@ -251,6 +257,7 @@ fn withdraw(s: &mut Core, r: &mut Route) {
 }
 
 pub(in crate::sched::process) fn retired(s: &mut Core, pid: Pid) {
+    drain_files(s,pid);
     for at in 0..2 { if let Some(mut r) = s.processes.relays[at].take() {
         if [r.shell, r.issuer, r.storage].contains(&pid) {
             withdraw(s, &mut r);
@@ -784,6 +791,19 @@ pub(super) fn intercept(s: &mut Core, p: Pid, sys: u64, mut args: [u64; 3]) -> O
     if proc.service_owner.is_some() && matches!(proc.service_id, 21 | 26)
         && matches!(sys, IPC_CREATE | IPC_DUP | IPC_GIVE | IPC_REVOKE | IPC_CANCEL) {
         return Some(Err(DENIED));
+    }
+    if sys == IPC_NOTIFY && args[2] & !1 == 0x4e584644524e0000 {
+        return Some((|| {
+            let endpoint = s.ipc.lookup(p,args[0],SEND)?.endpoint;
+            if !s.processes.relays.iter().flatten().any(|r|r.storage==p && r.attestations==endpoint) {
+                return Err(DENIED);
+            }
+            let lane = (args[2] & 1) as usize;
+            if !s.processes.duplex_files.release(p.number,args[1],lane) { return Err(REVOKED); }
+            service::config(s,p,96+16*lane,&[0;16]);
+            hal::log(format_args!("NXDUPLEX phase=libre child={} lane={lane}",args[1]));
+            Ok(0)
+        })());
     }
     if sys == IPC_NOTIFY && args[2] == FENCE {
         // Un changement de tête invalide tous les tickets préparés. Il ne
