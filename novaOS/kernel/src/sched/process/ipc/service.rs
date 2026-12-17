@@ -2,6 +2,12 @@
 //! Le noyau possède les références de processus. Les politiques et le graphe
 //! restent dans l’espace utilisateur. Chaque capacité IPC désigne une seule paire.
 use super::*;
+#[cfg(feature = "novaauth-sessions-lab")]
+mod auth_lab;
+#[cfg(feature="novaauth-sessions-lab")]
+mod shell_auth_lab;
+#[cfg(feature="novaauth-sessions-lab")]
+pub(super) const RELAY_ID: u64 = shell_auth_lab::RELAY;
 #[allow(dead_code)]
 #[path = "../../../../../abi/service_process.rs"]
 mod wire;
@@ -30,6 +36,13 @@ pub(in crate::sched::process) struct Session {
     pub(in crate::sched::process) purge_error: Option<u64>,
 }
 
+#[cfg(feature="novaauth-sessions-lab")]
+pub(in crate::sched::process) fn thread_witness(s:&Core,p:Pid,id:u64)->bool {
+    auth_lab::enabled() && s.processes.manager.is_some_and(|m|m.client==p) &&
+    s.processes.get(p).outcome.is_none() &&
+    matches!(id,THREAD_CREATE|THREAD_EXIT|THREAD_JOIN)
+}
+
 pub(in crate::sched::process) fn owns_family(s: &Core, pid: Pid) -> bool {
     s.processes
         .manager
@@ -50,7 +63,7 @@ fn image(elf: &'static [u8], stable: u64) -> Res<Child> {
     publish_image(space, None, INSTALLATION + stable, None).map_err(launch_error)
 }
 
-fn config(s: &Core, pid: Pid, offset: usize, words: &[u64]) {
+pub(super) fn config(s: &Core, pid: Pid, offset: usize, words: &[u64]) {
     let space = s.processes.get(pid).space.as_ref().unwrap();
     heap::with_pages(|m| {
         for (i, v) in words.iter().enumerate() {
@@ -63,7 +76,7 @@ fn config(s: &Core, pid: Pid, offset: usize, words: &[u64]) {
 
 // Une racine par direction. Les droits de dérivation ne sont nécessaires que
 // pendant le raccordement, sous la garde et avant l'entrée des deux acteurs.
-fn channel(s: &mut Core, owner: Pid, peer: Option<Pid>, direction: u32) -> Res<(u64, u64)> {
+pub(super) fn channel(s: &mut Core, owner: Pid, peer: Option<Pid>, direction: u32) -> Res<(u64, u64)> {
     let root = s.ipc.create(owner)?;
     let opposite = if direction == SEND { RECEIVE } else { SEND };
     let limited = if let Some(peer) = peer {
@@ -163,6 +176,8 @@ pub(in crate::sched::process) fn launch_session(
             config(s, owner, 7, &[rx, tx, profile]);
             config(s, client, 16, &[send, receive]);
         }
+        #[cfg(feature = "novaauth-sessions-lab")]
+        if auth_lab::enabled() { config(s, owner, 19, &[1]); config(s,group[1].0,13,&[0x4e4133]); }
         config(s, owner, 10, &[u64::from(journal_profile(profile)), early_ms[0], early_ms[1]]);
         s.processes.manager = Some(Session {
             fs: group[1].0,
@@ -237,6 +252,26 @@ fn start(pid: Pid, m: Session, address: u64, mut words: [u64; 16]) -> Res<u64> {
         return Err(BAD_ARGUMENT);
     }
     let elf = match id {
+        #[cfg(feature = "novaauth-sessions-lab")]
+        auth_lab::AUTH if auth_lab::enabled() && argument == 0 => auth_lab::elf(id).ok_or(DENIED)?,
+        #[cfg(feature="novaauth-sessions-lab")]
+        auth_lab::CLIENT if auth_lab::enabled() && argument == 0 => include_bytes!(concat!(env!("OUT_DIR"), "/shell-signer.elf")).as_slice(),
+        #[cfg(feature="novaauth-sessions-lab")]
+        auth_lab::SECOND if auth_lab::enabled() && argument == 0 => include_bytes!(concat!(env!("OUT_DIR"), "/recovery-bob.elf")).as_slice(),
+        #[cfg(feature="novaauth-sessions-lab")]
+        auth_lab::PROVISIONER if auth_lab::enabled() && argument == 0 => auth_lab::elf(id).ok_or(DENIED)?,
+        #[cfg(feature="novaauth-sessions-lab")]
+        shell_auth_lab::RELAY if auth_lab::enabled() && argument==0 => include_bytes!(concat!(env!("OUT_DIR"),"/exec-relay.elf")).as_slice(),
+        #[cfg(feature="novaauth-sessions-lab")]
+        22 if auth_lab::enabled() && argument == 0 => include_bytes!(concat!(env!("OUT_DIR"), "/registre-incarnation.elf")),
+        #[cfg(feature="novaauth-sessions-lab")]
+        23 if auth_lab::enabled() && argument == 0 => include_bytes!(concat!(env!("OUT_DIR"), "/signataire-incarnation.elf")),
+        #[cfg(feature="novaauth-sessions-lab")]
+        24 if auth_lab::enabled() && argument == 0 => include_bytes!(concat!(env!("OUT_DIR"), "/shell.elf")),
+        #[cfg(feature="novaauth-sessions-lab")]
+        25 if auth_lab::enabled() && argument == 0 => include_bytes!(concat!(env!("OUT_DIR"), "/shell-signer-bob.elf")),
+        #[cfg(feature="novaauth-sessions-lab")]
+        26 if auth_lab::enabled() && argument == 0 => include_bytes!(concat!(env!("OUT_DIR"), "/exec-relay.elf")),
         1 | 2 if argument == 0 => UTILITY,
         9 if argument == 0 => STORAGE,
         JOURNAL_ID if journal_profile(m.profile) && argument == 0 => JOURNAL,
@@ -245,7 +280,14 @@ fn start(pid: Pid, m: Session, address: u64, mut words: [u64; 16]) -> Res<u64> {
         3..=8 if m.lab && argument <= 6 => UTILITY,
         _ => return Err(DENIED),
     };
+    #[cfg(not(feature="novaauth-sessions-lab"))]
     let maximum = service_caps::maximum(id).ok_or(DENIED)?;
+    #[cfg(feature="novaauth-sessions-lab")]
+    let maximum = service_caps::maximum(id);
+    #[cfg(feature = "novaauth-sessions-lab")]
+    let maximum = maximum.or_else(|| (auth_lab::enabled() && (matches!(id, 21..=26) || auth_lab::elf(id).is_some())).then_some(0));
+    #[cfg(feature="novaauth-sessions-lab")]
+    let maximum = maximum.ok_or(DENIED)?;
     let caps = match (words[5], words[6]) {
         (0, 0) => maximum,
         (service_caps::START_MASK_VERSION, requested) if requested & !maximum == 0 => requested,
@@ -290,6 +332,23 @@ fn start(pid: Pid, m: Session, address: u64, mut words: [u64; 16]) -> Res<u64> {
         config(s, target, 0, &[events, commands, id, argument, attempt]);
         if caps & service_caps::PRIVATE_TMP != 0 {
             tmp::new_lease(s, target)?;
+        }
+        #[cfg(feature = "novaauth-sessions-lab")]
+        if auth_lab::enabled() { match id { auth_lab::AUTH => auth_lab::connect(s,m,target,id)?, auth_lab::CLIENT => shell_auth_lab::connect(s,m,target,false)?, auth_lab::SECOND | auth_lab::PROVISIONER => auth_lab::connect(s,m,target,id)?, shell_auth_lab::RELAY => shell_auth_lab::connect_relay(s,m,target,false)?, 25 => shell_auth_lab::connect(s,m,target,true)?, 26 => shell_auth_lab::connect_relay(s,m,target,true)?, _ => () } }
+        #[cfg(feature="novaauth-sessions-lab")]
+        if auth_lab::enabled() && matches!(id, 22 | 23) {
+            let other_id = if id == 22 { auth_lab::AUTH } else { 22 };
+            let peer = s.processes.slots.iter().flatten()
+                .find(|p| p.service_id == other_id && p.service_owner == Some(pid)
+                    && p.space.is_some() && p.outcome.is_none()).ok_or(CLOSED)?.pid;
+            auth_lab::budget_route(s, target, peer, m.fs, id)?;
+            let (a,b) = s.processes.get(target).space.as_ref().ok_or(CLOSED)?.page_counts();
+            hal::log(format_args!("NAUTH espace service={id} pid={} pages={a} pile={b}",target.number));
+            for p in s.processes.slots.iter().flatten() {
+                let (ep, nodes, handles, waits) = s.ipc.budget_usage(p.pid);
+                hal::log(format_args!("NAUTH phase={id} pid={} service={} roots={} handles={handles} endpoints={ep} nodes={nodes} waits={waits}",
+                    p.pid.number,p.service_id,s.ipc.root_count(p.pid.number)));
+            }
         }
         words[1] = receive;
         words[2] = send;
@@ -491,6 +550,14 @@ pub(in crate::sched::process) fn process(op: u64, address: u64, size: u64) -> Re
         return drain(pid);
     }
     let _guard = Guard::new();
+    #[cfg(feature = "novaauth-sessions-lab")]
+    if auth_lab::enabled() && op == wire::NOW && (address,size)==(0,0) && with(|s|
+        s.processes.manager.is_some_and(|m| s.processes.get(pid).service_owner == Some(m.manager)
+            && (s.processes.get(pid).service_id == auth_lab::AUTH
+                || (s.processes.get(pid).service_id == 23 && s.processes.get(pid).outcome.is_none()
+                    && s.processes.get(pid).space.is_some())))) {
+        return Ok(ticks().saturating_mul(1000) / u64::from(HZ));
+    }
     let manager = with(|s| authority(s, pid))?;
     if op == wire::NOW && (address, size) == (0, 0) {
         return Ok(ticks().saturating_mul(1000) / u64::from(HZ));
@@ -545,6 +612,8 @@ pub(in crate::sched::process) fn retired(s: &mut Core, pid: Pid, now: u64) {
         if living {
             // Le retrait du journal reconnaît son propriétaire pour mettre à zéro
             // les ports P9 et nsh, y compris lors d'un arrêt de toute la famille.
+            #[cfg(feature="novaauth-sessions-lab")]
+            hal::log(format_args!("NAEXEC retrait_famille manager={} pid={} service={} statut=125",pid.number,target.number,child.service_id));
             stop_process(s, target, Outcome::Exit(125), now);
         }
         s.processes.get_mut(target).service_owner = None;

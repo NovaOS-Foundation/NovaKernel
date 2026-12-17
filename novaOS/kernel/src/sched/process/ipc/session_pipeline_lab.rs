@@ -9,6 +9,8 @@ pub(super) struct Reader {
     binding: exec::Binding,
     image: Option<(user::SealedImage, Vec<u8>)>,
     deadline: u64,
+    administrative:Option<administration::Permit>,
+    authentication_epoch:u64,
 }
 
 pub(super) fn prepare(
@@ -20,6 +22,8 @@ pub(super) fn prepare(
     image: user::SealedImage,
     config: Vec<u8>,
     lease_end: u64,
+    administrative:Option<administration::Permit>,
+    authentication_epoch:u64,
 ) -> Res<u64> {
     if r.reader.is_some() || r.pipe_root.is_some_and(|id| s.ipc.node(id).is_some()) {
         return Err(WOULD_BLOCK);
@@ -42,6 +46,8 @@ pub(super) fn prepare(
         binding,
         image: Some((image, config)),
         deadline,
+        administrative,
+        authentication_epoch,
     });
     Ok(0)
 }
@@ -107,6 +113,9 @@ pub(super) fn take(s: &mut Core, r: &mut Route, q: &[u8]) -> Res<u64> {
         2,
         v.control,
         [0; 3],
+        v.head,
+        v.administrative,
+        v.authentication_epoch,
     )
 }
 
@@ -135,10 +144,8 @@ pub(in crate::sched::process::ipc) fn attach(
     role: u8,
     control: u64,
 ) -> Res<()> {
-    let v = s
-        .processes
-        .relay
-        .as_ref()
+    let at=route_for(s,owner)?;
+    let v = s.processes.relays[at].as_ref()
         .and_then(|r| r.reader.as_ref())
         .ok_or(REVOKED)?;
     if v.control != control || ticks() >= v.deadline {
@@ -154,7 +161,7 @@ pub(in crate::sched::process::ipc) fn attach(
     }
     outcome?;
     if role == 2 {
-        s.processes.relay.as_mut().unwrap().reader = None;
+        s.processes.relays[at].as_mut().unwrap().reader = None;
     }
     Ok(())
 }

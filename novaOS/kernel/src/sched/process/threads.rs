@@ -422,7 +422,11 @@ fn tls() -> Result<u64, u64> {
 pub(super) fn call(id: u64, [a, b, c]: [u64; 3], pc: u64, level: &'static str) -> Result<u64, u64> {
     // Aucun argument utilisateur ne peut conférer cette admission. Les services
     // à titulaire unique gardent aussi leur contrat de réveil et de supervision.
-    if !with(|s| s.processes.get(owner(s)).application_threads) {
+    #[cfg(not(feature="novaauth-sessions-lab"))]
+    let witness = false;
+    #[cfg(feature="novaauth-sessions-lab")]
+    let witness = with(|s| ipc::service::thread_witness(s,owner(s),id));
+    if !witness && !with(|s| s.processes.get(owner(s)).application_threads) {
         return Err(DENIED);
     }
     match id {

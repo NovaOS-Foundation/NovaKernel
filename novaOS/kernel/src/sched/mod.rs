@@ -290,6 +290,8 @@ impl Core {
                     let now = ticks().saturating_add(1);
                     NOVA_TICKS.store(now, Ordering::Relaxed);
                     self.ipc.expire(now);
+                    #[cfg(feature="novaauth-sessions-lab")]
+                    process::ipc::expire_pipeline(self);
                     self.flush_ipc();
                     for i in 0..self.slots.len() {
                         match self.slots[i].as_ref().map(|t| t.state) {

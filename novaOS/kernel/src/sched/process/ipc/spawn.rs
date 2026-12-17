@@ -10,7 +10,9 @@ const IMAGES: &[(&[u8], u64, bool, bool)] = include!(concat!(env!("OUT_DIR"), "/
 #[derive(Clone, Copy)]
 pub(super) struct Application(&'static [u8], u64);
 impl Application {
-    fn entry(index: usize) -> Res<(Self, bool, bool)> {
+    #[cfg(feature="novaauth-sessions-lab")]
+    pub(super) fn bytes(self) -> &'static [u8] { self.0 }
+    pub(super) fn entry(index: usize) -> Res<(Self, bool, bool)> {
         IMAGES
             .get(index)
             .filter(|entry| entry.1 != 0)

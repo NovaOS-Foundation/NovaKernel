@@ -4,6 +4,7 @@ use super::*;
 mod state;
 use state::{Gate,Phase};
 const LIST:u64=0x4e58474154454c53;
+const ALL:u64=0x4e5847415445414c;
 const READ:u64=0x4e58474154450000;
 fn code(e:state::Error)->u64 {match e {state::Error::Busy=>WOULD_BLOCK,state::Error::Invalid=>BAD_ARGUMENT,_=>REFUSED}}
 fn full(s:&Core,p:Pid)->Res<[u8;32]> {
@@ -46,7 +47,7 @@ pub(super) fn start(t:&mut Ticket)->Res<()> {
 pub(super) fn created(s:&mut Core,owner:Pid,child:Pid)->Res<()> {
     let identity=full(s,child)?;
     if let Some(r)=s.processes.get_mut(owner).exec[0].remote.as_mut() {r.gate.created(identity).map_err(code)?;}
-    hal::log(format_args!("NAEXEC enfant owner={} child={}",owner.number,child.number));
+    hal::log(format_args!("NAEXEC enfant owner={} child={} ticks={}",owner.number,child.number,ticks()));
     Ok(())
 }
 pub(super) fn failed(t:&mut Ticket) {
@@ -103,7 +104,15 @@ fn locate(s:&Core,registry:Pid,key:u64)->Option<Pid> {
 fn metadata(s:&Core,owner:Pid,index:usize)->Res<u64> {
     let t=ticket(s,owner,s.processes.get(owner).exec[0].key)?;
     let r=t.remote.as_ref().ok_or(DENIED)?;
-    let mut words=[0u64;29];words[28]=r.generation;
+    let mut words=[0u64;48];words[28]=r.generation;
+    words[32..35].copy_from_slice(&t.scope);words[35]=u64::from(t.flow.0);
+    words[36]=t.binding.object.object;words[37]=t.binding.object.revision;words[38]=t.binding.object.length as u64;words[39]=t.binding.epoch;
+    for i in 0..2{words[40+i]=u64::from_le_bytes(t.binding.object.volume[i*8..i*8+8].try_into().unwrap());}
+    words[42]=t.binding.app;let issuer=full(s,t.issuer)?;
+    for i in 0..4{words[43+i]=u64::from_le_bytes(issuer[i*8..i*8+8].try_into().unwrap());}
+    words[47]=t.administrative.map(|(p,_)|p.scope).unwrap_or(0);
+    for i in 0..2 {words[29+i]=u64::from_le_bytes(t.binding.holder[8*i..8*i+8].try_into().unwrap());}
+    words[31]=t.authentication_epoch;
     words[0]=match r.gate.phase(){Phase::Dormant=>0,Phase::Requested=>1,Phase::Admitted=>2,
         Phase::Creating=>3,Phase::Created=>4,Phase::Cancelled=>5,Phase::Settled=>6};
     words[1]=t.key;words[2]=r.gate.position();words[3]=t.deadline;
@@ -121,6 +130,15 @@ pub(in crate::sched::process::ipc) fn intercept(s:&mut Core,p:Pid,id:u64,args:[u
     let manager=s.processes.manager?;
     let process=s.processes.get(p);
     if process.service_id!=22 || process.service_owner!=Some(manager.manager) || process.outcome.is_some() {return None;}
+    if id==IPC_NOTIFY && args[1]==ALL {
+        return Some((||{
+            let node=s.ipc.lookup(p,args[0],SEND)?;
+            if s.ipc.ends.get(node.endpoint.slot()).owner!=p.number{return Err(DENIED);}
+            Ok(s.processes.slots.iter().flatten().filter_map(|v|v.exec.first().and_then(|t|
+                t.remote.as_ref().filter(|r|r.registry==p && current(s,p).is_ok_and(|v|v.instance==r.registry_instance)
+                    && r.leaf>args[2] && r.gate.phase()!=Phase::Settled).map(|r|r.leaf))).min().unwrap_or(0))
+        })());
+    }
     if id==IPC_NOTIFY && args[1]==LIST {
         return Some((|| {
             if args[2]!=0 {return Err(BAD_ARGUMENT);}
@@ -153,8 +171,10 @@ pub(in crate::sched::process::ipc) fn intercept(s:&mut Core,p:Pid,id:u64,args:[u
         let op:[u8;16]=data[16..32].try_into().unwrap();
         let value=u64::from_le_bytes(data[32..40].try_into().unwrap());
         let child:[u8;32]=data[40..72].try_into().unwrap();
+        if data[8]==4{validate(s,owner,ticket(s,owner,s.processes.get(owner).exec[0].key)?)?;}
         let r=s.processes.get_mut(owner).exec[0].remote.as_mut().ok_or(REVOKED)?;
         match data[8] {
+            4 if value==0 && child==[0;32] && !r.waiting=>r.gate.bind(op).map_err(code)?,
             0 if value<1<<63 && child==[0;32] && r.waiting=>{r.gate.request(op).map_err(code)?;r.generation=value;},
             1 if child==[0;32]=>r.gate.admit(op,value).map_err(code)?,
             2 if op==r.gate.operation() && value==0 && child==[0;32]=>r.gate.cancel_before_creation().map_err(code)?,
@@ -165,7 +185,7 @@ pub(in crate::sched::process::ipc) fn intercept(s:&mut Core,p:Pid,id:u64,args:[u
             }
             _=>return Err(DENIED),
         }
-        hal::log(format_args!("NAEXEC transition registry={} owner={} kind={} value={value}",p.number,owner.number,data[8]));
+        hal::log(format_args!("NAEXEC transition registry={} owner={} kind={} value={value} ticks={}",p.number,owner.number,data[8],ticks()));
         Ok(128)
     })())
 }

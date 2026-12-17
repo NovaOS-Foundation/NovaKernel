@@ -11,10 +11,13 @@ pub(super) struct Admission {
     argv_len: usize,
     scope: [u64; 3],
     role: u8,
+    locale: u8,
     control: u64,
     binding: Option<exec::Binding>,
     staging: Option<user::ImageStaging>,
     sealed: Option<user::SealedImage>,
+    administrative:Option<administration::Permit>,
+    authentication_epoch:Option<u64>,
 }
 fn geometry(_: crate::memory::Error) -> u64 {
     REFUSED
@@ -37,7 +40,8 @@ pub(super) fn operation(s: &mut Core, r: &mut Route, p: Pid, q: &[u8]) -> Res<u6
             || q[56..72] == [0; 16]
             || q[72..104] == [0; 32]
             || !matches!(q[112], 0 | 1 | 2 | 3 | 5 | 7)
-            || q[113..120] != [0; 7]
+            || !matches!(q[113], 0 | 2)
+            || q[114..120] != [0; 6]
             || (q[112] & 3 >= 2) != (word(q, 120) != 0)
         {
             return Err(DENIED);
@@ -60,10 +64,13 @@ pub(super) fn operation(s: &mut Core, r: &mut Route, p: Pid, q: &[u8]) -> Res<u6
             argv_len: len,
             scope: [0; 3],
             role: q[112],
+            locale: q[113],
             control: word(q, 120),
             binding: None,
             staging: None,
             sealed: None,
+            administrative:None,
+            authentication_epoch:None,
         });
         return Ok(128);
     }
@@ -121,6 +128,7 @@ pub(super) fn operation(s: &mut Core, r: &mut Route, p: Pid, q: &[u8]) -> Res<u6
             });
         }
         b"NXLDSIZE" if p == r.storage => {
+            hal::log(format_args!("R2LOAD owner={} step=NXLDSIZE ticks={}",r.shell.number,ticks()));
             let b = a.binding.as_mut().ok_or(DENIED)?;
             if b.epoch != 0 || word(q, 64) == 0 || q[96..].iter().any(|v| *v != 0) {
                 return Err(BAD_ARGUMENT);
@@ -154,7 +162,26 @@ pub(super) fn operation(s: &mut Core, r: &mut Route, p: Pid, q: &[u8]) -> Res<u6
             );
         }
         b"NXLDSEAL" if p == r.storage => {
+            hal::log(format_args!("R2LOAD owner={} step=NXLDSEAL ticks={}",r.shell.number,ticks()));
             a.sealed = Some(a.staging.take().ok_or(DENIED)?.seal().map_err(geometry)?);
+            hal::log(format_args!("R2LOAD owner={} step=SEALED ticks={}",r.shell.number,ticks()));
+        }
+        b"NXLDUSR1" if p == r.issuer => {
+            let binding=a.binding.ok_or(DENIED)?;
+            let epoch=word(q,104);
+            if a.authentication_epoch.is_some() || a.sealed.is_none() || epoch==0 || epoch>=1<<63 ||
+                q[24..56]!=a.head || q[56..88]!=lease.id || q[88..104]!=binding.holder || q[112..]!=[0;16] {
+                return Err(DENIED);
+            }
+            a.authentication_epoch=Some(epoch);
+        }
+        b"NXLDADM1" if p == r.issuer => {
+            let b=a.binding.ok_or(DENIED)?;
+            let scope=word(q,104);let epoch=word(q,112);
+            if a.administrative.is_some() || a.sealed.is_none() || a.scope!=[0;3] ||
+                q[24..56]!=a.head || q[56..88]!=lease.id || q[88..104]!=b.installation ||
+                q[120..]!=[0;8] || scope==0 || scope&!15!=0 || epoch==0 || a.authentication_epoch!=Some(epoch) {return Err(DENIED);}
+            a.administrative=Some(administration::Permit {scope,epoch});
         }
         b"NXLDISUE" if p == r.issuer => {
             if a.head != q[24..56] || q[56..88] != lease.id || a.argv.len() != a.argv_len {
@@ -162,13 +189,15 @@ pub(super) fn operation(s: &mut Core, r: &mut Route, p: Pid, q: &[u8]) -> Res<u6
             }
             let mut a = r.admission.take().unwrap();
             let binding = a.binding.ok_or(DENIED)?;
+            let authentication_epoch=a.authentication_epoch.ok_or(DENIED)?;
             let sealed = a.sealed.take().ok_or(DENIED)?;
             let mut config = Vec::new();
             config
-                .try_reserve_exact(64 + a.argv_len)
+                .try_reserve_exact(if a.administrative.is_some() {80+a.argv_len}else{64+a.argv_len})
                 .map_err(|_| NO_MEMORY)?;
-            config.resize(64, 0);
-            config[..8].copy_from_slice(b"NXEXEC01");
+            config.resize(if a.administrative.is_some(){80}else{64},0);
+            config[..8].copy_from_slice(if a.administrative.is_some(){b"NXADMIN1"}else{b"NXEXEC01"});
+            config[56..64].copy_from_slice(&(a.locale as u64).to_le_bytes());
             config[48..56].copy_from_slice(&(a.argv_len as u64).to_le_bytes());
             config.extend_from_slice(&a.argv);
             let ttl = word(q, 88);
@@ -187,16 +216,20 @@ pub(super) fn operation(s: &mut Core, r: &mut Route, p: Pid, q: &[u8]) -> Res<u6
                     sealed,
                     config,
                     lease.limit,
+                    a.administrative,
+                    authentication_epoch,
                 );
             }
             if a.role & 3 == 3 {
                 pipeline::writer(s, r, a.control, a.head, binding)?;
             }
             return exec::issue_authenticated(
-                s, r.issuer, r.shell, binding, sealed, config, deadline, a.role, a.control, a.scope,
+                s, r.issuer, r.shell, binding, sealed, config, deadline, a.role, a.control, a.scope, a.head, a.administrative, authentication_epoch,
             );
         }
         _ => return Err(DENIED),
     }
     Ok(128)
 }
+
+impl Admission {pub(super) fn matches_request(&self,id:&[u8])->bool {id==self.request}}

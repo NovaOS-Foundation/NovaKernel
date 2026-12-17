@@ -35,7 +35,7 @@ fn identity(s: &Core, pid: Pid) -> Res<[u64; 4]> {
 }
 // La racine compte au budget du provisionneur et se ferme à son départ.
 // Seuls l'effecteur et le client possèdent les droits de transport.
-fn conversation(s: &mut Core, owner: Pid, peer: Pid, fs: Pid) -> Res<(u64, u64)> {
+pub(super) fn conversation(s: &mut Core, owner: Pid, peer: Pid, fs: Pid) -> Res<(u64, u64)> {
     let root = s.ipc.create(owner)?;
     let node = s.ipc.lookup(owner, root, MANAGE)?;
     let mask = SEND | RECEIVE;
@@ -55,6 +55,36 @@ fn conversation(s: &mut Core, owner: Pid, peer: Pid, fs: Pid) -> Res<(u64, u64)>
     };
     s.ipc.nodes.get_mut(node.id.slot()).rights = 0;
     Ok((child, fs_key))
+}
+/// Profil de reprise. La feuille de possession est remise aux deux seules instances désignées.
+pub(super) fn budget_route(s: &mut Core, owner: Pid, peer: Pid, fs: Pid, service: u64) -> Res<()> {
+    let (own_key, peer_key) = conversation(s, owner, owner, peer)?;
+    if service == 22 {
+        config(s, owner, 10, &identity(s, owner)?);
+        config(s, owner, 14, &[own_key]);
+        config(s, peer, 21, &[peer_key]);
+    } else if service == 23 {
+        config(s, owner, 10, &identity(s, peer)?);
+        config(s, owner, 8, &[own_key]);
+        config(s, peer, 8, &[peer_key]);
+    }
+    let (local, remote) = conversation(s, owner, owner, fs)?;
+    // Les feuilles de stockage (22) et de transport opaque (23) sont distinctes.
+    config(s, owner, 9, &[local]);
+    config(s, fs, if service == 22 { 464 } else { 465 }, &[remote]);
+    if service == 22 {
+        // Identité attribuée par le noyau aux deux extrémités de CETTE route.
+        // Un redémarrage de NovaFS ne peut répondre pour l'ancienne instance.
+        config(s, owner, 23, &identity(s, fs)?);
+        config(s, owner, 27, &identity(s, peer)?);
+        config(s, fs, 468, &identity(s, fs)?);
+    }
+    let before = s.ipc.budget_usage(owner);
+    let result = s.ipc.create(owner);
+    let after = s.ipc.budget_usage(owner);
+    hal::log(format_args!("NAUTH saturation pid={} avant={before:?} apres={after:?} statut={:?}", owner.number, result));
+    if result != Err(LIMIT) || after != before {return Err(REFUSED);}
+    Ok(())
 }
 pub(super) fn connect(s: &mut Core, m: Session, target: Pid, id: u64) -> Res<()> {
     if let Some(space) = s.processes.get(target).space.as_ref() {

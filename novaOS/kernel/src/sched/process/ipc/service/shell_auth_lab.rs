@@ -16,7 +16,7 @@ fn live_identity(s: &Core, pid: Pid) -> Res<[u64; 4]> {
     }))
 }
 
-pub(super) fn connect(s: &mut Core, m: Session, signer: Pid) -> Res<()> {
+pub(super) fn connect(s: &mut Core, m: Session, signer: Pid, second: bool) -> Res<()> {
     let verifier = s
         .processes
         .slots
@@ -30,30 +30,34 @@ pub(super) fn connect(s: &mut Core, m: Session, signer: Pid) -> Res<()> {
         })
         .ok_or(CLOSED)?
         .pid;
-    let shell = live_identity(s, m.client)?;
+    let client = if second { second_shell(s,m)? } else { m.client };
+    let shell = live_identity(s, client)?;
+    let offset = if second { 21 } else { 0 };
     // Les quatre racines n'accordent ni GRANT ni MANAGE aux participants.
     // Aucun processus ne reçoit les deux extrémités d'une même direction.
     let (sign_in, challenge_tx) = channel(s, signer, Some(verifier), RECEIVE)?;
     let (sign_out, signature_rx) = channel(s, signer, Some(verifier), SEND)?;
-    let (ask, requests) = channel(s, m.client, Some(verifier), SEND)?;
-    let (reply, replies) = match channel(s, m.client, Some(verifier), RECEIVE) {
-        Ok(v) => v,
-        Err(e) => {
-            let root = s.ipc.lookup(m.client, ask, 0)?;
-            s.ipc.close(root);
-            return Err(e);
-        }
-    };
+    // Une conversation privée, sans GRANT/MANAGE : deux feuilles et
+    // une seule racine au shell. Réserve sa quatrième racine à l'admission.
+    let (ask, requests) = auth_lab::conversation(s, client, client, verifier)?;
+    let (reply, replies) = (ask, requests);
     config(s, signer, 7, &[sign_in, sign_out]);
     config(s, signer, 9, &shell);
-    config(s, verifier, 11, &shell);
-    config(s, verifier, 16, &[replies, challenge_tx, signature_rx]);
-    config(s, verifier, 15, &[requests]);
-    config(s, m.client, 17, &[reply]);
-    config(s, m.client, 16, &[ask]);
+    config(s, verifier, 11+offset, &shell);
+    if !second {
+        use sha2::{Digest,Sha256};
+        let image=Sha256::digest(include_bytes!(concat!(env!("OUT_DIR"),"/shell.elf")));
+        let words:[u64;4]=core::array::from_fn(|i|u64::from_le_bytes(image[8*i..8*i+8].try_into().unwrap()));
+        config(s, verifier, 44, &words);
+        config(s, m.fs, 472, &shell);
+    }
+    config(s, verifier, 16+offset, &[replies, challenge_tx, signature_rx]);
+    config(s, verifier, 15+offset, &[requests]);
+    config(s, client, 17, &[reply]);
+    config(s, client, 16, &[ask]);
     hal::log(format_args!(
         "NXLOGIN route shell={} verificateur={} signataire={}",
-        m.client.number, verifier.number, signer.number
+        client.number, verifier.number, signer.number
     ));
     Ok(())
 }
@@ -62,7 +66,9 @@ pub(super) const RELAY: u64 = 21;
 
 /// Les deux racines de transport sont comptées au courtier, avec des pairs
 /// fixes. Aucun pair ne peut les dupliquer, en changer les droits ou la cible.
-pub(super) fn connect_relay(s: &mut Core, m: Session, relay: Pid) -> Res<()> {
+pub(super) fn connect_relay(s: &mut Core, m: Session, relay: Pid, second: bool) -> Res<()> {
+    let client=if second {second_shell(s,m)?} else {m.client};
+    let offset=if second {21} else {0};
     let issuer = s
         .processes
         .slots
@@ -78,9 +84,17 @@ pub(super) fn connect_relay(s: &mut Core, m: Session, relay: Pid) -> Res<()> {
         .pid;
     let (rx, send) = channel(s, relay, Some(issuer), RECEIVE)?;
     let (tx, receive) = channel(s, relay, Some(issuer), SEND)?;
-    super::super::session_relay::register(s, m.client, issuer, relay, m.fs, send, tx)?;
+    super::super::session_relay::register(s, client, issuer, relay, m.fs, send, tx)?;
     config(s, relay, 5, &[rx, tx]);
-    config(s, issuer, 20, &[receive]);
-    config(s, issuer, 19, &[send]);
+    config(s, issuer, 20+offset, &[receive]);
+    config(s, issuer, 19+offset, &[send]);
     Ok(())
+}
+
+fn second_shell(s:&Core,m:Session)->Res<Pid> {
+    let mut peers=s.processes.slots.iter().flatten().filter(|p|
+        p.service_owner==Some(m.manager) && p.service_id==24 && p.outcome.is_none() && p.space.is_some());
+    let p=peers.next().ok_or(CLOSED)?.pid;
+    if peers.next().is_some() {return Err(DENIED);}
+    Ok(p)
 }

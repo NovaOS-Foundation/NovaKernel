@@ -1,12 +1,12 @@
 use super::*;
 
-fn dword(buf: &[u8], i: usize) -> u32 {
+pub(super) fn dword(buf: &[u8], i: usize) -> u32 {
     u32::from_le_bytes(buf[i..i + 4].try_into().unwrap())
 }
-fn word(buf: &[u8], i: usize) -> u64 {
+pub(super) fn word(buf: &[u8], i: usize) -> u64 {
     u64::from_le_bytes(buf[i..i + 8].try_into().unwrap())
 }
-fn input<const N: usize>(
+pub(super) fn input<const N: usize>(
     space: &UserSpace,
     addr: u64,
     size: u64,
@@ -362,6 +362,8 @@ impl Domain {
                 if self.metrics.includes(pid) {
                     self.metrics.sample(2, admitted, metrics::stamp());
                 }
+                #[cfg(feature="novaauth-sessions-lab")]
+                self.output_probe.delivered(pid, ep, kind, msg);
                 Ok(kind as u64)
             })())
         })
@@ -595,6 +597,12 @@ pub(super) fn invoke(id: u64, args: [u64; 3]) -> Res<u64> {
             if s.processes.get(p).outcome.is_some() {
                 return (Err(CANCELLED), 0, p.number);
             }
+            #[cfg(feature="novaauth-sessions-lab")]
+            {
+                if !s.ipc.waits.has(tid.slot) && let Some(r)=exec::authority_intercept(s,p,id,args) {return (r.map(Some),0,p.number);}
+                session_relay::expire(s);
+                if !s.ipc.waits.has(tid.slot) && let Some(r)=session_relay::intercept(s,p,id,args) {return (r.map(Some),0,p.number);}
+            }
             let space = s.processes.get(p).space.as_ref().unwrap();
             let resuming = s.ipc.waits.has(tid.slot);
             #[cfg(all(feature="ethernet-v1-port",any(all(target_arch="x86_64",feature="net-q35-lab"),all(target_arch="aarch64",feature="net-arm-lab"))))]
@@ -665,6 +673,8 @@ fn ticket_request(s: &mut Core, owner: Pid, id: u64, [key, address, size]: [u64;
         let root = s.ipc.lookup(owner, key, 0)?;
         s.processes.get_mut(owner).exec.clear();
         s.ipc.close(root);
+        #[cfg(feature="novaauth-sessions-lab")]
+        exec::resource_trace(s,owner,"fermeture");
         return Ok(0);
     }
     if id != IPC_SEND {

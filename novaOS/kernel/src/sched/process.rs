@@ -79,6 +79,8 @@ struct Process {
     pipe_reader_wait: Option<WaitRight>,
     pending_reader: Option<ipc::PendingReader>,
     reader_receipt: Option<ipc::ReaderReceipt>,
+    #[cfg(feature="novaauth-sessions-lab")]
+    session_origin: Option<(Pid,[u8;32])>,
     exec: Vec<ipc::exec::Ticket>,
     debug_messages: u8,
     terminal: u8,
@@ -94,6 +96,8 @@ pub(super) struct Table {
     instances: Registry<MAX>,
     temporary: tmp::Broker,
     cache: cache::Broker,
+    #[cfg(feature="novaauth-sessions-lab")]
+    relays: [Option<ipc::session_relay::Route>; 2],
     manager: Option<ipc::service::Session>,
     pub(super) syscall_switches: u64,
     blocked_waits: u64,
@@ -108,6 +112,8 @@ impl Table {
             instances: Registry::new(),
             temporary: tmp::Broker::new(),
             cache: cache::Broker::new(),
+            #[cfg(feature="novaauth-sessions-lab")]
+            relays: [None, None],
             manager: None,
             syscall_switches: 0,
             blocked_waits: 0,
@@ -354,6 +360,8 @@ fn publish_image_numerote(
             pipe_reader_wait: None,
             pending_reader: None,
             reader_receipt: None,
+            #[cfg(feature="novaauth-sessions-lab")]
+            session_origin: None,
             exec: Vec::new(),
             debug_messages: 0,
             terminal: 0,
@@ -430,6 +438,8 @@ fn retire_member(s: &mut Core, pid: Pid, result: Outcome, entered: u64) {
     if let Some(pending) = s.processes.get_mut(pid).pending_reader.take() {
         pending.abort(s);
     }
+    #[cfg(feature="novaauth-sessions-lab")]
+    ipc::session_relay::retired(s,pid);
     ipc::exec::retired(s, pid);
     crate::hardware::block::died(pid.number);
     #[cfg(all(target_arch = "x86_64", feature = "vtd-lab"))]
@@ -497,6 +507,8 @@ pub(super) fn detach(pid: Pid) {
         })
         .unwrap();
         release_instance(instance);
+        #[cfg(feature="novaauth-sessions-lab")]
+        with(|s| ipc::exec::retired_resources(s,pid));
     }
 }
 

@@ -29,7 +29,8 @@ pub(in crate::sched::process::ipc) fn attach(
     permit: Permit,
     head: [u8; 32],
 ) -> Res<()> {
-    let r = s.processes.relay.as_ref().ok_or(REVOKED)?;
+    let at_route=route_for(s,owner)?;
+    let r = s.processes.relays[at_route].as_ref().ok_or(REVOKED)?;
     let lease = r.live.ok_or(REVOKED)?;
     if r.down
         || r.shell != owner
@@ -60,7 +61,7 @@ pub(in crate::sched::process::ipc) fn attach(
         s.ipc.nodes.get_mut(root.id.slot()).rights = 0;
         // Page NXADMIN1, avant publication et première instruction de l'enfant.
         service::config(s, child, 8, &[leaf, 0]);
-        s.processes.relay.as_mut().ok_or(REVOKED)?.administrative[at] = Some(Channel {
+        s.processes.relays[at_route].as_mut().ok_or(REVOKED)?.administrative[at] = Some(Channel {
             root: root.id,
             child,
             instance,
@@ -188,3 +189,7 @@ pub(super) fn intercept(s: &Core, r: &Route, p: Pid, sys: u64, args: [u64; 3]) -
         _ => Some(Err(DENIED)),
     }
 }
+
+impl Channel {pub(super) fn belongs(&self,p:Pid,issuer:Pid,key:u64)->bool {
+    (p==self.child && key==self.leaf) || (p==issuer && key==self.peer)
+}}

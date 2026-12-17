@@ -6,6 +6,10 @@ pub(crate) mod lifecycle;
 pub(super) use bulk::features;
 mod spawn;
 pub(super) mod exec;
+#[cfg(feature="novaauth-sessions-lab")]
+pub(super) mod session_relay;
+#[cfg(feature="novaauth-sessions-lab")]
+pub(in crate::sched) fn expire_pipeline(s:&mut Core) {session_relay::timer(s);}
 pub(super) mod service;
 pub(crate) mod instance_probe;
 pub(crate) mod tmp_probe;
@@ -24,6 +28,8 @@ mod traffic;
 pub(crate) mod input;
 #[cfg(any(feature="ethernet-v1-port", feature="vtd-natif-q35"))]
 pub(super) mod liaison_ethernet;
+#[cfg(feature="novaauth-sessions-lab")]
+mod administration_output_probe;
 mod pipe;
 mod pipe_admission;
 pub(super) use pipe_admission::{PendingReader, ReaderReceipt};
@@ -1013,6 +1019,10 @@ pub(crate) struct Domain {
     operations: u64,
     probe_clock: Option<u64>,
     metrics: metrics::Metrics,
+    #[cfg(feature="novaauth-sessions-lab")]
+    output_probe: administration_output_probe::Probe,
+    #[cfg(feature="novaauth-sessions-lab")]
+    root_trace: bool,
 }
 impl Domain {
     pub const fn new() -> Self {
@@ -1050,6 +1060,10 @@ impl Domain {
             operations: 0,
             probe_clock: None,
             metrics: metrics::Metrics::new(),
+            #[cfg(feature="novaauth-sessions-lab")]
+            output_probe: administration_output_probe::Probe::new(),
+            #[cfg(feature="novaauth-sessions-lab")]
+            root_trace: false,
         }
     }
     #[cfg(any(feature = "net-arm-lab", feature = "net-q35-lab"))]
@@ -1172,6 +1186,11 @@ impl Domain {
         let e = &mut self.locals.get_mut(p.slot).entries[slot];
         assert_eq!(e.key, 0);
         *e = Entry { key, node: id };
+        #[cfg(feature="novaauth-sessions-lab")]
+        {
+        let (ep,n,h,w) = self.budget_usage(p);
+        hal::log(format_args!("NAUTH install pid={} roots={} handles={h} endpoints={ep} nodes={n} waits={w}",p.number,self.root_count(p.number)));
+        }
     }
     fn unlink(&mut self, id: Reference) {
         #[cfg(any(all(target_os = "none", target_arch = "x86_64"), feature = "ethernet-net4-ram"))]
@@ -1213,7 +1232,34 @@ impl Domain {
             }
         }
     }
+    #[cfg(feature="novaauth-sessions-lab")]
+    pub(super) fn tls_snapshot(&self, p: Pid) -> (usize,usize,usize,usize) {
+        (self.root_count(p.number),self.budget_usage(p).2,
+         self.waits.ids().filter(|&id| self.waits.get(id).pid==p).count(), self.pages())
+    }
+    #[cfg(feature="novaauth-sessions-lab")]
+    fn budget_usage(&self, p: Pid) -> (usize,usize,usize,usize) {
+        (self.ends.ids().count(), self.nodes.ids().count(),
+         self.caps(p).map_or(0, |t| t.entries.iter().filter(|v| v.key!=0).count()),
+         self.waits.ids().count())
+    }
+    #[cfg(feature="novaauth-sessions-lab")]
+    fn root_count(&self, owner:u64)->usize {
+        self.ends.ids().filter(|&i|self.ends.get(i).owner==owner).count()
+    }
     fn create(&mut self, p: Pid) -> Res<u64> {
+        // Trace de budget du laboratoire, activée à la compilation par NOVA_ROOT_TRACE=1.
+        #[cfg(feature="novaauth-sessions-lab")]
+        if option_env!("NOVA_ROOT_TRACE") == Some("1") && !core::mem::replace(&mut self.root_trace, true) {
+            let usage=|s:&Self| (s.ends.ids().count(),s.nodes.ids().count(),
+                s.caps(p).map_or(0,|l|l.entries.iter().filter(|v|v.key!=0).count()));
+            let before=usage(self);
+            let result=self.create(p);
+            self.root_trace=false;
+            hal::log(format_args!("BUDGET create pid={} roots={} err={} before={:?} after={:?}",
+                p.number,self.root_count(p.number),result.err().unwrap_or(0),before,usage(self)));
+            return result;
+        }
         if self
             .ends
             .ids()
@@ -1458,7 +1504,16 @@ impl Domain {
         }
         let trace = self.ends.get(ep.slot()).pipe.filter(|p| p.trace);
         self.release_lane(ep);
+        #[cfg(feature="novaauth-sessions-lab")]
+        let owner=self.ends.get(ep.slot()).owner;
         self.ends.remove(ep.slot());
+        #[cfg(feature="novaauth-sessions-lab")]
+        {
+        self.output_probe.endpoint_closed(ep);
+        if option_env!("NOVA_ROOT_TRACE")==Some("1") {
+            hal::log(format_args!("BUDGET destroy pid={} roots={}",owner,self.root_count(owner)));
+        }
+        }
         if let Some(pipe) = trace {
             let nodes = self.nodes.ids().filter(|&i| self.nodes.get(i).endpoint == ep).count();
             let waits = self.waits.ids().filter(|&i| self.waits.get(i).ep == ep && self.waits.get(i).done.is_none()).count();

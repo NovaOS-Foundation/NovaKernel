@@ -332,6 +332,10 @@ fn main() {
         if name == "devices" && env::var_os("CARGO_FEATURE_MATERIEL_LAB").is_some() {
             rust.arg("--cfg").arg("materiel_lab");
         }
+        if name == "service_manager" && env::var_os("CARGO_FEATURE_NOVAAUTH_SESSIONS_LAB").is_some() {
+            rust.args(["--cfg", "novaauth_sessions_lab"]);
+            println!("cargo::rerun-if-env-changed=NOVA_VFS_OBJECTS");
+        }
         if name == "journal_service" && env::var_os("CARGO_FEATURE_JOURNAL_PANNES_LAB").is_some() {
             rust.args(["--cfg", "journal_pannes"]);
         }
@@ -505,6 +509,29 @@ fn main() {
             "transactions-t3"
         };
         cargo_service.args(["--features", feature]);
+    }
+    if env::var_os("CARGO_FEATURE_NOVAAUTH_SESSIONS_LAB").is_some() {
+        for name in ["NOVA_RELAY_FAULT","NOVA_PACKAGE_CUT","NOVA_LAB_ALICE","NOVA_LAB_BOB","NOVA_VFS_OBJECTS","NOVA_PACKAGE_PUBLIC"] {
+            println!("cargo::rerun-if-env-changed={name}");
+        }
+        for key in ["NOVA_LAB_ALICE","NOVA_LAB_BOB","NOVA_VFS_OBJECTS","NOVA_PACKAGE_PUBLIC","NOVA_QEMU_SERVER_SEED","NOVA_QEMU_SERVER_PUB","NOVA_GUEST_CERT","NOVA_AUTHORITY_CERT","NOVA_FIXTURE_CA","NOVA_AUTHORITY_PUB","NOVA_DECISION_PUB"] {
+            if let Some(path)=env::var_os(key) {
+                println!("cargo::rerun-if-env-changed={key}");
+                println!("cargo::rerun-if-changed={}",std::path::Path::new(&path).display());
+            }
+        }
+        cargo_service.args(["--features", "novaauth-sessions-lab"]);
+        let guest_flags = format!("{flags}\x1f--cfg\x1fchacha20_force_soft\x1f--cfg\x1fpoly1305_force_soft\x1f--cfg\x1faes_force_soft\x1f--cfg\x1fpolyval_force_soft\x1f--cfg\x1fcurve25519_dalek_backend=\"serial\"");
+        let built = Command::new(env::var_os("CARGO").unwrap())
+            .args(["build","--release","--locked","--offline","--features","selective-exec-guest","--bins","--target",&target])
+            .current_dir(user.join("novaauth/service"))
+            .env("CARGO_TARGET_DIR",&work)
+            .env("CARGO_ENCODED_RUSTFLAGS",&guest_flags)
+            .status().expect("compilation des deux ELF NovaAuth");
+        assert!(built.success(), "liaison des ELF NovaAuth");
+        for name in ["auth-verifier","auth-client","shell-signer","shell-signer-bob","exec-relay","recovery-alice","recovery-bob","registre-incarnation","signataire-incarnation"] {
+            std::fs::copy(work.join(&target).join("release").join(name),out.join(format!("{name}.elf"))).unwrap();
+        }
     }
     if nvme_lab {
         cargo_service.args(["--features", "nvme-lab"]);

@@ -30,7 +30,38 @@ fn debug_write(addr: u64, len: u64) -> Result<u64, u64> {
         Ok(p.pid.number)
     })?;
     let msg = core::str::from_utf8(bytes).expect("ASCII filtré");
+    #[cfg(feature="novaauth-sessions-lab")]
+    if matches!(msg, "NAR2 registre avant" | "NAR2 registre apres" | "NAR2 capture avant" | "NAR2 capture apres") {
+        with(|s| {
+            let who=caller(s);
+            let process=s.processes.get(who);
+            if process.service_id==22 && s.processes.manager.is_some_and(|m| process.service_owner==Some(m.manager)) {
+                let (roots,handles,waits,ipc)=s.ipc.tls_snapshot(who);
+                let (pages,stack)=process.space.as_ref().unwrap().page_counts();
+                hal::log(format_args!("NAR2 mesure {msg} roots={roots} handles={handles} waits={waits} pages={pages} pile={stack} cadres_ipc_globaux={ipc}"));
+            }
+        });
+    }
+    #[cfg(feature="novaauth-sessions-lab")]
+    if matches!(msg, "NAUTH TLS avant" | "NAUTH TLS actif" | "NAUTH TLS apres" | "NAUTH capture avant" | "NAUTH capture apres") {
+        with(|s| {
+            let who=caller(s);
+            let process=s.processes.get(who);
+            if process.service_id==23 && s.processes.manager.is_some_and(|m| process.service_owner==Some(m.manager)) {
+                let (roots,handles,waits,ipc)=s.ipc.tls_snapshot(who);
+                let (pages,stack)=process.space.as_ref().unwrap().page_counts();
+                hal::log(format_args!("NAUTH mesure {msg} roots={roots} handles={handles} waits={waits} pages={pages} pile={stack} cadres_ipc_globaux={ipc}"));
+            }
+        });
+    }
     if !storage::time_marker(msg) {
+        #[cfg(feature="novaauth-sessions-lab")]
+        if msg.starts_with("R2PROBE ") {
+            hal::log(format_args!("R2TIME pid={pid} ticks={} {msg}",ticks()));
+        } else {
+            hal::log(format_args!("DEBUG pid={pid} {msg}"));
+        }
+        #[cfg(not(feature="novaauth-sessions-lab"))]
         hal::log(format_args!("DEBUG pid={pid} {msg}"));
     }
     Ok(len)
@@ -134,7 +165,11 @@ pub(crate) fn call(id: u64, args: [u64; 3], pc: u64, sp: u64, level: &'static st
     }
     context::enable();
     let [a, b, c] = args;
+    #[cfg(feature="novaauth-sessions-lab")]
+    let private = if id == IPC_NOTIFY && !secondary { ipc::session_relay::private_launch(args) } else { None };
     let result = match id {
+        #[cfg(feature="novaauth-sessions-lab")]
+        IPC_NOTIFY if private.is_some() => private.unwrap(),
         crate::terminal::SPAWN if a == crate::terminal::EXEC_TICKET && c == 0 =>
             ipc::exec::consume(b),
         // Les baux matériels, le terminal et le droit de suivi d’un enfant ont

@@ -48,14 +48,22 @@ pub(super) fn issue_authenticated(
     role: u8,
     control: u64,
     scope: [u64; 3],
+    authority_head:[u8;32],
+    administrative:Option<super::session_relay::administration::Permit>,
+    authentication_epoch:u64,
 ) -> Res<u64> {
+    if authentication_epoch==0 || authentication_epoch>=1<<63 {return Err(DENIED);}
     let permit = Permit {
         issuer,
         owner,
         instance: current(s, owner)?.instance,
         binding,
+        authority_head:Some(authority_head),
     };
+    if administrative.is_some() && (scope!=[0;3] || config.get(..8)!=Some(b"NXADMIN1")) {return Err(DENIED);}
     let key = issue(s, permit, image, config, deadline)?;
+    s.processes.get_mut(owner).exec[0].administrative=administrative.map(|p|(p,authority_head));
+    s.processes.get_mut(owner).exec[0].authentication_epoch=authentication_epoch;
     s.processes.get_mut(owner).exec[0].relayed = Some(false);
     s.processes.get_mut(owner).exec[0].flow = (role, control);
     s.processes.get_mut(owner).exec[0].scope = scope;

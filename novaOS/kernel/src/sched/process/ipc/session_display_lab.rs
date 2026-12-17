@@ -22,10 +22,14 @@ pub(in crate::sched::process::ipc) fn attach(
     stdin: bool,
 ) -> Res<()> {
     let mask = crate::terminal::OUTPUT | crate::terminal::ERROR;
-    if !owns_session(s, shell, binding.session) || live(s, shell)?.terminal & mask != mask {
+    let at = route_for(s, shell)?;
+    let selected = s.processes.relays[at].as_ref().ok_or(REVOKED)?;
+    if !owns_session(s, shell, binding.session)
+        || (selected.console_route && live(s, shell)?.terminal & mask != mask)
+        || (!selected.console_route && (scope != [0;3] || stdin)) {
         return Err(DENIED);
     }
-    let r = s.processes.relay.as_ref().ok_or(REVOKED)?;
+    let r = s.processes.relays[at].as_ref().ok_or(REVOKED)?;
     let available = r
         .captures
         .iter()
@@ -55,8 +59,10 @@ pub(in crate::sched::process::ipc) fn attach(
     ];
     service::config(s, child, 2, &[output.0, error.0]);
     let mut files = [None; 2];
-    let storage = r_storage(s)?;
-    service::config(s, storage, 96 + available * 16, &[0]);
+    let storage = s.processes.relays[at].as_ref().ok_or(REVOKED)?.storage;
+    if s.processes.relays[at].as_ref().ok_or(REVOKED)?.console_route {
+        service::config(s, storage, 96 + available * 16, &[0]);
+    }
     if scope[0] != 0 && scope[1] != 0 {
         let tx = service::channel(s, child, Some(storage), SEND)?;
         let rx = service::channel(s, child, Some(storage), RECEIVE)?;
@@ -101,7 +107,7 @@ pub(in crate::sched::process::ipc) fn attach(
     } else {
         (None, 0)
     };
-    s.processes.relay.as_mut().unwrap().captures[available] = Some(Capture {
+    s.processes.relays[at].as_mut().unwrap().captures[available] = Some(Capture {
         child,
         input,
         writer,
@@ -109,6 +115,23 @@ pub(in crate::sched::process::ipc) fn attach(
         roots,
         reads: [output.1, error.1],
     });
+    Ok(())
+}
+
+pub(super) fn attach_catalog_reader(s:&mut Core,shell:Pid,child:Pid,session:[u8;32])->Res<()>{
+    if !owns_session(s,shell,session){return Err(REVOKED);}
+    let at=route_for(s,shell)?;
+    let r=s.processes.relays[at].as_ref().ok_or(REVOKED)?;
+    let available=r.captures.iter().position(|entry|entry.is_none_or(|c|{
+        let parent=s.processes.get(shell);
+        ![parent.wait_right,parent.pipe_reader_wait].into_iter().flatten().any(|w|w.target==c.child)
+    })).ok_or(LIMIT)?;
+    let out=service::channel(s,child,Some(shell),SEND)?;
+    let err=service::channel(s,child,Some(shell),SEND)?;
+    let roots=[Some(s.ipc.lookup(child,out.0,SEND)?.id),Some(s.ipc.lookup(child,err.0,SEND)?.id)];
+    service::config(s,child,480,&[0x4e585652415731,out.0,err.0]);
+    let r=s.processes.relays[at].as_mut().unwrap();
+    r.captures[available]=Some(Capture{child,input:None,writer:0,files:[None;2],roots,reads:[out.1,err.1]});
     Ok(())
 }
 
@@ -127,6 +150,7 @@ pub(super) fn retire_input(s: &mut Core, route: &mut Route, child: Pid) {
 
 pub(super) fn revoke(s: &mut Core, r: &mut Route) {
     for c in r.captures.iter_mut().filter_map(Option::take) {
+        super::super::administration_output_probe::forget(s, c.child);
         for root in c
             .roots
             .into_iter()
@@ -149,11 +173,13 @@ pub(super) fn intercept(s: &Core, r: &Route, p: Pid, sys: u64, args: [u64; 3]) -
             let n = s.ipc.lookup(p, args[0], SEND)?;
             let end = s.ipc.ends.get(n.endpoint.slot());
             if end.owner != p.number
-                || end.root != n.id
-                || n.rights != SEND
+                || end.root != r.authentication
+                || n.parent != r.authentication
+                || n.rights != SEND|RECEIVE
+                || s.ipc.node(r.authentication).is_none_or(|root| root.rights!=0)
                 || !s.ipc.nodes.ids().any(|i| {
                     let v = s.ipc.nodes.get(i);
-                    v.parent == n.id && v.holder as usize == r.issuer.slot && v.rights == RECEIVE
+                    v.parent == r.authentication && v.holder as usize == r.issuer.slot && v.rights == SEND|RECEIVE
                 })
                 || r.live.is_none_or(|l| l.limit <= time_ms())
             {
@@ -211,6 +237,17 @@ pub(super) fn intercept(s: &Core, r: &Route, p: Pid, sys: u64, args: [u64; 3]) -
     }
 }
 
-fn r_storage(s: &Core) -> Res<Pid> {
-    s.processes.relay.as_ref().map(|r| r.storage).ok_or(REVOKED)
+impl Capture { pub(super) fn belongs(&self, p:Pid)->bool {self.child==p} }
+
+
+pub(in crate::sched::process::ipc) fn observe_child(s: &mut Core, owner: Pid, child: Pid) {
+    let capture = route_for(s,owner).ok().and_then(|at|s.processes.relays[at].as_ref()).and_then(|r| {
+        let lease=r.live?;
+        if r.shell!=owner {return None;}
+        r.captures.iter().flatten().find(|c|c.child==child).map(|c| (lease.id,c.roots,c.reads))
+    });
+    let result = capture.ok_or(DENIED).and_then(|(sid,roots,reads)| {
+        super::super::administration_output_probe::attach(s,owner,child,sid,roots,reads)
+    });
+    if result.is_err() {super::super::administration_output_probe::invalid();}
 }

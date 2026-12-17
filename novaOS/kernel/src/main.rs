@@ -414,6 +414,11 @@ fn main_thread() {
         b"namespace-disconnect" => Some(38),
         b"namespace-depth" => Some(36),
         b"namespace-inspect" => Some(37),
+        #[cfg(feature = "novaauth-sessions-lab")]
+        b"novaauth-sessions" => {
+            AUTH_SESSIONS_LAB.store(true, core::sync::atomic::Ordering::Release);
+            Some(41)
+        },
         b"cli" => Some(41),
         b"cli-test" => Some(42),
         b"services-test" => Some(75),
@@ -871,3 +876,5 @@ mod retrait_efi {
         crate::hal::cpu::halt()
     }
 }
+#[cfg(feature = "novaauth-sessions-lab")]
+static AUTH_SESSIONS_LAB: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);

@@ -92,6 +92,25 @@ impl Domain {
         Ok(key)
     }
 
+    #[cfg(feature="novaauth-sessions-lab")]
+    pub(super) fn relay_direction(&self, shell:Pid, root:Node, direction:u32)->Res<()> {
+        let owner=self.lookup(shell,root.key,MANAGE)?;
+        let end=self.ends.get(root.endpoint.slot());
+        let p=end.pipe.ok_or(DENIED)?;
+        if owner.id!=root.id || root.id!=end.root || end.owner!=shell.number {return Err(DENIED);}
+        if p.revoked {return Err(REVOKED);}
+        match direction {
+            SEND if p.writer.is_none() && !p.writer_closed && !p.reader_closed=>Ok(()),
+            RECEIVE if p.reader.is_none() && !p.reader_closed=>Ok(()),
+            _=>Err(REFUSED)
+        }
+    }
+    #[cfg(feature="novaauth-sessions-lab")]
+    pub(super) fn relay_attached(&mut self,root:Node,recipient:Pid,direction:u32) {
+        let p=self.ends.get_mut(root.endpoint.slot()).pipe.as_mut().unwrap();
+        if direction==SEND {p.writer=Some(recipient);} else {p.reader=Some(recipient);}
+    }
+
     pub(super) fn pipe_close(&mut self, n: Node) {
         let ep = self.ends.get_mut(n.endpoint.slot());
         let Some(pipe) = &mut ep.pipe else { return };

@@ -185,11 +185,12 @@ pub(super) fn handles_notify(s: &Core, r: &Route, p: Pid, a: [u64; 3]) -> bool {
                 .lookup(p, a[0], MANAGE)
                 .is_ok_and(|n| s.ipc.ends.get(n.endpoint.slot()).pipe.is_some()))
 }
-fn apply<T>(f: impl FnOnce(&mut Core, &mut Route) -> Res<T>) -> Res<T> {
+fn apply<T>(parent: Pid, f: impl FnOnce(&mut Core, &mut Route) -> Res<T>) -> Res<T> {
     with(|s| {
-        let mut r = s.processes.relay.take().ok_or(REVOKED)?;
+        let at=route_for(s,parent)?;
+        let mut r = s.processes.relays[at].take().ok_or(REVOKED)?;
         let res = f(s, &mut r);
-        s.processes.relay = Some(r);
+        s.processes.relays[at] = Some(r);
         res
     })
 }
@@ -237,7 +238,7 @@ pub(in crate::sched::process) fn dispatch(a: [u64; 3]) -> Option<Res<u64>> {
     let guard = Guard::new();
     let (parent, is_reader, original, control, sequence) = with(|s| {
         let p = s.thread(s.current()).owner?;
-        let r = s.processes.relay.as_ref()?;
+        let r = s.processes.relays[route_for(s,p).ok()?].as_ref()?;
         if p != r.shell || a[0] == 0 {
             return None;
         }
@@ -260,7 +261,7 @@ pub(in crate::sched::process) fn dispatch(a: [u64; 3]) -> Option<Res<u64>> {
         with(|s| threads::status(s))?;
         let data = arguments(parent, a[1], a[2])?;
         if is_reader {
-            let (admission, image, d) = apply(|s, r| {
+            let (admission, image, d) = apply(parent, |s, r| {
                 if r.bridge.sequence != sequence || r.bridge.reader != a[0] {
                     return Err(REVOKED);
                 }
@@ -279,7 +280,7 @@ pub(in crate::sched::process) fn dispatch(a: [u64; 3]) -> Option<Res<u64>> {
                     let ports = u64::from(crate::terminal::OUTPUT | crate::terminal::ERROR);
                     let plan = image.admission(ports, false)?;
                     let child = image.principal(&data, plan)?;
-                    let valid = apply(|s, r| {
+                    let valid = apply(parent, |s, r| {
                         if r.bridge.sequence != sequence
                             || time_ms() >= r.bridge.deadline
                             || destination(s, r, d.image)? != d
@@ -301,7 +302,7 @@ pub(in crate::sched::process) fn dispatch(a: [u64; 3]) -> Option<Res<u64>> {
             let _ = with(|s| pipe_admission::acknowledge(s, parent, control));
             return status;
         }
-        let (image, d, control) = apply(|s, r| {
+        let (image, d, control) = apply(parent, |s, r| {
             let d = destination(s, r, r.bridge.image)?;
             if !r.bridge.pending.prendre(a[0], d, time_ms()) {
                 return Err(REFUSED);
@@ -313,7 +314,7 @@ pub(in crate::sched::process) fn dispatch(a: [u64; 3]) -> Option<Res<u64>> {
             let ports = u64::from(crate::terminal::ERROR);
             let plan = image.admission(ports, true)?;
             let child = image.principal(&data, plan)?;
-            let setup = apply(|s, r| {
+            let setup = apply(parent, |s, r| {
                 if destination(s, r, d.image)? != d
                     || !r.bridge.pending.terminer(a[0], d, time_ms())
                 {
@@ -340,7 +341,7 @@ pub(in crate::sched::process) fn dispatch(a: [u64; 3]) -> Option<Res<u64>> {
             }
             Ok(child)
         })?;
-        apply(|s, r| {
+        apply(parent, |s, r| {
             if r.bridge.root.map(|v| v.0) != Some(d.pipe) || destination(s, r, d.image)? != d {
                 return Err(REVOKED);
             }
@@ -350,7 +351,7 @@ pub(in crate::sched::process) fn dispatch(a: [u64; 3]) -> Option<Res<u64>> {
         })
     })();
     if result.is_err() && claimed {
-        let _ = apply(|s, r| {
+        let _ = apply(parent, |s, r| {
             if r.bridge.sequence == sequence
                 && r.bridge.root == Some(original)
                 && r.bridge.control == control
@@ -363,3 +364,5 @@ pub(in crate::sched::process) fn dispatch(a: [u64; 3]) -> Option<Res<u64>> {
     drop(guard);
     Some(result)
 }
+
+impl Bridge {pub(super) fn matches_sequence(&self,key:u64)->bool {key!=0 && self.sequence==key}}

@@ -1,6 +1,8 @@
 //! Admission de deux processus par le lanceur. Seul le noyau garde
 //! l'autorité temporaire attachée au producteur jusqu'à publication du lecteur.
 use super::*;
+#[cfg(feature="novaauth-sessions-lab")]
+include!("ticket_pipe_lab.rs");
 
 /// Jamais exporté dans une table de handles. La génération du nœud et le PID
 /// complet survivent à la fermeture d'un handle ou au recyclage de son slot.
@@ -190,6 +192,7 @@ impl ReaderAdmission {
     /// de réponse IPC en aval ne repasse pas par ce chemin. Le constructeur
     /// retourne uniquement une erreur du chargeur local. Un statut de transport
     /// (TIMED_OUT, UNCERTAIN…) ne peut donc pas déclencher ce retrait.
+    #[cfg(not(feature="novaauth-sessions-lab"))]
     pub(super) fn admit(
         self,
         create: impl FnOnce() -> Result<Child, Error>,
@@ -202,6 +205,67 @@ impl ReaderAdmission {
                 Error::Full => LIMIT,
                 _ => REFUSED,
             })?;
+            let result = with(|s| {
+                let root = self.root(s)?;
+                let key = s.ipc.attach_stream(root, child.0, true, "stdin")?;
+                set_stream(s, child.0, 2, key);
+                let wait = WaitRight { target: child.0 };
+                let p = s.processes.get_mut(self.parent);
+                p.pipe_reader_wait = Some(wait);
+                let request = p.pending_reader.take().unwrap().request;
+                p.reader_receipt = Some(ReaderReceipt {
+                    request,
+                    decision: Ok(wait.target),
+                });
+                Ok(wait.key())
+            });
+            if result.is_ok() {
+                core::mem::forget(child);
+            } else {
+                retire_unpublished(child);
+            }
+            result
+        })();
+        admission.map_err(|status| {
+            let forced = with(|s| {
+                if self.matching(s).is_err() {
+                    return false;
+                }
+                let pending = s
+                    .processes
+                    .get_mut(self.parent)
+                    .pending_reader
+                    .take()
+                    .unwrap();
+                let request = pending.request;
+                let forced = pending.abort(s);
+                let decision = Err(ReaderFailure { status, forced });
+                s.processes.get_mut(self.parent).reader_receipt =
+                    Some(ReaderReceipt { request, decision });
+                forced
+            });
+            ReaderFailure { status, forced }
+        })
+    }
+
+    #[cfg(feature="novaauth-sessions-lab")]
+    pub(super) fn admit(
+        self,
+        create: impl FnOnce() -> Result<Child, Error>,
+    ) -> Result<u64, ReaderFailure> {
+        self.admit_status(|| create().map_err(|error| match error {
+                Error::Memory(crate::memory::Error::Exhausted) => NO_MEMORY,
+                Error::Full => LIMIT,
+                _ => REFUSED,
+            }))
+    }
+
+    #[cfg(feature="novaauth-sessions-lab")]
+    pub(super) fn admit_status(self, create: impl FnOnce() -> Res<Child>) -> Result<u64, ReaderFailure> {
+        let _guard = Guard::new();
+        let admission = (|| {
+            with(|s| self.root(s))?;
+            let child = create()?;
             let result = with(|s| {
                 let root = self.root(s)?;
                 let key = s.ipc.attach_stream(root, child.0, true, "stdin")?;
