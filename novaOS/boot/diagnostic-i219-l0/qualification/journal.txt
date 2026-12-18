@@ -1,0 +1,12 @@
+2026-12-18T07:46:50+00:00 verrou acquis
+2026-12-18T07:46:50+00:00 copie unique du magasin inactif créée
+2026-12-18T07:46:50+00:00 q35-iommu démarrage
+2026-12-18T07:47:44+00:00 q35-iommu pages E 8
+2026-12-18T07:51:44+00:00 q35-iommu QEMU terminé 0 après 240 s
+2026-12-18T07:51:44+00:00 q35-iommu magasin {'avant': '8c09b326b45951f539619b4d0f33e5e8fdbafa1cca9b173468f9df7e4a7725e0', 'apres': '0bd98e3e1fb1831e08f16b405ce37ccd068f96da3af84b2bb30f12dbf13bdf61', 'ecarts': ['Boot0000', 'Boot0001', 'BootOrder', 'ConIn', 'ConOut', 'ErrOut', 'Key0000', 'Key0001', 'Lang', 'MTC', 'MemoryTypeInformation', 'PlatformLang', 'Timeout', 'VarErrorFlag', 'VendorKeysNv', 'certdb'], 'bases': {'KEK': 'f7b69ebd6b7ea5e08747a80187e97bebc6a6aceb5e82999b637fd6b8b707d5b3', 'PK': '469735e2a7d596eef588ccf67214e12fe606d2691571d3e525d77cbe1db056dd', 'db': 'aae9caa1cc6862699cd06fae9bcd11d8e987e86dd190888bf9eca9b72c1460cb', 'dbx': '857a88a42c81314554bbc397ec3ce5f6249db5e27c887d3d476635e12443260f'}} clé intacte True
+2026-12-18T07:51:53+00:00 q35-sans-iommu démarrage
+2026-12-18T07:52:47+00:00 q35-sans-iommu pages E 8
+2026-12-18T07:56:47+00:00 q35-sans-iommu QEMU terminé 0 après 240 s
+2026-12-18T07:56:47+00:00 q35-sans-iommu magasin {'avant': '0bd98e3e1fb1831e08f16b405ce37ccd068f96da3af84b2bb30f12dbf13bdf61', 'apres': '1fba12414f49ea7cfcacd1e1c08d576633f24bb33bbf699babb74df092be92ce', 'ecarts': ['MTC'], 'bases': {'KEK': 'f7b69ebd6b7ea5e08747a80187e97bebc6a6aceb5e82999b637fd6b8b707d5b3', 'PK': '469735e2a7d596eef588ccf67214e12fe606d2691571d3e525d77cbe1db056dd', 'db': 'aae9caa1cc6862699cd06fae9bcd11d8e987e86dd190888bf9eca9b72c1460cb', 'dbx': '857a88a42c81314554bbc397ec3ce5f6249db5e27c887d3d476635e12443260f'}} clé intacte True
+2026-12-18T07:56:54+00:00 copie du magasin retirée
+2026-12-18T07:56:54+00:00 verrou libéré

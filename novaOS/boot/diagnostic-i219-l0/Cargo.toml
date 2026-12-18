@@ -1,0 +1,33 @@
+[package]
+name = "diagnostic-i219-l0"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Relevé passif L0 du Dynabook TECRA A50-J. Application UEFI autonome,
+# sans allocateur, sans pilote et sans écriture de support.
+[workspace]
+
+[[bin]]
+name = "diagnostic-i219-l0"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+r-efi = "=6.0.0"
+qrcodegen-no-heap = "=1.8.1"
+font8x8 = { version = "=0.3.1", default-features = false }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+overflow-checks = true
+codegen-units = 1
+lto = true
+strip = "symbols"
+debug = false
+
+[profile.dev]
+panic = "abort"

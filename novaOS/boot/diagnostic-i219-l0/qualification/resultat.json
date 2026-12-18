@@ -1,0 +1,105 @@
+{
+ "image": "207c4cd3287567b843076271b4c65bb63f3de743798374bdc6d07ef6a96ceb09",
+ "code": "32807682a9e5c0e2d192ecb6077941d4be8bcfa6b9cd6e60830c3a9f48c0555a",
+ "magasin_original": "8c09b326b45951f539619b4d0f33e5e8fdbafa1cca9b173468f9df7e4a7725e0",
+ "profils": [
+  {
+   "profil": "q35-iommu",
+   "captures": [],
+   "pages_E": 8,
+   "arret": 0,
+   "duree_X_s": 240,
+   "magasin": {
+    "avant": "8c09b326b45951f539619b4d0f33e5e8fdbafa1cca9b173468f9df7e4a7725e0",
+    "apres": "0bd98e3e1fb1831e08f16b405ce37ccd068f96da3af84b2bb30f12dbf13bdf61",
+    "ecarts": [
+     "Boot0000",
+     "Boot0001",
+     "BootOrder",
+     "ConIn",
+     "ConOut",
+     "ErrOut",
+     "Key0000",
+     "Key0001",
+     "Lang",
+     "MTC",
+     "MemoryTypeInformation",
+     "PlatformLang",
+     "Timeout",
+     "VarErrorFlag",
+     "VendorKeysNv",
+     "certdb"
+    ],
+    "bases": {
+     "KEK": "f7b69ebd6b7ea5e08747a80187e97bebc6a6aceb5e82999b637fd6b8b707d5b3",
+     "PK": "469735e2a7d596eef588ccf67214e12fe606d2691571d3e525d77cbe1db056dd",
+     "db": "aae9caa1cc6862699cd06fae9bcd11d8e987e86dd190888bf9eca9b72c1460cb",
+     "dbx": "857a88a42c81314554bbc397ec3ce5f6249db5e27c887d3d476635e12443260f"
+    }
+   },
+   "cle_intacte": true,
+   "rapports": [
+    {
+     "genre": 1,
+     "sha8": "C75F12F2B6810F21",
+     "total": 3,
+     "manquantes": [
+      1
+     ]
+    },
+    {
+     "genre": 2,
+     "sha8": "DC1863295AB06D83",
+     "total": 1,
+     "manquantes": [],
+     "sha256": "dc1863295ab06d83c1605fe0c3bce99d9be9bc06903748700b9d499719030fd7",
+     "integre": true
+    }
+   ]
+  },
+  {
+   "profil": "q35-sans-iommu",
+   "captures": [],
+   "pages_E": 8,
+   "arret": 0,
+   "duree_X_s": 240,
+   "magasin": {
+    "avant": "0bd98e3e1fb1831e08f16b405ce37ccd068f96da3af84b2bb30f12dbf13bdf61",
+    "apres": "1fba12414f49ea7cfcacd1e1c08d576633f24bb33bbf699babb74df092be92ce",
+    "ecarts": [
+     "MTC"
+    ],
+    "bases": {
+     "KEK": "f7b69ebd6b7ea5e08747a80187e97bebc6a6aceb5e82999b637fd6b8b707d5b3",
+     "PK": "469735e2a7d596eef588ccf67214e12fe606d2691571d3e525d77cbe1db056dd",
+     "db": "aae9caa1cc6862699cd06fae9bcd11d8e987e86dd190888bf9eca9b72c1460cb",
+     "dbx": "857a88a42c81314554bbc397ec3ce5f6249db5e27c887d3d476635e12443260f"
+    }
+   },
+   "cle_intacte": true,
+   "rapports": [
+    {
+     "genre": 1,
+     "sha8": "3C0BDC0A28F0DEFF",
+     "total": 3,
+     "manquantes": [
+      1
+     ]
+    },
+    {
+     "genre": 2,
+     "sha8": "5C2EA35D245F8873",
+     "total": 1,
+     "manquantes": [],
+     "sha256": "5c2ea35d245f887398d46c81a7bd11482326fc19fd3f25d9f3822cfda5551d28",
+     "integre": true
+    }
+   ]
+  }
+ ],
+ "magasin_final": "1fba12414f49ea7cfcacd1e1c08d576633f24bb33bbf699babb74df092be92ce",
+ "originaux_apres": {
+  "code": true,
+  "archive": true
+ }
+}
