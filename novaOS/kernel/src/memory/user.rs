@@ -34,14 +34,25 @@ struct LabLeaf {
     root: u64,
     descriptor: u64,
 }
-/// ASLR utilisateur v0.25.1. Le code ELF reste à son adresse de liaison
-/// (exécutables statiques) ; tas, pile principale et piles de threads glissent.
+/// ASLR utilisateur. v0.25.1 : tas, pile principale et piles de threads glissent.
+/// v0.25.2 : un exécutable relogeable (ET_DYN) est chargé à une base tirée au
+/// hasard ; un ET_EXEC reste à son adresse de liaison (transition).
 mod aslr {
     use super::{elf::Elf, PAGE};
     /// 2^40 octets : 28 bits d'entropie à la page pour le tas et la pile.
     pub(super) const HEAP_SPAN: u64 = 1 << 40;
     const STACK_SPAN: u64 = 1 << 40;
     pub(super) const THREAD_SPAN: u64 = 1 << 44;
+    /// Bases de code dans [4 Gio, 4 Gio + 1 Tio) : loin de DATA (0x401000),
+    /// du tas (2^46) et des piles ; 28 bits d'entropie à la page.
+    const CODE_FLOOR: u64 = 1 << 32;
+    const CODE_SPAN: u64 = 1 << 40;
+
+    /// Base d'un ET_DYN, multiple de l'alignement exigé par ses segments.
+    pub(super) fn code_base(align: u64) -> u64 {
+        let align = align.max(PAGE);
+        CODE_FLOOR + (crate::alea::u64() % (CODE_SPAN / align)) * align
+    }
 
     /// Multiple de PAGE uniformément tiré dans [0, span).
     pub(super) fn pages(span: u64) -> u64 {
@@ -54,6 +65,11 @@ mod aslr {
         let room = e.stack.saturating_sub(2 * PAGE).saturating_sub(high).min(STACK_SPAN);
         if room < PAGE { 0 } else { pages(room) }
     }
+}
+
+/// Base de chargement d'une image ELF : aléatoire pour un ET_DYN, 0 sinon.
+fn code_base(image: &[u8]) -> u64 {
+    if Elf::relogeable(image) { aslr::code_base(Elf::alignement(image)) } else { 0 }
 }
 
 pub const STACK: u64 = 0x800000;
@@ -296,7 +312,7 @@ impl UserSpace {
             return Err(Error::Geometry);
         }
         let elf = if image.starts_with(b"\x7fELF") {
-            Some(Elf::parse(image)?)
+            Some(Elf::parse(image, code_base(image))?)
         } else {
             None
         };
@@ -315,7 +331,7 @@ impl UserSpace {
             u16::from_le_bytes([image[56], image[57]]) as usize > PAGE as usize / 56 {
             return Err(Error::Geometry);
         }
-        let elf = Elf::parse(image)?;
+        let elf = Elf::parse(image, code_base(image))?;
         let pages = elf.segments().try_fold((ELF_TOP - elf.stack) / PAGE + 1, |count, segment| {
             count.checked_add((segment.end.next_multiple_of(PAGE) - (segment.start & !(PAGE - 1))) / PAGE)
         });
@@ -369,6 +385,13 @@ impl UserSpace {
                         s.loaded += 1;
                     }
                 }
+                // Relocations RELATIVE (ET_DYN) : écrites dans les pages
+                // inscriptibles déjà chargées, avant la première instruction.
+                for r in e.relocations(image)? {
+                    if !s.copy_to_user(m, r.at, &r.value.to_le_bytes()) {
+                        return Err(Error::Verification);
+                    }
+                }
                 for va in (e.stack - s.stack_slide..ELF_TOP - s.stack_slide - PAGE).step_by(PAGE as usize) {
                     s.map(m, va, Access::ReadWrite, 0, &[])?;
                     s.stack_extra += 1;
@@ -400,8 +423,11 @@ impl UserSpace {
     #[cfg(gestionnaire_dynamique)]
     pub(crate) fn verifier_image_chargee(&self,m:&mut Memory,objet:&SealedImage)->Result<(usize,usize)> {
         let bytes=objet.bytes();
-        let elf=Elf::parse(bytes)?;
+        // Même base que le chargement : l'image attendue est le fichier relogé.
+        let base=self.elf_view().map_or(0,|e|e.base);
+        let elf=Elf::parse(bytes,base)?;
         let mut tampon=[0u8;256];
+        let mut attendu=[0u8;256];
         let mut fichier=0;
         let mut zeros=0;
         for seg in elf.segments(){
@@ -410,9 +436,17 @@ impl UserSpace {
             while at<taille {
                 let n=(taille-at).min(tampon.len());
                 let src=seg.filesz.saturating_sub(at).min(n);
-                if !self.copy_from_user(m,seg.start+at as u64,&mut tampon[..n]) ||
-                    (src!=0 && tampon[..src]!=bytes[seg.offset+at..seg.offset+at+src]) ||
-                    tampon[src..n].iter().any(|&x|x!=0) {return Err(Error::Verification)}
+                let debut=seg.start+at as u64;
+                attendu[..src].copy_from_slice(&bytes[seg.offset+at..seg.offset+at+src]);
+                attendu[src..n].fill(0);
+                for r in elf.relocations(bytes)? {
+                    for (i,octet) in r.value.to_le_bytes().into_iter().enumerate() {
+                        let va=r.at+i as u64;
+                        if (debut..debut+n as u64).contains(&va) {attendu[(va-debut) as usize]=octet;}
+                    }
+                }
+                if !self.copy_from_user(m,debut,&mut tampon[..n]) || tampon[..n]!=attendu[..n]
+                    {return Err(Error::Verification)}
                 at+=n; fichier+=src; zeros+=n-src;
             }
         }
@@ -724,7 +758,7 @@ impl UserSpace {
 
 /// Les images mutées restent des octets du banc. Le parseur doit les rejeter avant tout mapping.
 pub(crate) fn check_elf_headers(image: &[u8]) {
-    assert!(Elf::parse(image).is_ok());
+    assert!(Elf::parse(image, 0).is_ok());
     let ph = u64::from_le_bytes(image[32..40].try_into().unwrap()) as usize;
     let va = u64::from_le_bytes(image[ph + 16..ph + 24].try_into().unwrap());
     let mut trial = image.to_vec();
@@ -742,11 +776,11 @@ pub(crate) fn check_elf_headers(image: &[u8]) {
         (ph + 8, 1),
     ] {
         trial[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-        assert!(Elf::parse(&trial).is_err());
+        assert!(Elf::parse(&trial, 0).is_err());
         trial[offset..offset + 8].copy_from_slice(&image[offset..offset + 8]);
     }
     trial[ph + 4..ph + 8].copy_from_slice(&7u32.to_le_bytes());
-    assert!(Elf::parse(&trial).is_err());
-    assert!(Elf::parse(&image[..63]).is_err());
-    assert!(Elf::parse(&image[..ph + 55]).is_err());
+    assert!(Elf::parse(&trial, 0).is_err());
+    assert!(Elf::parse(&image[..63], 0).is_err());
+    assert!(Elf::parse(&image[..ph + 55], 0).is_err());
 }

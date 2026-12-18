@@ -146,6 +146,17 @@ fn main() {
     println!("cargo::rerun-if-changed=../user");
     println!("cargo::rerun-if-changed=../abi");
     let target = env::var("TARGET").unwrap();
+    // v0.25.2 : programmes ELF en statique relogeable (base de code aléatoire)
+    // sur x86_64. Sur AArch64, la bibliothèque core précompiliée de la cible
+    // est en modèle statique (relocations absolues en lecture seule) : les
+    // programmes restent ET_EXEC à base fixe jusqu'à leur build-std.
+    let pie = target.starts_with("x86_64");
+    let modele = if pie { "relocation-model=pie" } else { "relocation-model=static" };
+    let liens: &[&str] = if pie {
+        &["link-arg=-pie", "link-arg=--no-dynamic-linker", "link-arg=-ztext"]
+    } else {
+        &["link-arg=--defsym=NOVA_BASE_FIXE=0x1000000"]
+    };
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     if env::var_os("CARGO_FEATURE_NOVAFS_TRANSACTIONS_T3_PROBE").is_some() {
         println!("cargo::rerun-if-changed=../tests/novafs_t3");
@@ -184,7 +195,7 @@ fn main() {
         let built=sdk
             .args(["--edition=2024","--crate-type=rlib","--crate-name","nova_system","--cfg",if tcp {"feature=\"tcp-v1-ffi\""} else {"feature=\"udp-v1-ffi\""},
                    "--target",&target,"-Cpanic=abort","-Copt-level=s","-Cno-redzone=yes","-Coverflow-checks=on",
-                   "-Crelocation-model=static","../libs/nova-system/src/lib.rs","-o"])
+                   &format!("-C{modele}"),"../libs/nova-system/src/lib.rs","-o"])
             .arg(&udp_sdk).status().unwrap();
         assert!(built.success(),"compilation du SDK UDP");
         println!("cargo::rerun-if-changed=../libs/nova-system/include");
@@ -382,7 +393,11 @@ fn main() {
             ]);
         }
         if file_client || nvme_rw {
+            // v0.25.2 : ELF statique relogeable, base de code aléatoire.
             rust.args(["-C", "link-arg=-zmax-page-size=4096"]);
+            for lien in liens {
+                rust.args(["-C", lien]);
+            }
         } else {
             rust.args(["-C", "link-arg=--oformat=binary"]);
         }
@@ -423,7 +438,7 @@ fn main() {
                     "opt-level=s"
                 },
                 "-C",
-                "relocation-model=static",
+                if file_client || nvme_rw { modele } else { "relocation-model=static" },
                 // v0.25.1 : contrôle des débordements entiers aussi en release.
                 "-C",
                 "overflow-checks=on",
@@ -443,8 +458,8 @@ fn main() {
     let work = out.join("service-target");
     // Workspace et target-dir séparés pour que les dépendances invitées ne soient
     // jamais liées à l'ELF superviseur, même en compilation incrémentale.
-    let flags = [
-        "-Crelocation-model=static",
+    let options = [format!("-C{modele}")].into_iter().chain(liens.iter().map(|l| format!("-C{l}"))).collect::<Vec<_>>();
+    let flags = options.iter().map(String::as_str).chain([
         "-Cno-redzone=yes",
         "-Coverflow-checks=on",
         "--cfg",
@@ -455,7 +470,8 @@ fn main() {
         "poly1305_backend=\"soft\"",
         "-Clink-arg=-zmax-page-size=4096",
         &format!("-Clink-arg=-T{}", linker.display()),
-    ]
+    ])
+    .collect::<Vec<_>>()
     .join("\x1f");
     let arm = env::var_os("CARGO_FEATURE_GESTIONNAIRE_4D").is_some();
     let q35 = env::var_os("CARGO_FEATURE_GESTIONNAIRE_4F").is_some();
