@@ -9,6 +9,7 @@ mod abi;
 #[allow(dead_code)]
 #[path = "../../abi/instances.rs"]
 mod instance_abi;
+mod alea;
 mod arch;
 mod boot;
 mod boot_id;
@@ -66,6 +67,14 @@ pub extern "C" fn nova_start() -> ! {
         live_video::refus(1);
         panic!("{reason}");
     });
+    // Protections obligatoires : refus de démarrer sans SMEP/SMAP/NX ou PAN, et sans KASLR.
+    // x86 : avant la mémoire, qui dépend de la décision KPTI (RDCL_NO) et dont le
+    // port série est déjà disponible. AArch64 : le PL011 n'est projeté que par
+    // Memory::init ; le refus suit donc immédiatement, avant tout code EL0.
+    #[cfg(target_arch = "x86_64")]
+    arch::context::exiger_protections();
+    boot::exiger_kaslr(&info);
+    alea::init(&info);
     // Sûreté : unique appel au point d’entrée Limine, sans AP ni allocateur antérieur.
     let mut memory = unsafe { memory::Memory::init(info) }
         .unwrap_or_else(|error| {
@@ -75,6 +84,10 @@ pub extern "C" fn nova_start() -> ! {
             live_video::detail_memoire(&error);
             panic!("Initialisation mémoire : {error:?}");
         });
+    #[cfg(target_arch = "aarch64")]
+    arch::context::exiger_protections();
+    log(format_args!("Protections : {} ; alea sources={}", arch::PROTECTIONS, alea::sources()));
+    arch::journal_speculation();
     log(format_args!("{BANNER}"));
     let scenario = boot::scenario();
     #[cfg(feature = "net-q35-duo")]

@@ -78,6 +78,8 @@ ancres-p9-lab = ["dma-sequentiel"]
 pc1-lab = ["ancres-p9-lab", "dep:hmac"]
 systeme-gpt = ["dma-sequentiel"]
 installation-gpt = ["systeme-gpt"]
+# AArch64 : émulation de PAN pour les cœurs ARMv8.0 sans FEAT_PAN (bascule TTBR0).
+pan-logiciel = []
 
 [dependencies]
 ruzstd = { version = "=0.9.1", default-features = false, optional = true }

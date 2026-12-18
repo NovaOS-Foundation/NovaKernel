@@ -16,13 +16,47 @@ pub fn prepare() {
     }
     #[cfg(feature = "user-fpu")]
     super::fpu::prepare();
+    exiger_protections();
+    // Sûreté : WXN rend non exécutable toute page inscriptible, à EL1 comme à EL0.
+    // Les traductions déjà en TLB peuvent garder l’ancien sens : invalidation locale.
+    unsafe {
+        asm!("mrs x9,sctlr_el1","orr x9,x9,#(1<<19)","msr sctlr_el1,x9","isb",
+        "tlbi vmalle1","dsb nsh","isb",out("x9") _,options(nostack))
+    };
     if pan_supported() {
         // Sûreté : FEAT_PAN vérifiée, SPAN=0 force PAN à toute entrée à EL1.
         unsafe {
             asm!("mrs x9,sctlr_el1","bic x9,x9,#(1<<23)","msr sctlr_el1,x9","isb",
             ".arch_extension pan","msr pan,#1",out("x9") _,options(nostack))
         };
+        assert!(pan_active(), "PAN refusé par le processeur : démarrage interrompu");
+    } else {
+        // Seule une construction pan-logiciel atteint ce point (exiger_protections).
+        super::pan_logiciel::activer();
     }
+    let sctlr: u64;
+    // Sûreté : lecture du registre de contrôle système à EL1.
+    unsafe { asm!("mrs {},sctlr_el1",out(reg) sctlr,options(nostack)) };
+    assert!(sctlr & (1 << 19) != 0, "WXN refusé : démarrage interrompu");
+}
+
+/// PAN matériel obligatoire, sauf construction `pan-logiciel` (ARMv8.0).
+/// PXN fait partie d’ARMv8.0 : chaque feuille EL0 le porte (paging::user_leaf).
+pub fn exiger_protections() {
+    super::speculation::preparer();
+    if !pan_supported() && !cfg!(feature = "pan-logiciel") {
+        panic!(
+            "Protection PAN (FEAT_PAN, ARMv8.1) absente du processeur : NovaOS refuse de démarrer. \
+             Pour un cœur ARMv8.0, construire avec la fonctionnalité pan-logiciel."
+        );
+    }
+}
+
+fn pan_active() -> bool {
+    let active: u64;
+    // Sûreté : FEAT_PAN vérifiée par l’appelant avant lecture du PSTATE privilégié.
+    unsafe { asm!(".arch_extension pan","mrs {},pan",out(reg) active,options(nostack)) };
+    active & (1 << 22) != 0
 }
 pub fn pan_supported() -> bool {
     let features: u64;
@@ -113,6 +147,7 @@ pub unsafe extern "C" fn enter_user(_: usize, _: usize, _: usize, _: usize) -> !
         "msr spsr_el1,x0",
         "msr tpidr_el0,xzr",
         "msr tpidrro_el0,xzr",
+        super::pan_logiciel::pan_sortie_el0!(),
         "mov x0,x3",
         ".irp n,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30",
         "mov x\\n,xzr",
@@ -122,10 +157,6 @@ pub unsafe extern "C" fn enter_user(_: usize, _: usize, _: usize, _: usize) -> !
 }
 
 pub fn report_syscalls() {
-    let mut active = 0u64;
-    if pan_supported() {
-        // Sûreté : FEAT_PAN vérifiée avant lecture du PSTATE privilégié.
-        unsafe { asm!(".arch_extension pan","mrs {},pan",out(reg) active,options(nostack)) };
-    }
-    crate::hal::log(format_args!("ABI ERET PAN={}", (active >> 22) & 1));
+    let active = if pan_supported() { pan_active() } else { super::pan_logiciel::actif() };
+    crate::hal::log(format_args!("ABI ERET PAN={}", active as u8));
 }

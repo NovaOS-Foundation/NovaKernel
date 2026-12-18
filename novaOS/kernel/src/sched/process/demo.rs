@@ -170,9 +170,14 @@ pub(crate) fn test() {
     } else {
         ("ecriture", "absente")
     };
+    // KASLR : la base de liaison n'est plus projetée. La sonde vise une page
+    // superviseur réellement présente, à son adresse glissée.
+    // KPTI : la page n'existe pas du tout dans la racine fantôme de Ring 3.
+    let noyau = (&raw const PREEMPT_REAPER) as u64 & !0xfff;
+    let isolee = if crate::arch::kpti_actif() { "absente" } else { "protection" };
     for (mode, addr, access, cause) in [
         (Read, user::PRIVATE, "lecture", "absente"),
-        (Read, 0xffffffff80000000, "lecture", "protection"),
+        (Read, noyau, "lecture", isolee),
         (WriteReadOnly, user::PRIVATE, "ecriture", "protection"),
         (Write, user::CODE, "ecriture", "protection"),
         (Execute, user::DATA, "execution", "protection"),

@@ -13,6 +13,11 @@ const UXN: u64 = 1 << 54;
 const AF: u64 = 1 << 10;
 const RO: u64 = 1 << 7;
 
+/// Feuille inscriptible (AP[2] nul) exécutable à EL1 (PXN absent) ou, si elle
+/// est accessible à EL0 (AP[1]), exécutable à EL0 (UXN absent).
+pub fn ecriture_et_execution(desc: u64) -> bool {
+    desc & RO == 0 && (desc & PXN == 0 || (desc & (1 << 6) != 0 && desc & UXN == 0))
+}
 pub fn kernel_address(va: u64) -> bool {
     va >= 0xffff_0000_0000_0000
 }
@@ -209,20 +214,33 @@ pub fn user_leaf(frame: u64, access: Access, cache: u64) -> u64 {
     }
     desc
 }
-pub unsafe fn switch_thread_root(root: u64) {
+pub unsafe fn switch_thread_root(root: u64, _ombre: u64) {
     // Un ASID distinct par PE empêche la confusion de deux racines actives.
     // Avant de réutiliser son ASID, le PE sélectionne une racine vide (ASID 0)
     // puis termine les invalidations. Aucune exécution EL0 pendant ce passage.
     // Seul ce PE utilise son ASID. Les modifications de PTE continuent
     // d’invalider tout le domaine dans invalidate(), avant réemploi d’un cadre.
+    super::speculation::changement_espace();
     let asid = ((crate::smp::index() + 1) as u64) << 48;
     let empty = EMPTY.load(Ordering::Acquire);
+    #[cfg(not(feature = "pan-logiciel"))]
     unsafe {
         asm!("dsb ishst", "msr ttbr0_el1,{empty}", "isb", "tlbi aside1,{asid}",
             "dsb ish", "isb", "msr ttbr0_el1,{tagged}", "isb",
             empty=in(reg) empty, asid=in(reg) asid, tagged=in(reg) (root | asid),
             options(nostack, preserves_flags))
     };
+    // PAN logiciel : la racine vide reste active à EL1 ; la racine étiquetée
+    // n’est installée qu’au retour vers EL0 (pan_logiciel).
+    #[cfg(feature = "pan-logiciel")]
+    {
+        unsafe {
+            asm!("dsb ishst", "msr ttbr0_el1,{empty}", "isb", "tlbi aside1,{asid}",
+                "dsb ish", "isb",
+                empty=in(reg) empty, asid=in(reg) asid, options(nostack, preserves_flags))
+        };
+        super::pan_logiciel::definir(root | asid);
+    }
 }
 pub fn sync_user_code(alias: u64) {
     sync_code(alias, alias);
@@ -251,7 +269,13 @@ pub fn device_cache() -> Result<u64> {
 use core::sync::atomic::AtomicU64;
 static ROOT: AtomicU64 = AtomicU64::new(0);
 static BRIDGE: AtomicU64 = AtomicU64::new(0);
-static EMPTY: AtomicU64 = AtomicU64::new(0);
+pub(super) static EMPTY: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "pan-logiciel")]
+/// Racine TTBR0 permanente sans aucune feuille, sous l’ASID 0.
+pub(super) fn racine_vide() -> u64 {
+    EMPTY.load(Ordering::Acquire)
+}
 
 pub fn secondary() {
     let temporary = BRIDGE.load(Ordering::Acquire);

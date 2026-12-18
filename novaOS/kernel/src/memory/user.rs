@@ -34,6 +34,28 @@ struct LabLeaf {
     root: u64,
     descriptor: u64,
 }
+/// ASLR utilisateur v0.25.1. Le code ELF reste à son adresse de liaison
+/// (exécutables statiques) ; tas, pile principale et piles de threads glissent.
+mod aslr {
+    use super::{elf::Elf, PAGE};
+    /// 2^40 octets : 28 bits d'entropie à la page pour le tas et la pile.
+    pub(super) const HEAP_SPAN: u64 = 1 << 40;
+    const STACK_SPAN: u64 = 1 << 40;
+    pub(super) const THREAD_SPAN: u64 = 1 << 44;
+
+    /// Multiple de PAGE uniformément tiré dans [0, span).
+    pub(super) fn pages(span: u64) -> u64 {
+        (crate::alea::u64() % (span / PAGE)) * PAGE
+    }
+    /// Glissement vers le bas de la pile principale, sans jamais atteindre
+    /// le plus haut segment chargé (une page de garde reste libre).
+    pub(super) fn stack_slide(e: Elf<'_>) -> u64 {
+        let high = e.segments().map(|s| s.end.next_multiple_of(PAGE)).max().unwrap_or(PAGE);
+        let room = e.stack.saturating_sub(2 * PAGE).saturating_sub(high).min(STACK_SPAN);
+        if room < PAGE { 0 } else { pages(room) }
+    }
+}
+
 pub const STACK: u64 = 0x800000;
 pub const TOP: u64 = STACK + PAGE;
 
@@ -45,6 +67,10 @@ pub(crate) struct UserSpace {
     loaded: usize,
     stack_extra: usize,
     heap_pages: usize,
+    /// ASLR utilisateur : base du tas et glissement de la pile principale ELF,
+    /// tirés du générateur du noyau à chaque chargement, multiples de PAGE.
+    heap_base: u64,
+    stack_slide: u64,
     main_stack: bool,
     main_tls: u64,
     thread_stacks: [u64; MAX_SECONDARY_THREADS],
@@ -178,7 +204,7 @@ impl UserSpace {
     }
 
     pub fn id(&self) -> SpaceId {
-        SpaceId(self.tables.root)
+        SpaceId(self.tables.root, self.tables.ombre)
     }
 
     fn add(&mut self, m: &mut Memory, va: u64, perm: Access, bytes: &[u8]) -> Result<()> {
@@ -288,6 +314,8 @@ impl UserSpace {
             loaded: 0,
             stack_extra: 0,
             heap_pages: 0,
+            heap_base: HEAP + aslr::pages(aslr::HEAP_SPAN),
+            stack_slide: 0,
             main_stack: false,
             main_tls: 0,
             thread_stacks: [0; MAX_SECONDARY_THREADS],
@@ -295,6 +323,7 @@ impl UserSpace {
         };
         let result = (|| {
             if let Some(e) = elf {
+                s.stack_slide = aslr::stack_slide(e);
                 for seg in e.segments() {
                     let file_end = seg.start + seg.filesz as u64;
                     for va in seg.pages() {
@@ -311,7 +340,7 @@ impl UserSpace {
                         s.loaded += 1;
                     }
                 }
-                for va in (e.stack..ELF_TOP - PAGE).step_by(PAGE as usize) {
+                for va in (e.stack - s.stack_slide..ELF_TOP - s.stack_slide - PAGE).step_by(PAGE as usize) {
                     s.map(m, va, Access::ReadWrite, 0, &[])?;
                     s.stack_extra += 1;
                 }
@@ -382,10 +411,10 @@ impl UserSpace {
         self.elf_view().map_or(CODE, |e| e.entry)
     }
     pub fn stack_top(&self) -> u64 {
-        if self.elf.is_some() { ELF_TOP } else { TOP }
+        if self.elf.is_some() { ELF_TOP - self.stack_slide } else { TOP }
     }
     pub fn stack_bottom(&self) -> u64 {
-        self.elf_view().map_or(STACK, |e| e.stack)
+        self.elf_view().map_or(STACK, |e| e.stack - self.stack_slide)
     }
     pub fn executable(&self, pc: u64) -> bool {
         if cfg!(target_arch = "aarch64") && pc % 4 != 0 {
@@ -402,7 +431,7 @@ impl UserSpace {
     fn owns(&self, page: u64) -> bool {
         self.mapped[..self.len].contains(&page)
             || (self.main_stack && (self.stack_bottom()..self.stack_top() - PAGE).contains(&page))
-            || (HEAP..self.heap_end()).contains(&page)
+            || (self.heap_base..self.heap_end()).contains(&page)
             || self.elf_view().is_some_and(|e| {
                 e.segments()
                     .any(|s| (s.start & !(PAGE - 1)) <= page && page < s.end)
@@ -410,7 +439,7 @@ impl UserSpace {
             || self.owns_thread_page(page)
     }
     fn heap_end(&self) -> u64 {
-        HEAP + self.heap_pages as u64 * PAGE
+        self.heap_base + self.heap_pages as u64 * PAGE
     }
     /// Comparaison de l'ancienne borne et déplacement atomique en pages.
     pub fn resize_heap(&mut self, m: &mut Memory, expected: u64, end: u64) -> Result<u64> {
@@ -418,7 +447,7 @@ impl UserSpace {
         if expected == 0 && end == 0 {
             return Ok(old);
         }
-        if expected != old || !(HEAP..=(1 << 47)).contains(&end) || end % PAGE != 0 {
+        if expected != old || !(self.heap_base..=(1 << 47)).contains(&end) || end % PAGE != 0 {
             return Err(Error::Geometry);
         }
         if end > old {
@@ -438,7 +467,7 @@ impl UserSpace {
                 Self::release_page(&self.tables, m, va)
             }
         }
-        self.heap_pages = ((end - HEAP) / PAGE) as usize;
+        self.heap_pages = ((end - self.heap_base) / PAGE) as usize;
         Ok(end)
     }
     fn frame_for(&self, m: &Memory, va: u64, write: bool) -> Option<u64> {
@@ -642,10 +671,10 @@ impl UserSpace {
                 Self::release_page(&self.tables, m, va)
             }
             for i in 0..self.stack_extra {
-                Self::release_page(&self.tables, m, e.stack + i as u64 * PAGE)
+                Self::release_page(&self.tables, m, e.stack - self.stack_slide + i as u64 * PAGE)
             }
         }
-        for va in (HEAP..self.heap_end()).step_by(PAGE as usize) {
+        for va in (self.heap_base..self.heap_end()).step_by(PAGE as usize) {
             Self::release_page(&self.tables, m, va)
         }
         for va in self.mapped[..self.len].iter().copied().rev() {
@@ -656,6 +685,10 @@ impl UserSpace {
             if paging::SHARED_UPPER { 256 } else { 512 }
         ));
         m.frames.release_table(self.tables.root);
+        if self.tables.ombre != 0 {
+            assert!(m.frames.empty_prefix(self.tables.ombre, 256));
+            m.frames.release_table(self.tables.ombre);
+        }
         if let Some(layout) = self.elf { layout.release(m); }
     }
 }

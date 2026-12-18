@@ -5,6 +5,33 @@ use core::{
     mem::size_of,
 };
 
+/// Chemins terminaux (noyau, NMI, #DF, #MC) : imposer la racine noyau, quelle
+/// que soit la racine active. RAX est perdu ; ces chemins ne retournent pas.
+macro_rules! kpti_racine_noyau {
+    () => {
+        "cmp qword ptr [rip+{kpti}],0\n je 77f\n mov rax,[rip+{kpti}+8]\n mov cr3,rax\n 77:\n"
+    };
+}
+/// Entrée depuis CPL3 (cadre sans code d'erreur sur la pile trampoline) :
+/// racine du processus si KPTI, puis copie du cadre IRET sur la pile du thread.
+macro_rules! kpti_entree_irq {
+    () => {
+        concat!(
+            "test byte ptr [rsp+8],3\n jz 79f\n swapgs\n",
+            "mov gs:[8],rax\n mov gs:[48],rbx\n",
+            "cmp qword ptr [rip+{kpti}],0\n je 78f\n mov rax,gs:[16]\n mov cr3,rax\n 78:\n",
+            "mov rax,gs:[0]\n",
+            "mov rbx,[rsp+32]\n mov [rax-8],rbx\n",
+            "mov rbx,[rsp+24]\n mov [rax-16],rbx\n",
+            "mov rbx,[rsp+16]\n mov [rax-24],rbx\n",
+            "mov rbx,[rsp+8]\n mov [rax-32],rbx\n",
+            "mov rbx,[rsp]\n mov [rax-40],rbx\n",
+            "lea rsp,[rax-40]\n",
+            "mov rbx,gs:[48]\n mov rax,gs:[8]\n swapgs\n 79:\n"
+        )
+    };
+}
+
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct Gate {
@@ -31,7 +58,8 @@ impl Gate {
     }
 }
 
-#[repr(C, align(16))]
+// Page dédiée : l'IDT est projetée dans les tables fantômes KPTI.
+#[repr(C, align(4096))]
 struct Idt([Gate; 256]);
 
 #[repr(C, packed)]
@@ -50,9 +78,17 @@ extern "C" fn ignore_spurious() {}
 // Sûreté : cette porte fatale ne retourne jamais. Elle peut donc abandonner
 // le cadre matériel (avec ou sans code d’erreur), aligner la pile et appeler Rust.
 #[unsafe(naked)]
+#[unsafe(link_section = ".text.kpti")]
 extern "C" fn fault_entry() {
-    naked_asm!("cld", "and rsp, -16", "call {}", sym fatal);
+    naked_asm!(concat!(kpti_racine_noyau!(), "cld\n", "and rsp, -16\n", "call {f}"),
+        f = sym fatal, kpti = sym NOVA_KPTI);
 }
+
+/// KPTI (Meltdown) : page de données lue par les portes avant le changement
+/// de CR3. Mot 0 : isolation active ; mot 1 : racine noyau des chemins terminaux.
+#[repr(C, align(4096))]
+pub(super) struct DonneesKpti([u64; 512]);
+pub(super) static mut NOVA_KPTI: DonneesKpti = DonneesKpti([0; 512]);
 
 extern "C" fn fatal() -> ! {
     crate::smp::shutdown(
@@ -63,21 +99,45 @@ extern "C" fn fatal() -> ! {
 
 #[repr(align(16))]
 struct EmergencyStack([u8; 16384]);
-// Les deux premiers champs sont lus sous masque IRQ par le stub SYSCALL.
-#[repr(C, align(16))]
+#[repr(align(16))]
+struct EntryStack([u8; 4096]);
+// Les premiers mots sont lus par les portes (GS) : 0 pile du thread, 8 et 48
+// sauvegardes, 16 racine du processus, 24 racine fantôme Ring 3, 32 sommet de
+// la pile trampoline. Zone alignée sur la page : projetée dans les tables KPTI.
+#[repr(C, align(4096))]
 struct CpuTables {
     rsp0: usize,
     scratch: usize,
+    cr3_noyau: u64,
+    cr3_utilisateur: u64,
+    entree_haut: usize,
+    reserve: usize,
+    scratch2: usize,
+    reserve2: usize,
     tss: [u8; 104],
     gdt: [u64; 11],
+    entree: EntryStack,
     page: EmergencyStack,
     double: EmergencyStack,
 }
+const _: () = assert!(
+    core::mem::offset_of!(CpuTables, cr3_noyau) == 16
+        && core::mem::offset_of!(CpuTables, cr3_utilisateur) == 24
+        && core::mem::offset_of!(CpuTables, entree_haut) == 32
+        && core::mem::offset_of!(CpuTables, scratch2) == 48
+);
 const TABLES: CpuTables = CpuTables {
     rsp0: 0,
     scratch: 0,
+    cr3_noyau: 0,
+    cr3_utilisateur: 0,
+    entree_haut: 0,
+    reserve: 0,
+    scratch2: 0,
+    reserve2: 0,
     tss: [0; 104],
     gdt: [0; 11],
+    entree: EntryStack([0; 4096]),
     page: EmergencyStack([0; 16384]),
     double: EmergencyStack([0; 16384]),
 };
@@ -129,6 +189,15 @@ fn install_emergency_stacks(cpu: usize, local: *mut CpuTables) {
             .cast::<usize>()
             .write_unaligned((&raw const (*local).double.0) as usize + 16384);
         tss.add(102).cast::<u16>().write_unaligned(104);
+        // RSP0 désigne en permanence la pile trampoline du CPU : les portes
+        // recopient le cadre sur la pile du thread (gs:[0]) après CR3.
+        let haut = (&raw const (*local).entree.0) as usize + 4096;
+        (*local).entree_haut = haut;
+        tss.add(4).cast::<usize>().write_unaligned(haut);
+        let cr3: u64;
+        asm!("mov {}, cr3", out(reg) cr3, options(nostack));
+        (*local).cr3_noyau = cr3 & !0xfff;
+        (*local).cr3_utilisateur = cr3 & !0xfff;
         // Le stub échange GS seulement pendant la lecture des deux mots locaux.
         asm!("wrmsr", in("ecx") 0xc0000102u32, in("eax") local as usize as u32,
              in("edx") (local as usize >> 32) as u32, options(nostack));
@@ -136,17 +205,62 @@ fn install_emergency_stacks(cpu: usize, local: *mut CpuTables) {
     }
 }
 pub(super) fn set_rsp0(top: usize) {
-    // Sûreté : CPU courant sous masque IRQ, TSS permanent de 104 octets ; RSP0 est
-    // un champ non aligné à l’offset 4, lu au prochain changement de CPL.
+    // Sûreté : CPU courant sous masque IRQ. Le TSS garde la pile trampoline ;
+    // seule la pile du thread, lue par les portes via GS, change.
     unsafe {
         let local = TABLE_PTRS[crate::smp::index()].load(core::sync::atomic::Ordering::Acquire);
         (*local).rsp0 = top;
-        (&raw mut (*local).tss)
-            .cast::<u8>()
-            .add(4)
-            .cast::<usize>()
-            .write_unaligned(top)
     };
+}
+
+/// Racines du thread courant pour les portes : CR3 noyau du processus et CR3
+/// Ring 3 (fantôme KPTI, ou la même racine sans isolation).
+pub(super) fn racines(noyau: u64, utilisateur: u64) {
+    let local = TABLE_PTRS[crate::smp::index()].load(core::sync::atomic::Ordering::Acquire);
+    if local.is_null() {
+        return;
+    }
+    // Sûreté : zone permanente du CPU courant, IRQ masquées par l'appelant.
+    unsafe {
+        (*local).cr3_noyau = noyau;
+        (*local).cr3_utilisateur = utilisateur;
+    }
+}
+
+/// Activation globale de KPTI : appelée une fois, sous le verrou mémoire, quand
+/// le gabarit des tables fantômes est construit.
+pub(super) fn activer_kpti(racine_noyau: u64) {
+    // Sûreté : écritures alignées de mots lus par les portes ; publication
+    // ordonnée avant la première racine fantôme.
+    unsafe {
+        let d = &raw mut NOVA_KPTI;
+        (&raw mut (*d).0[1]).write_volatile(racine_noyau);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        (&raw mut (*d).0[0]).write_volatile(1);
+    }
+}
+
+/// Isolation KPTI en vigueur (gabarit publié).
+pub(crate) fn kpti_actif() -> bool {
+    // Sûreté : lecture alignée d'un mot publié une fois par activer_kpti.
+    unsafe { (&raw const NOVA_KPTI.0[0]).read_volatile() != 0 }
+}
+
+/// Plages superviseur à projeter dans les racines fantômes KPTI.
+pub(super) fn plages_kpti(mut f: impl FnMut(u64, u64)) {
+    unsafe extern "C" {
+        static __kpti_debut: u8;
+        static __kpti_fin: u8;
+    }
+    f((&raw const __kpti_debut) as u64, (&raw const __kpti_fin) as u64);
+    f((&raw const IDT) as u64, (&raw const IDT) as u64 + size_of::<Idt>() as u64);
+    f((&raw const NOVA_KPTI) as u64, (&raw const NOVA_KPTI) as u64 + 4096);
+    for ptr in &TABLE_PTRS {
+        let t = ptr.load(core::sync::atomic::Ordering::Acquire);
+        if !t.is_null() {
+            f(t as u64, t as u64 + size_of::<CpuTables>() as u64);
+        }
+    }
 }
 pub(super) fn install() {
     let cs: u16;
@@ -228,10 +342,14 @@ pub(super) fn allow_keyboard() {
 // Un défaut CPL3 quitte l’IST pour RSP0 avant de terminer le thread ;
 // un défaut du noyau garde la pile d’urgence. Aucun de ces chemins ne retourne.
 #[unsafe(naked)]
+#[unsafe(link_section = ".text.kpti")]
 extern "C" fn page_fault_entry() {
     naked_asm!("mov rdi, cr2", "mov rsi, [rsp]", "mov rdx, [rsp+8]", "mov rcx, [rsp+16]",
-        "test cl,3","jz 2f","swapgs","mov rsp,gs:[0]","swapgs","2:",
-        "cld", "and rsp, -16", "call {pf}", pf=sym page_fault);
+        "test cl,3","jz 2f","swapgs",
+        "cmp qword ptr [rip+{kpti}],0","je 3f","mov rax,gs:[16]","mov cr3,rax","3:",
+        "mov rsp,gs:[0]","swapgs","jmp 4f",
+        "2:", kpti_racine_noyau!(), "4:",
+        "cld", "and rsp, -16", "call {pf}", pf=sym page_fault, kpti=sym NOVA_KPTI);
 }
 
 extern "C" fn page_fault(address: u64, error: u64, pc: u64, cs: u64) -> ! {
@@ -279,8 +397,9 @@ extern "C" fn page_fault(address: u64, error: u64, pc: u64, cs: u64) -> ! {
 macro_rules! irq_entry {
     ($name:ident, $handler:path) => {
         #[unsafe(naked)]
+        #[unsafe(link_section = ".text.kpti")]
         extern "C" fn $name() {
-            naked_asm!("push rax","push rbx","push rcx","push rdx","push rsi","push rdi",
+            naked_asm!(kpti_entree_irq!(), "push rax","push rbx","push rcx","push rdx","push rsi","push rdi",
                 "push rbp","push r8","push r9","push r10","push r11","push r12","push r13","push r14","push r15",
                 "mov rdi,[rsp+128]", // CS matériel après 15 GPR et RIP
                 "mov ax,ds","push rax","mov ax,es","push rax","mov ax,fs","push rax","mov ax,gs","push rax",
@@ -290,7 +409,8 @@ macro_rules! irq_entry {
                 "mov rax,[rsp+144]","shl rax,16","sar rax,16","cmp rax,[rsp+144]","je 2f",
                 "mov rdi,[rsp+120]","mov rsi,[rsp+144]","and rsp,-16","call {bad_sp}","2:",
                 "pop r15","pop r14","pop r13","pop r12","pop r11","pop r10","pop r9","pop r8",
-                "pop rbp","pop rdi","pop rsi","pop rdx","pop rcx","pop rbx","pop rax","iretq",irq=sym $handler,bad_sp=sym invalid_stack);
+                "pop rbp","pop rdi","pop rsi","pop rdx","pop rcx","pop rbx","pop rax","jmp {sortie}",irq=sym $handler,bad_sp=sym invalid_stack,
+                kpti=sym NOVA_KPTI, sortie=sym nova_kpti_iret);
         }
     };
 }
@@ -330,7 +450,7 @@ use crate::sched::process::{Fault, Outcome, finish};
 
 // Sûreté : stubs IDT terminales ; normalisent le code d’erreur puis utilisent
 // uniquement les arguments du cadre matériel, avec pile SysV alignée.
-core::arch::global_asm!(include_str!("exceptions.S"), handler=sym exception);
+core::arch::global_asm!(include_str!("exceptions.S"), handler=sym exception, kpti=sym NOVA_KPTI);
 
 extern "C" fn exception(vector: u64, code: u64, pc: u64, cs: u64) -> ! {
     if cs & 3 == 3 {
@@ -381,7 +501,12 @@ extern "C" fn invalid_stack(pc: u64, sp: u64) -> ! {
 
 // Sûreté : la porte assembleur lit RSP0 dans le TSS avant toute utilisation
 // de la pile. Le scratch est privé au processeur et n’est vivant que sous masque IRQ.
-core::arch::global_asm!(include_str!("syscall.S"), dispatch=sym syscall_dispatch);
+core::arch::global_asm!(include_str!("syscall.S"), dispatch=sym syscall_dispatch, kpti=sym NOVA_KPTI);
+unsafe extern "C" {
+    /// Sortie commune vers un cadre IRET (syscall.S) : copie sur la pile
+    /// trampoline et racine fantôme si le cadre revient en Ring 3.
+    pub(super) fn nova_kpti_iret();
+}
 
 #[repr(C)]
 struct CallFrame {
@@ -465,11 +590,13 @@ pub(super) fn syscall_paths() -> (u64, u64) {
 
 pub(super) fn prepare_secondaries() {
     for cpu in 1..crate::smp::count() {
-        let area = alloc::boxed::Box::new(TABLES);
-        TABLE_PTRS[cpu].store(
-            alloc::boxed::Box::into_raw(area),
-            core::sync::atomic::Ordering::Release,
-        );
+        // 40 Kio alignés sur la page : allocation directe à zéro (état initial
+        // valide de CpuTables), sans transiter par la pile du thread courant.
+        let layout = core::alloc::Layout::new::<CpuTables>();
+        // Sûreté : taille non nulle ; une zone nulle est un CpuTables valide.
+        let area = unsafe { alloc::alloc::alloc_zeroed(layout) }.cast::<CpuTables>();
+        assert!(!area.is_null(), "tables du CPU secondaire");
+        TABLE_PTRS[cpu].store(area, core::sync::atomic::Ordering::Release);
     }
 }
 
