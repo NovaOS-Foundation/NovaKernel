@@ -1,4 +1,5 @@
-.pushsection .text.exceptions,"ax"
+// Portes de la page trampoline : projetées dans les racines fantômes KPTI.
+.pushsection .text.kpti,"ax"
 .macro stub n
 nova_fault_\n:
     .if (\n != 8) && (\n != 10) && (\n != 11) && (\n != 12) && (\n != 13) && (\n != 14) && (\n != 17) && (\n != 21)
@@ -13,7 +14,23 @@ nova_fault_\n:
 1:  mov rsi,[rsp]
     mov rdx,[rsp+8]
     mov rcx,[rsp+16]
-    cld
+    // Origine Ring 3 : racine du processus (KPTI) puis pile du thread. Origine
+    // noyau : chemin terminal, racine noyau imposée. Aucun retour.
+    test cl,3
+    jz 2f
+    swapgs
+    cmp qword ptr [rip+{kpti}],0
+    je 3f
+    mov rax,gs:[16]
+    mov cr3,rax
+3:  mov rsp,gs:[0]
+    swapgs
+    jmp 4f
+2:  cmp qword ptr [rip+{kpti}],0
+    je 4f
+    mov rax,[rip+{kpti}+8]
+    mov cr3,rax
+4:  cld
     and rsp,-16
     call {handler}
 .popsection

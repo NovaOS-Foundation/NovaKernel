@@ -36,6 +36,20 @@ fn debug_write(addr: u64, len: u64) -> Result<u64, u64> {
     Ok(len)
 }
 
+/// Aléa cryptographique pour les programmes (TLS, SSH, nonces, clés).
+/// Le tirage précède la prise du verrou du noyau ; la copie passe par le HHDM.
+fn random_fill(addr: u64, len: u64, zero: u64) -> Result<u64, u64> {
+    if zero != 0 || !(1..=RANDOM_MAX as u64).contains(&len) {
+        return Err(BAD_ARGUMENT);
+    }
+    let mut buf = [0u8; RANDOM_MAX];
+    let bytes = &mut buf[..len as usize];
+    crate::alea::remplir(bytes);
+    let copied = with(|s| tmp::copy_out(s, caller(s), addr, bytes));
+    buf.fill(0);
+    copied.map(|()| len).map_err(|_| BAD_ADDRESS)
+}
+
 fn wait(key: u64, out: u64, len: u64) -> Result<u64, u64> {
     if len != WAIT_SIZE as u64 || out % 8 != 0 {
         return Err(BAD_ARGUMENT);
@@ -198,6 +212,7 @@ pub(crate) fn call(id: u64, args: [u64; 3], pc: u64, sp: u64, level: &'static st
         crate::terminal::CONSOLE => console_io(a, b, c),
         PROCESS_WAIT => wait(a, b, c),
         DEBUG_WRITE => debug_write(a, b),
+        RANDOM_FILL => random_fill(a, b, c),
         _ if id >> 16 != u64::from(VERSION) => Err(BAD_VERSION),
         _ => Err(UNKNOWN_CALL),
     };

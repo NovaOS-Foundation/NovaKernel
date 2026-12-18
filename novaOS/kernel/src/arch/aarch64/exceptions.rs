@@ -3,7 +3,7 @@ use core::arch::{asm, global_asm};
 // Sûreté : VBAR pointe vers 16 entrées de 128 octets, alignées sur 2 Kio.
 // Chaque entrée fatale établit SP avant tout accès à la pile. Les registres
 // syndrome, adresse, PC et état d’origine sont capturés avant l’appel Rust.
-global_asm!(r#"
+global_asm!(concat!(r#"
 .pushsection .text.exceptions,"ax"
 .balign 2048
 .global nova_vectors
@@ -68,6 +68,7 @@ nova_vectors:
 .endm
 nova_sync_el0:
     save_all
+"#, super::pan_logiciel::pan_entree!(), r#"
     mov x0,sp
     mrs x1,esr_el1
     mrs x2,far_el1
@@ -75,6 +76,8 @@ nova_sync_el0:
     b restore_all
 nova_irq_el1h:
     save_all
+"#, super::pan_logiciel::pan_entree!(), r#"
+    ldr x1,[sp,#256]
     mov x0,x1
     bl {irq}
 restore_all:
@@ -82,6 +85,7 @@ restore_all:
     msr sp_el0,x0
     msr tpidr_el0,x2
     ldr x1,[sp,#256]
+"#, super::pan_logiciel::pan_sortie!(), r#"
     ldp x30,x0,[sp,#240]
     msr elr_el1,x0
     msr spsr_el1,x1
@@ -110,7 +114,8 @@ restore_all:
 .hidden exception_stack_end
 exception_stack_end:
 .popsection
-"#, handler = sym fault, user_handler = sym user_fault, irq = sym super::timer::irq);
+"#), handler = sym fault, user_handler = sym user_fault, irq = sym super::timer::irq,
+    vide = sym super::paging::EMPTY);
 
 pub fn install() {
     unsafe extern "C" {

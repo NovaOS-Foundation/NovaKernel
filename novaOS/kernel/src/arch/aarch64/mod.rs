@@ -1,6 +1,8 @@
 //! Amorçage de la machine QEMU virt sous UEFI/Limine.
 pub(crate) mod context;
 mod exceptions;
+mod pan_logiciel;
+mod speculation;
 #[cfg(not(feature = "gicv3-lab"))]
 #[path = "gicv2.rs"]
 mod gic;
@@ -15,6 +17,21 @@ use core::{arch::asm, fmt};
 
 /// Le ramfb de virt affiche des pixels stockés en RAM système.
 pub(crate) const VIDEO_SYSTEM_RAM: bool = true;
+
+/// Protections obligatoires vérifiées au démarrage (journal série).
+#[cfg(not(feature = "pan-logiciel"))]
+pub(crate) const PROTECTIONS: &str = "KASLR, PAN, PXN, WXN, W^X";
+#[cfg(feature = "pan-logiciel")]
+pub(crate) const PROTECTIONS: &str = "KASLR, PAN (materiel ou logiciel), PXN, WXN, W^X";
+
+pub(crate) fn journal_speculation() {
+    speculation::journal();
+}
+
+/// Pas de KPTI sur AArch64 : les cœurs exposés à Meltdown sont refusés.
+pub(crate) fn kpti_actif() -> bool {
+    false
+}
 
 pub(crate) const DIAGNOSTIC: Option<fn(fmt::Arguments<'_>)> = Some(serial::line);
 pub(crate) fn init() {

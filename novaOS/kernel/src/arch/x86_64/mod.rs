@@ -9,6 +9,7 @@ pub(crate) use lapic::releve_journal;
 #[cfg(feature = "live-apic-6b1")]
 pub(crate) use lapic::prepare as prepare_boot_timer;
 pub(crate) mod paging;
+mod speculation;
 mod ports;
 pub(crate) mod rtc;
 pub(crate) mod serial;
@@ -18,6 +19,23 @@ use core::{arch::asm, fmt};
 
 /// La VGA standard de Q35 possède sa propre mémoire vidéo.
 pub(crate) const VIDEO_SYSTEM_RAM: bool = false;
+
+/// Protections obligatoires vérifiées au démarrage (journal série).
+pub(crate) const PROTECTIONS: &str = "KASLR, SMEP, SMAP, NX, W^X";
+
+/// Journal des atténuations de spéculation actives (avant la bannière).
+pub(crate) fn journal_speculation() {
+    let (ibrs, stibp, ssbd, ibpb) = speculation::resume();
+    crate::hal::log(format_args!(
+        "Speculation : IBRS={ibrs} STIBP={} SSBD={} IBPB={} RSB=rempli",
+        stibp as u8, ssbd as u8, ibpb as u8
+    ));
+}
+
+/// Meltdown : Ring 3 ne voit plus les pages superviseur ordinaires.
+pub(crate) fn kpti_actif() -> bool {
+    interrupts::kpti_actif()
+}
 
 pub(crate) const DIAGNOSTIC: Option<fn(fmt::Arguments<'_>)> = Some(serial::line);
 pub(crate) fn init() {
@@ -84,6 +102,9 @@ pub(crate) fn init_secondary(cpu: usize) {
 
 pub(crate) fn prepare_secondaries() {
     interrupts::prepare_secondaries();
+    // KPTI : les tables des AP doivent exister dans les racines fantômes avant
+    // leur premier passage en Ring 3.
+    crate::heap::with_pages(|m| m.kpti_completer()).expect("KPTI : tables des CPU secondaires");
     lapic::prepare();
 }
 pub(crate) use lapic::{kick, kick_one, poll_translation, stop_budget, stop_ipi};

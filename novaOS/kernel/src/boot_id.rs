@@ -149,6 +149,13 @@ pub(crate) fn init() {
         let suite = complement(crate::boot::scenario(), || source().map(|(m, _)| m));
         assert!(EPOCH.initialiser(sample.map(|(words, _)| words), suite));
     }
+    // La graine de démarrage (RDRAND, RNDR ou relais UEFI) enrichit aussi l’aléa noyau.
+    if let Some(([lo, hi], _)) = sample {
+        let mut graine = [0u8; 16];
+        graine[..8].copy_from_slice(&lo.to_le_bytes());
+        graine[8..].copy_from_slice(&hi.to_le_bytes());
+        crate::alea::melanger(&graine, 2);
+    }
     if crate::boot::scenario().starts_with(b"instances-") {
         let name = sample.map_or("indisponible", |(_, name)| name);
         crate::hal::log(format_args!("BOOTID source={name}"));

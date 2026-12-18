@@ -5,7 +5,15 @@ use limine::memory_map::EntryType;
 pub struct AddressSpace {
     pub(crate) root: u64,
     user: bool,
+    /// KPTI : racine fantôme Ring 3 (moitié basse identique, moitié haute
+    /// réduite aux portes et tables du CPU). Zéro sans isolation.
+    pub(crate) ombre: u64,
 }
+
+/// Gabarit KPTI : racine dont la moitié haute est recopiée dans chaque racine
+/// fantôme. Modifié seulement sous le verrou de Memory.
+#[cfg(target_arch = "x86_64")]
+static GABARIT_KPTI: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 #[path="heritage.rs"]
 mod heritage;
@@ -63,6 +71,7 @@ impl AddressSpace {
         Ok(Self {
             root: frames.take_table()?,
             user: false,
+            ombre: 0,
         })
     }
 
@@ -97,7 +106,69 @@ impl AddressSpace {
                 frames.put(space.root, i, entry);
             }
         }
+        #[cfg(target_arch = "x86_64")]
+        if paging::kpti_requis() {
+            let ombre = Self::kpti_gabarit(frames, kernel)
+                .and_then(|gabarit| frames.take_table().map(|o| (gabarit, o)));
+            let (gabarit, ombre) = match ombre {
+                Ok(v) => v,
+                Err(e) => {
+                    frames.release_table(space.root);
+                    return Err(e);
+                }
+            };
+            for i in 256..512 {
+                frames.put(ombre, i, frames.entry(gabarit, i));
+            }
+            space.ombre = ombre;
+        }
         Ok(space)
+    }
+
+    /// Gabarit KPTI construit et vérifié (W^X) : nombre de pages projetées.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn kpti_initialiser(frames: &mut Frames, kernel: &AddressSpace) -> Result<u64> {
+        let gabarit = Self::kpti_gabarit(frames, kernel)?;
+        AddressSpace { root: gabarit, user: false, ombre: 0 }.audit_wx(frames)
+    }
+
+    /// Construit (une fois) puis complète le gabarit KPTI : portes, IDT, page
+    /// de contrôle et tables de chaque CPU, aux mêmes adresses et attributs que
+    /// dans la racine noyau. Les branches PML4 sont toutes créées d'emblée pour
+    /// que les racines fantômes déjà publiées voient les ajouts ultérieurs.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn kpti_gabarit(frames: &mut Frames, kernel: &AddressSpace) -> Result<u64> {
+        use core::sync::atomic::Ordering;
+        let mut gabarit = GABARIT_KPTI.load(Ordering::Acquire);
+        let nouveau = gabarit == 0;
+        if nouveau {
+            gabarit = frames.take_table()?;
+            for i in 256..512 {
+                if frames.entry(kernel.root, i) & 1 != 0 {
+                    let branche = frames.take_table()?;
+                    paging::publish();
+                    frames.put(gabarit, i, paging::table(branche));
+                }
+            }
+            GABARIT_KPTI.store(gabarit, Ordering::Release);
+        }
+        let espace = AddressSpace { root: gabarit, user: false, ombre: 0 };
+        let mut resultat = Ok(());
+        paging::plages_kpti(|debut, fin| {
+            for va in ((debut & !(PAGE - 1))..fin).step_by(PAGE as usize) {
+                if resultat.is_err() || espace.descriptor(frames, va).is_ok() {
+                    continue;
+                }
+                resultat = kernel
+                    .descriptor(frames, va)
+                    .and_then(|desc| espace.insert(frames, va, desc));
+            }
+        });
+        resultat?;
+        if nouveau {
+            paging::activer_kpti(kernel.root);
+        }
+        Ok(gabarit)
     }
 
     fn branch(&self, frame: u64) -> u64 {
@@ -141,6 +212,9 @@ impl AddressSpace {
             frames.put(children[count - 1], path[3], desc);
             paging::publish();
             frames.put(parent, slot, self.branch(children[0]));
+            if level == 0 && self.ombre != 0 {
+                frames.put(self.ombre, slot, self.branch(children[0]));
+            }
             return Ok(());
         }
         if frames.entry(parent, path[3]) != 0 {
@@ -170,6 +244,31 @@ impl AddressSpace {
             tables[level + 1] = child;
         }
         Ok(tables)
+    }
+
+    /// W^X obligatoire : parcourt toute la racine et refuse une feuille à la
+    /// fois inscriptible et exécutable par le superviseur ou par EL0.
+    pub(super) fn audit_wx(&self, frames: &Frames) -> Result<u64> {
+        fn parcourir(frames: &Frames, table: u64, niveau: usize, feuilles: &mut u64) -> Result<()> {
+            for slot in 0..512 {
+                let e = frames.entry(table, slot);
+                if e & 1 == 0 {
+                    continue;
+                }
+                if paging::is_leaf(e, niveau) {
+                    if paging::ecriture_et_execution(e) {
+                        return Err(Error::Verification);
+                    }
+                    *feuilles += 1;
+                } else {
+                    parcourir(frames, e & PHYS_MASK, niveau + 1, feuilles)?;
+                }
+            }
+            Ok(())
+        }
+        let mut feuilles = 0;
+        parcourir(frames, self.root, 0, &mut feuilles)?;
+        Ok(feuilles)
     }
 
     pub(crate) fn descriptor(&self, frames: &Frames, va: u64) -> Result<u64> {
@@ -235,6 +334,9 @@ impl AddressSpace {
                 break;
             }
             frames.put(tables[level - 1], path[level - 1], 0);
+            if level == 1 && self.ombre != 0 {
+                frames.put(self.ombre, path[0], 0);
+            }
             first_free = level;
         }
         paging::invalidate(va);

@@ -571,6 +571,20 @@ pub(crate) fn elf_test() {
     }).unwrap();
     drop(sealed);
     hal::log(format_args!("ELF image transitoire executee et cadres rendus OK"));
+    // ASLR utilisateur : deux chargements de la même image ne partagent ni la
+    // base du tas ni le sommet de pile (collision fortuite : 2^-28 chacune).
+    heap::with_pages(|m| {
+        let mut a = UserSpace::new(m, MEDIA, &[], None)?;
+        let mut b = UserSpace::new(m, MEDIA, &[], None)?;
+        let (ta, tb) = (a.resize_heap(m, 0, 0)?, b.resize_heap(m, 0, 0)?);
+        assert!(ta != tb && a.stack_top() != b.stack_top(), "ASLR utilisateur inopérant");
+        assert!(ta % 4096 == 0 && a.stack_top() % 4096 == 0 && a.stack_top() < user::ELF_TOP + 1);
+        a.release(m);
+        b.release(m);
+        Ok(())
+    })
+    .unwrap();
+    hal::log(format_args!("ASLR utilisateur : tas et pile distincts entre deux chargements OK"));
     // Épuisement réel pendant le chargement, puis après une première page de tas.
     heap::with_pages(|m| {
         let before = m.free_pages();
@@ -632,9 +646,13 @@ pub(crate) fn elf_test() {
             }
         );
         match mode {
-            102 => assert_eq!(f.address, 1 << 46),
+            // ASLR : base du tas glissée dans [2^46, 2^46 + 2^40), page alignée.
+            102 => assert!(
+                ((1 << 46)..(1 << 46) + (1 << 40)).contains(&f.address) && f.address % 4096 == 0
+            ),
+            // ASLR : la pile principale glisse vers le bas d'au plus 2^40.
             103 => assert!(
-                (user::ELF_TOP - 262144 - 4096..user::ELF_TOP - 262144).contains(&f.address)
+                (user::ELF_TOP - (1 << 40) - 262144 - 4096..user::ELF_TOP - 262144).contains(&f.address)
             ),
             108 | 111 => assert_eq!(f.access, "ecriture"),
             109 => assert_eq!(f.access, "execution"),

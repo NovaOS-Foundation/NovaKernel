@@ -399,3 +399,19 @@ pub(crate) fn nova_dynabook_refus() -> &'static [u8] {
         b"Transition non justifiee"
     }
 }
+
+/// Base de liaison de kernel/linker.ld. Le noyau est un exécutable PIE que
+/// Limine reloge à une adresse aléatoire alignée sur 4 Kio dans les 2 Gio hauts.
+pub const BASE_LIAISON: u64 = 0xffff_ffff_8000_0000;
+
+/// KASLR obligatoire : refuse une image chargée à sa base de liaison, signe que
+/// le chargeur n’a pas tiré de glissement (KASLR désactivé ou image non PIE).
+/// Un tirage nul légitime a une probabilité d’environ 2⁻¹⁹ ; un redémarrage suffit.
+pub fn exiger_kaslr(info: &MemoryInfo) {
+    if info.virtual_base == BASE_LIAISON {
+        panic!("KASLR inactif : image chargée à sa base de liaison. NovaOS refuse de démarrer");
+    }
+    if info.virtual_base < BASE_LIAISON || info.virtual_base % 4096 != 0 {
+        panic!("KASLR : adresse de chargement hors de la plage admise");
+    }
+}

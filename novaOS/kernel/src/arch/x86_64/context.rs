@@ -7,7 +7,30 @@ pub fn enable() {
     // Sûreté : IDT, PML4 et contrôleurs en place avant le premier thread.
     unsafe { asm!("sti", options(nostack)) };
 }
+const CR4_SMEP: usize = 1 << 20;
+const CR4_SMAP: usize = 1 << 21;
+
+/// Refuse le démarrage sur un processeur sans SMEP, SMAP ou NX.
+/// Appelé sur le BSP avant toute construction de table et sur chaque AP.
+pub fn exiger_protections() {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    let max = __cpuid(0).eax;
+    let leaf7 = if max >= 7 { __cpuid_count(7, 0).ebx } else { 0 };
+    let ext = if __cpuid(0x8000_0000).eax >= 0x8000_0001 { __cpuid(0x8000_0001).edx } else { 0 };
+    for (nom, present) in [
+        ("SMEP", leaf7 & (1 << 7) != 0),
+        ("SMAP", leaf7 & (1 << 20) != 0),
+        ("NX", ext & (1 << 20) != 0),
+    ] {
+        if !present {
+            panic!("Protection {nom} absente du processeur : NovaOS refuse de démarrer");
+        }
+    }
+    super::speculation::preparer();
+}
+
 pub fn prepare() {
+    exiger_protections();
     let cr0: usize;
     let cr4: usize;
     let features = core::arch::x86_64::__cpuid_count(7, 0);
@@ -18,16 +41,19 @@ pub fn prepare() {
         asm!("wrmsr", in("ecx") 0x174u32, in("eax") 0u32, in("edx") 0u32);
         asm!("mov {},cr4",out(reg) cr4);
         let mut flags = cr4 & !((1 << 16) | (1 << 22) | (1 << 8)); // FSGSBASE, PKE, PCE
-        if features.ebx & (1 << 7) != 0 {
-            flags |= 1 << 20;
-        } // SMEP
-        if features.ebx & (1 << 20) != 0 {
-            flags |= 1 << 21;
-        } // SMAP
+        // SMEP et SMAP sont obligatoires : exiger_protections() a refusé le
+        // démarrage d’un processeur qui ne les fournit pas.
+        flags |= CR4_SMEP | CR4_SMAP;
         if features.ecx & 4 != 0 {
             flags |= 1 << 11;
         } // UMIP
         asm!("mov cr4,{}",in(reg) flags);
+        let actif: usize;
+        asm!("mov {},cr4",out(reg) actif);
+        assert!(
+            actif & (CR4_SMEP | CR4_SMAP) == CR4_SMEP | CR4_SMAP,
+            "SMEP/SMAP refusés par le processeur : démarrage interrompu"
+        );
     }
     #[cfg(feature = "user-fpu")]
     super::fpu::prepare();
@@ -128,7 +154,9 @@ pub unsafe extern "C" fn enter_user(_: usize, _: usize, _: usize, _: usize) -> !
         ".irp r,rax,rbx,rcx,rdx,rsi,rbp,r8,r9,r10,r11,r12,r13,r14,r15",
         "xor \\r,\\r",
         ".endr",
-        "iretq"
+        // Sortie commune : pile trampoline et racine fantôme KPTI.
+        "jmp {sortie}",
+        sortie = sym super::interrupts::nova_kpti_iret,
     );
 }
 

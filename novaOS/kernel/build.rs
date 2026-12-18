@@ -121,6 +121,15 @@ fn main() {
     let script = manifest.join("linker.ld");
     println!("cargo::rerun-if-changed=linker.ld");
     println!("cargo::rustc-link-arg-bin=novaos=-T{}", script.display());
+    // KASLR : Limine reloge l’image avant de la projeter. Les tables de pointeurs
+    // restent ainsi en lecture seule ; aucune relocation ne vise le texte (contrôle
+    // de construction tools/kaslr_elf.py).
+    println!("cargo::rustc-link-arg-bin=novaos=-znotext");
+    // La cible AArch64 nue ne produit pas d’exécutable statique PIE d’elle-même.
+    if env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "aarch64" {
+        println!("cargo::rustc-link-arg-bin=novaos=-pie");
+        println!("cargo::rustc-link-arg-bin=novaos=--no-dynamic-linker");
+    }
 
     let user = Path::new("../user");
     println!("cargo::rerun-if-changed=../user");
@@ -163,7 +172,7 @@ fn main() {
         if configurable {sdk.args(["--cfg","feature=\"network-v1\"","--cfg","feature=\"udp-v1-ffi\""]);}
         let built=sdk
             .args(["--edition=2024","--crate-type=rlib","--crate-name","nova_system","--cfg",if tcp {"feature=\"tcp-v1-ffi\""} else {"feature=\"udp-v1-ffi\""},
-                   "--target",&target,"-Cpanic=abort","-Copt-level=s","-Cno-redzone=yes",
+                   "--target",&target,"-Cpanic=abort","-Copt-level=s","-Cno-redzone=yes","-Coverflow-checks=on",
                    "-Crelocation-model=static","../libs/nova-system/src/lib.rs","-o"])
             .arg(&udp_sdk).status().unwrap();
         assert!(built.success(),"compilation du SDK UDP");
@@ -404,6 +413,9 @@ fn main() {
                 },
                 "-C",
                 "relocation-model=static",
+                // v0.25.1 : contrôle des débordements entiers aussi en release.
+                "-C",
+                "overflow-checks=on",
                 "-C",
                 &linker,
                 "-o",
@@ -423,6 +435,7 @@ fn main() {
     let flags = [
         "-Crelocation-model=static",
         "-Cno-redzone=yes",
+        "-Coverflow-checks=on",
         "--cfg",
         "sha2_backend=\"soft\"",
         "--cfg",

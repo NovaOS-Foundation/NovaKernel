@@ -41,7 +41,14 @@ impl UserSpace {
         } else {
             (TOP + PAGE, TOP + PAGE)
         };
-        for (mut base, limit) in [(first, HEAP), (low, first)] {
+        // ASLR : les piles secondaires ELF partent d'une page tirée au hasard
+        // dans [2^45, 2^45 + 2^44) ; la recherche historique reste le repli.
+        let random = if self.elf.is_some() {
+            (1 << 45) + super::aslr::pages(super::aslr::THREAD_SPAN)
+        } else {
+            first
+        };
+        for (mut base, limit) in [(random, HEAP), (first, HEAP), (low, first)] {
             while base + size <= limit {
                 let mut next = base;
                 let mut exclude = |start: u64, end: u64| {

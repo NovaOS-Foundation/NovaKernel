@@ -107,14 +107,14 @@ impl Image {
 /// Identité opaque de la racine de traduction. La politique des threads ne
 /// manipule aucune adresse physique ni registre d’architecture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SpaceId(u64);
+pub(crate) struct SpaceId(u64, u64);
 
 impl SpaceId {
     /// Sûreté requise : racine encore possédée, IRQ masquées, pile et code
     /// courants présents dans les branches superviseur de la racine cible.
     pub(crate) unsafe fn activate(self) {
         // Sûreté : le scheduler conserve les deux espaces pendant le transfert.
-        unsafe { paging::switch_thread_root(self.0) };
+        unsafe { paging::switch_thread_root(self.0, self.1) };
     }
 }
 
@@ -239,11 +239,32 @@ impl Memory {
             image,
         };
         mem.verify().map_err(at("verification", 0))?;
+        let feuilles = mem.space.audit_wx(&mem.frames).map_err(at("W^X", 0))?;
+        log(format_args!("W^X : {feuilles} pages superviseur verifiees, aucune page inscriptible et executable."));
+        // Meltdown : sans RDCL_NO, Ring 3 ne voit que les portes et les tables
+        // du CPU. Le gabarit est construit avant tout processus.
+        #[cfg(target_arch = "x86_64")]
+        let mut mem = mem;
+        #[cfg(target_arch = "x86_64")]
+        if paging::kpti_requis() {
+            let pages = tables::AddressSpace::kpti_initialiser(&mut mem.frames, &mem.space)
+                .map_err(at("KPTI", 0))?;
+            log(format_args!("KPTI : racines fantomes actives, {pages} pages superviseur projetees."));
+        }
         log(format_args!(
             "MMU : sections et alias verifies, {} pages libres.",
             mem.frames.available
         ));
         Ok(mem)
+    }
+
+    /// KPTI : projeter les tables des CPU secondaires allouées après l'amorçage.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn kpti_completer(&mut self) -> Result<()> {
+        if paging::kpti_requis() {
+            tables::AddressSpace::kpti_gabarit(&mut self.frames, &self.space)?;
+        }
+        Ok(())
     }
 
     fn verify(&self) -> Result<()> {
@@ -321,7 +342,7 @@ impl VirtualMemory for Memory {
 
 impl Memory {
     pub(crate) fn space_id(&self) -> SpaceId {
-        SpaceId(paging::kernel_thread_root(self.space.root))
+        SpaceId(paging::kernel_thread_root(self.space.root), 0)
     }
 
     /// Nombre de cadres encore disponibles, sans exposer la liste des cadres.

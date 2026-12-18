@@ -6,6 +6,10 @@ use crate::{
 use core::arch::asm;
 const NX: u64 = 1 << 63;
 
+/// Feuille présente, inscriptible (R/W) et exécutable (NX absent).
+pub fn ecriture_et_execution(desc: u64) -> bool {
+    desc & 2 != 0 && desc & NX == 0
+}
 pub fn kernel_address(va: u64) -> bool {
     va >= 0xffff_8000_0000_0000
 }
@@ -80,6 +84,9 @@ fn load_kernel_root(root: u64) {
         asm!("mov {}, cr4", out(reg) cr4, options(nostack));
         asm!("mov cr4, {}", "mov cr3, {}", "mov cr4, {}", in(reg) cr4 & !(1<<7), in(reg) root, in(reg) cr4, options(nostack));
     }
+    // Après la bascule : sur un AP, les tables locales (tas NovaOS) n'existent
+    // pas dans la racine du chargeur.
+    super::interrupts::racines(root, root);
 }
 pub fn map_devices(
     space: &crate::memory::AddressSpace,
@@ -129,10 +136,26 @@ pub fn user_table(frame: u64) -> u64 {
 pub fn user_leaf(frame: u64, access: Access, cache: u64) -> u64 {
     leaf(frame, access, cache) | 4
 }
-pub unsafe fn switch_thread_root(root: u64) {
+pub unsafe fn switch_thread_root(root: u64, ombre: u64) {
+    // Spectre v2 : aucune prédiction d’un espace ne guide l’espace suivant.
+    super::speculation::changement_espace();
+    // KPTI : les portes rechargent `root` à l'entrée et `ombre` vers Ring 3.
+    super::interrupts::racines(root, if ombre != 0 { ombre } else { root });
     // Sûreté : racine validée par le gestionnaire ; PCID désactivé, aucune
     // feuille NovaOS globale. CR3 invalide toutes les traductions non globales.
     unsafe { asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags)) };
+}
+
+/// KPTI requis sur ce matériel (pas de RDCL_NO).
+pub fn kpti_requis() -> bool {
+    super::speculation::kpti()
+}
+/// Plages superviseur présentes dans chaque racine fantôme.
+pub fn plages_kpti(f: impl FnMut(u64, u64)) {
+    super::interrupts::plages_kpti(f)
+}
+pub fn activer_kpti(racine_noyau: u64) {
+    super::interrupts::activer_kpti(racine_noyau)
 }
 pub fn sync_user_code(alias: u64) {
     sync_code(alias, alias);
