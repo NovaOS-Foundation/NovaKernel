@@ -146,6 +146,9 @@ pub extern "C" fn nova_start() -> ! {
     #[cfg(all(target_arch = "x86_64", feature = "live-logs-6c"))]
     live_logs::event(live_logs::PAGES_LIBRES, [memory.free_pages(), 0, 0, 0]);
     heap::install(memory);
+    // v0.25.1 : DMA hérité du firmware coupé avant AP, processus et réemploi.
+    #[cfg(dma_ferme)]
+    hardware::dma_ferme::fermer();
     #[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
     live_video::jalon(live_video::MEMOIRE);
     #[cfg(all(target_arch = "x86_64", feature = "live-logs-6c-qemu"))]

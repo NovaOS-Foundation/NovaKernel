@@ -136,6 +136,42 @@ pub(crate) fn virt_config_dword(address: u64) -> Option<u32> {
     .ok()
 }
 
+/// Écriture d'un mot de 16 bits de configuration dans l'ECAM du profil virt
+/// (v0.25.1 : fermeture du bus mastering hérité). Même fenêtre et mêmes refus
+/// que la lecture ; la page est projetée Device RW le temps de l'écriture.
+#[cfg(all(target_arch = "aarch64", dma_ferme))]
+pub(crate) fn virt_config_word_write(address: u64, value: u16) -> Option<()> {
+    const ECAM: u64 = 0x0040_1000_0000;
+    if !(ECAM..ECAM + (256 << 20)).contains(&address) || address & 1 != 0 {
+        return None;
+    }
+    let page = address & !(PAGE - 1);
+    let off = (address - page) as usize;
+    crate::heap::with_pages(|m| {
+        for e in m.frames.regions() {
+            let end = e.base.checked_add(e.length).ok_or(Error::Geometry)?;
+            if e.base < page + PAGE && page < end && e.entry_type != EntryType::RESERVED {
+                return Err(Error::Reserved);
+            }
+        }
+        if crate::smp::ONLINE.load(core::sync::atomic::Ordering::Acquire) != 1 {
+            return Err(Error::Geometry);
+        }
+        let leaf = paging::leaf(page, Access::ReadWrite, paging::device_cache()?);
+        m.space.insert(&mut m.frames, SCRATCH, leaf)?;
+        paging::publish();
+        paging::invalidate(SCRATCH);
+        // Sûreté : mot aligné dans une seule page ECAM Device, BSP seul.
+        unsafe { ((SCRATCH as usize + off) as *mut u16).write_volatile(value) };
+        if m.space.remove(&mut m.frames, SCRATCH)? != page {
+            return Err(Error::Verification);
+        }
+        paging::invalidate(SCRATCH);
+        Ok(())
+    })
+    .ok()
+}
+
 /// Pointeur HHDM rendu par la requête DTB, valable uniquement avant le handoff.
 /// Vérifier chaque page avant la copie, y compris si le DTB en couvre plusieurs.
 #[cfg(target_arch = "aarch64")]

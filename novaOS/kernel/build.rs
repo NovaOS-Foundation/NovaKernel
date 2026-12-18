@@ -40,6 +40,17 @@ fn main() {
         }
         println!("cargo::rerun-if-changed=../tests/vtd_natif/vitesses.rs");
     }
+    // v0.25.1 : profil ordinaire = aucune feature de laboratoire. Le noyau y coupe
+    // le bus mastering de toute fonction PCI terminale héritée du firmware.
+    println!("cargo::rustc-check-cfg=cfg(dma_ferme)");
+    let ordinaire = env::vars_os().all(|(nom, _)| {
+        nom.to_str().and_then(|n| n.strip_prefix("CARGO_FEATURE_")).is_none_or(|f| {
+            matches!(f, "PAN_LOGICIEL" | "USER_FPU" | "THREAD_PROBE")
+        })
+    });
+    if ordinaire {
+        println!("cargo::rustc-cfg=dma_ferme");
+    }
     println!("cargo::rustc-check-cfg=cfg(oem_auto_ram)");
     println!("cargo::rustc-check-cfg=cfg(oem_novanet_ram)");
     println!("cargo::rustc-check-cfg=cfg(oem_autonome_ram)");
