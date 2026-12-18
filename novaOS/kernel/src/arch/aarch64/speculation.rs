@@ -12,12 +12,16 @@
 //!   cœur sans FEAT_CSV3 qui n'est pas connu insensible (MIDR) est refusé au
 //!   démarrage, comme un cœur sans PAN : aucune exécution non isolée.
 use core::arch::asm;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 const CSV2: u8 = 1;
 const CSV3: u8 = 2;
 const SSBS: u8 = 4;
 const SPECRES: u8 = 8;
+#[unsafe(link_section = ".data.ro_after_init")]
+/// Décision prise par le premier appel ; les suivants (BSP repris, AP) la vérifient.
+static DECIDE: AtomicBool = AtomicBool::new(false);
+#[unsafe(link_section = ".data.ro_after_init")]
 static CAPACITES: AtomicU8 = AtomicU8::new(0);
 
 fn lire() -> u8 {
@@ -81,7 +85,15 @@ pub fn preparer() {
                  ".arch_extension ssbs", "msr ssbs, #0", out("x9") _, options(nostack))
         };
     }
-    CAPACITES.store(c, Ordering::Relaxed);
+    // ro_after_init (v0.25.2) : seul le premier appel (BSP, avant le scellement) écrit ; un AP doit offrir au moins
+    // les capacités retenues par le BSP.
+    if !DECIDE.load(Ordering::Relaxed) {
+        DECIDE.store(true, Ordering::Relaxed);
+        CAPACITES.store(c, Ordering::Relaxed);
+    } else {
+        let retenues = CAPACITES.load(Ordering::Relaxed);
+        assert!(c & retenues == retenues, "CPU secondaire moins protégé que le BSP : démarrage interrompu");
+    }
 }
 
 /// Barrière entre deux espaces d’adressage EL0.

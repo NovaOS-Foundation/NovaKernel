@@ -54,6 +54,8 @@ struct Image {
     text: u64,
     rodata: u64,
     data: u64,
+    /// [début, fin) de .data.ro_after_init, au début de .data.
+    scelle: (u64, u64),
     end: u64,
     physical: u64,
 }
@@ -66,6 +68,8 @@ impl Image {
             static __text_start: u8;
             static __rodata_start: u8;
             static __data_start: u8;
+            static __ro_after_init_debut: u8;
+            static __ro_after_init_fin: u8;
             static __image_end: u8;
         }
         let image = Self {
@@ -73,12 +77,16 @@ impl Image {
             text: (&raw const __text_start) as u64,
             rodata: (&raw const __rodata_start) as u64,
             data: (&raw const __data_start) as u64,
+            scelle: (
+                (&raw const __ro_after_init_debut) as u64,
+                (&raw const __ro_after_init_fin) as u64,
+            ),
             end: (&raw const __image_end) as u64,
             physical: info.physical_base,
         };
         if image.start != info.virtual_base
             || image.physical % PAGE != 0
-            || [image.start, image.text, image.rodata, image.data, image.end]
+            || [image.start, image.text, image.rodata, image.data, image.scelle.0, image.scelle.1, image.end]
                 .windows(2)
                 .any(|w| w[1] < w[0] || (w[0] | w[1]) % PAGE != 0)
             || image
@@ -265,6 +273,41 @@ impl Memory {
             tables::AddressSpace::kpti_gabarit(&mut self.frames, &self.space)?;
         }
         Ok(())
+    }
+
+    /// v0.25.2 : retire l'écriture des pages .data.ro_after_init dans l'image,
+    /// dans leur alias HHDM et, sous KPTI, dans le gabarit des racines fantômes.
+    /// Appel unique sur le BSP, après les décisions de protection des deux
+    /// architectures et avant tout AP ou processus.
+    pub(crate) fn sceller_ro_after_init(&mut self) -> Result<u64> {
+        let (debut, fin) = self.image.scelle;
+        for va in (debut..fin).step_by(PAGE as usize) {
+            let pa = self.image.pa(va);
+            let lecture = paging::leaf(pa, Access::ReadOnly, self.cache);
+            for projete in [va, self.frames.info.offset + pa] {
+                let avant = self.space.remplacer(&mut self.frames, projete, lecture)?;
+                if !paging::matches(avant, paging::leaf(pa, Access::ReadWrite, self.cache)) {
+                    return Err(Error::Verification);
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            if let Some(gabarit) = tables::AddressSpace::gabarit_kpti() {
+                if gabarit.descriptor(&self.frames, va).is_ok() {
+                    gabarit.remplacer(&mut self.frames, va, lecture)?;
+                }
+            }
+        }
+        // Contrôle : plus aucune feuille inscriptible sur la plage scellée.
+        for va in (debut..fin).step_by(PAGE as usize) {
+            let pa = self.image.pa(va);
+            for projete in [va, self.frames.info.offset + pa] {
+                let d = self.space.descriptor(&self.frames, projete)?;
+                if !paging::matches(d, paging::leaf(pa, Access::ReadOnly, self.cache)) {
+                    return Err(Error::Verification);
+                }
+            }
+        }
+        Ok((fin - debut) / PAGE)
     }
 
     fn verify(&self) -> Result<()> {

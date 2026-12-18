@@ -19,12 +19,19 @@ const IBRS: u64 = 1;
 const STIBP: u64 = 2;
 const SSBD: u64 = 4;
 
+#[unsafe(link_section = ".data.ro_after_init")]
+/// Décision prise par le premier appel ; les suivants (BSP repris, AP) la vérifient.
+static DECIDE: AtomicBool = AtomicBool::new(false);
+#[unsafe(link_section = ".data.ro_after_init")]
 static IBPB: AtomicBool = AtomicBool::new(false);
 /// Bits SPEC_CTRL effectivement écrits sur le BSP (journal).
+#[unsafe(link_section = ".data.ro_after_init")]
 static ACTIF: AtomicU8 = AtomicU8::new(0);
+#[unsafe(link_section = ".data.ro_after_init")]
 static EIBRS: AtomicBool = AtomicBool::new(false);
 /// Meltdown (CVE-2017-5754) : KPTI sauf si le processeur déclare RDCL_NO.
 /// Aucune exemption par fabricant : seule la déclaration matérielle compte.
+#[unsafe(link_section = ".data.ro_after_init")]
 static KPTI: AtomicBool = AtomicBool::new(true);
 
 fn rdmsr(msr: u32) -> u64 {
@@ -79,16 +86,24 @@ pub fn preparer() {
         let lu = rdmsr(SPEC_CTRL);
         assert!(lu & bits == bits, "SPEC_CTRL refusé par le processeur : démarrage interrompu");
     }
-    IBPB.store(c.ibpb, Ordering::Relaxed);
-    EIBRS.store(c.arch_cap & 2 != 0, Ordering::Relaxed);
-    // La décision du BSP vaut pour tous les CPU : un AP plus ancien ne peut
-    // que réactiver l'isolation, jamais la retirer.
-    if c.arch_cap & 1 == 0 {
-        KPTI.store(true, Ordering::Relaxed);
-    } else if crate::smp::index() == 0 {
-        KPTI.store(false, Ordering::Relaxed);
+    // ro_after_init (v0.25.2) : seul le premier appel (BSP, avant le scellement) écrit, avant le scellement. Un AP
+    // doit offrir au moins les mêmes garanties, sinon refus de démarrer.
+    if !DECIDE.load(Ordering::Relaxed) {
+        DECIDE.store(true, Ordering::Relaxed);
+        IBPB.store(c.ibpb, Ordering::Relaxed);
+        EIBRS.store(c.arch_cap & 2 != 0, Ordering::Relaxed);
+        KPTI.store(c.arch_cap & 1 == 0, Ordering::Relaxed);
+        ACTIF.store(bits as u8, Ordering::Relaxed);
+    } else {
+        assert!(
+            c.arch_cap & 1 != 0 || KPTI.load(Ordering::Relaxed),
+            "CPU secondaire exposé à Meltdown alors que le BSP ne l'est pas : démarrage interrompu"
+        );
+        assert!(
+            u64::from(ACTIF.load(Ordering::Relaxed)) & !bits == 0 && (c.ibpb || !IBPB.load(Ordering::Relaxed)),
+            "CPU secondaire moins protégé que le BSP contre Spectre : démarrage interrompu"
+        );
     }
-    ACTIF.store(bits as u8, Ordering::Relaxed);
 }
 
 /// Isolation des tables de pages noyau/utilisateur requise (pas de RDCL_NO).

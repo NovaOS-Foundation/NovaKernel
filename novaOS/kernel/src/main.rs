@@ -127,6 +127,12 @@ pub extern "C" fn nova_start() -> ! {
     arch::context::exiger_protections();
     log(format_args!("Protections : {} ; alea sources={}", arch::PROTECTIONS, alea::sources()));
     arch::journal_speculation();
+    heap::graine();
+    // v0.25.2 : IDT, décisions de spéculation et secret du tas scellées en lecture seule.
+    let scellees = memory
+        .sceller_ro_after_init()
+        .unwrap_or_else(|error| panic!("ro_after_init : {error:?}"));
+    log(format_args!("ro_after_init : {scellees} pages scellees en lecture seule (image et alias)"));
     log(format_args!("{BANNER}"));
     let scenario = boot::scenario();
     #[cfg(feature = "net-q35-duo")]

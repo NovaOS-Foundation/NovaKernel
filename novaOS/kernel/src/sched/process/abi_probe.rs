@@ -179,6 +179,15 @@ pub(crate) fn test() {
         };
         assert_eq!((f.trap, f.cause), ("ABI", "contexte"));
     }
+    // v0.25.2 : SYSCALL_FILTER restreint sans rendre ; un appel retiré tue.
+    let filtre = spawn_image(DEMO, &17u64.to_le_bytes(), None, None).unwrap();
+    assert_eq!(filtre.join(), Outcome::Exit(17), "filtrage des appels");
+    let filtre = spawn_image(DEMO, &18u64.to_le_bytes(), None, None).unwrap();
+    let Outcome::Fault(f) = filtre.join() else {
+        panic!("appel filtré accepté")
+    };
+    assert_eq!((f.trap, f.cause, f.address), ("ABI", "filtre", crate::abi::THREAD_ID));
+    hal::log(format_args!("ABI filtrage des appels OK"));
     context::report_syscalls();
     assert_eq!(heap::audit(false), baseline);
     assert!(with(|s| s.processes.slots.iter().all(Option::is_none)));

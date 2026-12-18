@@ -41,7 +41,16 @@ SECTIONS {
     .gnu.hash : { *(.gnu.hash) } :rodata
     .hash : { *(.hash) } :rodata
     .rela.dyn : { *(.rela.dyn .rela.*) } :rodata
-    .data ALIGN(0x1000) : { __data_start = .; *(.data .data.*) } :data
+    /* ro_after_init (v0.25.2) : données écrites pendant l'amorçage seulement,
+       scellées en lecture seule à la fin de Memory::init. Pages dédiées. */
+    .data ALIGN(0x1000) : {
+        __data_start = .;
+        __ro_after_init_debut = .;
+        KEEP(*(.data.ro_after_init .data.ro_after_init.*))
+        . = ALIGN(0x1000);
+        __ro_after_init_fin = .;
+        *(.data .data.*)
+    } :data
     .dynamic : { *(.dynamic) } :data :dynamic
     .bss : {
         *(.bss .bss.*) *(COMMON)

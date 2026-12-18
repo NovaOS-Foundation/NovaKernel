@@ -136,6 +136,13 @@ impl AddressSpace {
     /// de contrôle et tables de chaque CPU, aux mêmes adresses et attributs que
     /// dans la racine noyau. Les branches PML4 sont toutes créées d'emblée pour
     /// que les racines fantômes déjà publiées voient les ajouts ultérieurs.
+    /// Gabarit KPTI déjà construit, s'il existe.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn gabarit_kpti() -> Option<AddressSpace> {
+        let root = GABARIT_KPTI.load(core::sync::atomic::Ordering::Acquire);
+        (root != 0).then_some(AddressSpace { root, user: false, ombre: 0 })
+    }
+
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn kpti_gabarit(frames: &mut Frames, kernel: &AddressSpace) -> Result<u64> {
         use core::sync::atomic::Ordering;
@@ -318,6 +325,21 @@ impl AddressSpace {
             pa,
             cache: paging::cache(entry, 3),
         })
+    }
+
+    /// Remplace une feuille présente sans libérer ni créer de table : les
+    /// branches partagées (gabarit KPTI, racines fantômes) restent intactes.
+    pub(crate) fn remplacer(&self, frames: &mut Frames, va: u64, desc: u64) -> Result<u64> {
+        let tables = self.path(frames, va)?;
+        let slot = indices(va)[3];
+        let old = frames.entry(tables[3], slot);
+        if old == 0 {
+            return Err(Error::Missing);
+        }
+        paging::publish();
+        frames.put(tables[3], slot, desc);
+        paging::invalidate(va);
+        Ok(old)
     }
 
     pub(crate) fn remove(&self, frames: &mut Frames, va: u64) -> Result<u64> {

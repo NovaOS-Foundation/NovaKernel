@@ -18,7 +18,20 @@ const QUANTUM: usize = 32;
 const CAPACITY: usize = 256 << 20;
 const BASE: usize = 0xffff_f001_0000_0000;
 const TRIM_THRESHOLD: usize = 64 << 10;
-const CANARY: u64 = 0xb8ab_47e9_c351_6f2d;
+/// v0.25.2 : secret des sentinelles tiré de l'aléa noyau au démarrage, puis
+/// scellé en lecture seule (ro_after_init). Valeur fixe seulement avant graine().
+#[unsafe(link_section = ".data.ro_after_init")]
+static CANARY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0xb8ab_47e9_c351_6f2d);
+
+/// Unique appel, sur le BSP, avant le premier bloc et avant le scellement.
+pub(crate) fn graine() {
+    let secret = crate::alea::u64() | 1;
+    CANARY.store(secret, core::sync::atomic::Ordering::Relaxed);
+}
+
+fn canary() -> u64 {
+    CANARY.load(core::sync::atomic::Ordering::Relaxed)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Error {
@@ -193,7 +206,7 @@ impl Heap {
         // L’adresse de la sentinelle peut être impaire.
         unsafe {
             self.trailer(b).write(layout.into());
-            ((address + layout.size()) as *mut u64).write_unaligned(CANARY ^ address as u64);
+            ((address + layout.size()) as *mut u64).write_unaligned(canary() ^ address as u64);
         }
     }
 
@@ -209,7 +222,7 @@ impl Heap {
             if block_size(layout).ok() != Some(b.size) || self.trailer(b).read() != layout.into() {
                 return Err(Error::WrongLayout);
             }
-            if ((address + layout.size()) as *const u64).read_unaligned() != CANARY ^ address as u64
+            if ((address + layout.size()) as *const u64).read_unaligned() != canary() ^ address as u64
             {
                 return Err(Error::Overrun);
             }
@@ -236,6 +249,10 @@ impl Heap {
 
     fn free(&mut self, pages: &mut Memory, pointer: *mut u8, layout: Layout) -> Result<()> {
         let (b, root) = self.inspect(pointer.addr(), layout)?;
+        // v0.25.2 : effacement à la libération. Un pointeur pendant ne relit ni
+        // secret ni pointeur de l'ancien propriétaire ; la sentinelle est aussi effacée.
+        // Sûreté : bloc LIVE vérifié par inspect, charge et sentinelle dans le bloc.
+        unsafe { core::ptr::write_bytes(pointer, 0, layout.size() + size_of::<u64>()) };
         self.tree().release(b, root);
         self.live_blocks = self.live_blocks.checked_sub(1).ok_or(Error::Metadata)?;
         self.occupied = self.occupied.checked_sub(b.size).ok_or(Error::Metadata)?;

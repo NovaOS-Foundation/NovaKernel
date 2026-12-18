@@ -50,6 +50,29 @@ fn random_fill(addr: u64, len: u64, zero: u64) -> Result<u64, u64> {
     copied.map(|()| len).map_err(|_| BAD_ADDRESS)
 }
 
+/// v0.25.2 : bit d'un sélecteur ABI v1 dans le masque de filtrage, s'il en a un.
+pub(super) fn bit_filtre(id: u64) -> Option<u128> {
+    (id >> 16 == u64::from(VERSION) && id & 0xffff < 128).then(|| 1u128 << (id & 0x7f))
+}
+
+/// Appels jamais retirés : sortie et restriction supplémentaire.
+pub(super) fn filtre_minimal() -> u128 {
+    bit_filtre(PROCESS_EXIT).unwrap() | bit_filtre(SYSCALL_FILTER).unwrap()
+}
+
+/// Restriction définitive et cumulative des appels permis (v0.25.2).
+fn syscall_filter(bas: u64, haut: u64, zero: u64) -> Result<u64, u64> {
+    if zero != 0 {
+        return Err(BAD_ARGUMENT);
+    }
+    let masque = u128::from(haut) << 64 | u128::from(bas) | filtre_minimal();
+    with(|s| {
+        let p = s.processes.get_mut(caller(s));
+        p.filtre &= masque;
+    });
+    Ok(0)
+}
+
 fn wait(key: u64, out: u64, len: u64) -> Result<u64, u64> {
     if len != WAIT_SIZE as u64 || out % 8 != 0 {
         return Err(BAD_ARGUMENT);
@@ -120,7 +143,7 @@ pub(crate) fn call(id: u64, args: [u64; 3], pc: u64, sp: u64, level: &'static st
     #[cfg(feature = "ethernet-2b-course")]
     ipc::course::entry(id, args[0]);
     threads::stop_if_dying();
-    let (exec, stack, secondary) = with(|s| {
+    let (exec, stack, secondary, filtre) = with(|s| {
         #[cfg(all(feature="ethernet-v1-port",any(all(target_arch="x86_64",feature="net-q35-lab"),all(target_arch="aarch64",feature="net-arm-lab"))))]
         net_preparation::port_v1::compter(caller(s).number,id,args,s.stats.wakes);
         let space = s.processes.get(caller(s)).space.as_ref().unwrap();
@@ -128,11 +151,21 @@ pub(crate) fn call(id: u64, args: [u64; 3], pc: u64, sp: u64, level: &'static st
         let member = s.thread(s.current()).user.as_ref().unwrap();
         let stack = (member.layout.bottom..=member.layout.top).contains(&sp);
         let secondary = member.secondary;
-        if exec && stack {
+        let filtre = s.processes.get(caller(s)).filtre;
+        if exec && stack && bit_filtre(id).is_none_or(|b| filtre & b != 0) {
             s.thread_mut(s.current()).in_syscall = true;
         }
-        (exec, stack, secondary)
+        (exec, stack, secondary, filtre)
     });
+    // Appel retiré par SYSCALL_FILTER : le processus est terminé, sans réponse
+    // qui permettrait de sonder le masque.
+    if bit_filtre(id).is_some_and(|b| filtre & b == 0) {
+        finish(
+            Outcome::Fault(Fault { trap: "ABI", access: "appel", cause: "filtre", address: id, syndrome: 0 }),
+            pc,
+            level,
+        );
+    }
     if !exec || !stack || (cfg!(target_arch = "aarch64") && (sp % 16 != 0 || pc % 4 != 0)) {
         finish(
             Outcome::Fault(Fault {
@@ -213,6 +246,7 @@ pub(crate) fn call(id: u64, args: [u64; 3], pc: u64, sp: u64, level: &'static st
         PROCESS_WAIT => wait(a, b, c),
         DEBUG_WRITE => debug_write(a, b),
         RANDOM_FILL => random_fill(a, b, c),
+        SYSCALL_FILTER => syscall_filter(a, b, c),
         _ if id >> 16 != u64::from(VERSION) => Err(BAD_VERSION),
         _ => Err(UNKNOWN_CALL),
     };

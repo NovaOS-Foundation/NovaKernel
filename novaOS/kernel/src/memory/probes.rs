@@ -72,6 +72,8 @@ impl Memory {
                 return Ok(());
             }
             b"mem-ro" => (self.image.rodata, Probe::Write),
+            // v0.25.2 : page scellée après l'amorçage (IDT x86, décisions de spéculation).
+            b"mem-scelle" => (self.image.scelle.0, Probe::Write),
             b"mem-alias" => (
                 self.frames.info.offset + self.image.pa(self.image.text),
                 Probe::Write,

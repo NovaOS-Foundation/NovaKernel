@@ -68,6 +68,7 @@ struct Descriptor {
     address: usize,
 }
 
+#[unsafe(link_section = ".data.ro_after_init")]
 static mut IDT: Idt = Idt([Gate::new(0, 0); 256]);
 
 extern "C" fn acknowledge_master() {

@@ -87,6 +87,8 @@ struct Process {
     outcome: Option<Outcome>,
     preemptions: u64,
     preempted_on: u64,
+    /// v0.25.2 : appels ABI v1 permis (bit n = sélecteur 0x1_0000 + n).
+    filtre: u128,
 }
 pub(super) struct Table {
     slots: [Option<Process>; MAX],
@@ -330,7 +332,12 @@ fn publish_image_numerote(
                 key
             }
         };
+        // Le processus lancé hérite du filtre de son créateur ; le noyau lance sans filtre.
+        let filtre = s.thread(s.current()).owner
+            .and_then(|p| s.processes.slots[p.slot].as_ref().filter(|x| x.pid == p))
+            .map_or(u128::MAX, |x| x.filtre);
         s.processes.slots[proc_slot] = Some(Process {
+            filtre,
             instance,
             principal: member.is_none(),
             stop_offered: false,
