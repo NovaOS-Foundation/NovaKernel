@@ -1,3 +1,4 @@
+pub(crate) mod cfi;
 pub(crate) mod context;
 mod interrupts;
 pub(crate) mod keyboard;

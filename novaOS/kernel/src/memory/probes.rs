@@ -3,7 +3,7 @@ use super::*;
 use crate::hal::memory::Probe;
 
 #[repr(align(4))]
-struct Code([u8; 8]);
+struct Code([u8; 12]);
 // Sûreté : ce symbole de sonde réside dans une page de données RW/NX du noyau.
 #[unsafe(link_section = ".data.nx_probe")]
 static NX_TARGET: Code = Code(paging::RETURN_42);
@@ -164,7 +164,7 @@ impl Memory {
         unsafe {
             self.frames
                 .direct(frame)
-                .cast::<[u8; 8]>()
+                .cast::<[u8; 12]>()
                 .write(paging::RETURN_42);
             self.map(page, PhysicalAddress(frame), Access::ReadExecute)?;
             let function: unsafe extern "C" fn() -> u32 = core::mem::transmute(page.0);

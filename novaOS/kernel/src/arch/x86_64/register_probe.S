@@ -4,6 +4,7 @@
 .global \name
 .hidden \name
 \name:
+    endbr64
     push rbx
     push rbp
     push r12

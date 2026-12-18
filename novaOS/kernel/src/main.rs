@@ -13,6 +13,7 @@ mod alea;
 mod arch;
 mod boot;
 mod boot_id;
+mod canaris;
 #[cfg(feature = "ethernet-oem-amont-ram")]
 #[path = "../../tests/efi_cooperation/liaison.rs"]
 mod liaison;
@@ -114,6 +115,9 @@ pub extern "C" fn nova_start() -> ! {
     arch::context::exiger_protections();
     boot::exiger_kaslr(&info);
     alea::init(&info);
+    canaris::graine();
+    #[cfg(target_arch = "aarch64")]
+    arch::cfi::preparer();
     // Sûreté : unique appel au point d’entrée Limine, sans AP ni allocateur antérieur.
     let mut memory = unsafe { memory::Memory::init(info) }
         .unwrap_or_else(|error| {
@@ -140,6 +144,11 @@ pub extern "C" fn nova_start() -> ! {
         log(format_args!("ETH3 Q35 double : scénario hors profil"));
         hal::cpu::halt()
     }
+    if scenario == b"mem-canari" {
+        log(format_args!("SONDE canari : debordement volontaire d'un tampon de pile"));
+        canaris::sonde();
+        panic!("Canari de pile non détecté");
+    }
     if scenario.starts_with(b"mem-") {
         memory
             .test(scenario)
@@ -163,6 +172,15 @@ pub extern "C" fn nova_start() -> ! {
     if scenario.starts_with(b"heap-") {
         heap::test(scenario);
     }
+    // v0.25.2 : CFI matériel armé ici, dans une fonction qui ne retourne pas.
+    arch::cfi::activer();
+    #[cfg(target_arch = "aarch64")]
+    {
+        let (pac, bti) = arch::cfi::etat();
+        log(format_args!("CFI : PAC={pac} BTI={bti} canaris=actifs"));
+    }
+    #[cfg(target_arch = "x86_64")]
+    log(format_args!("CFI : IBT={} canaris=actifs", arch::cfi::etat()));
     sched::start(main_thread, kernel_space)
 }
 

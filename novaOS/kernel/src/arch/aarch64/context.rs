@@ -86,6 +86,7 @@ pub unsafe extern "C" fn switch(
     _: *const core::sync::atomic::AtomicUsize,
 ) {
     naked_asm!(
+        "bti c",
         "stp x19,x20,[sp,#-96]!",
         "stp x21,x22,[sp,#16]",
         "stp x23,x24,[sp,#32]",
@@ -140,6 +141,7 @@ pub fn kernel_stack(_: usize) {}
 #[unsafe(naked)]
 pub unsafe extern "C" fn enter_user(_: usize, _: usize, _: usize, _: usize) -> ! {
     naked_asm!(
+        "bti c",
         "mov sp,x0",
         "msr elr_el1,x1",
         "msr sp_el0,x2",

@@ -4,6 +4,7 @@
 .global \name
 .hidden \name
 \name:
+    bti c
     sub sp,sp,#128
     stp x18,x19,[sp]
     stp x20,x21,[sp,#16]

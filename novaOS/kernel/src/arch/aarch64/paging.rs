@@ -39,7 +39,7 @@ pub fn leaf(frame: u64, access: Access, cache: u64) -> u64 {
         | match access {
             Access::ReadOnly => PXN | RO,
             Access::ReadWrite => PXN,
-            Access::ReadExecute => RO,
+            Access::ReadExecute => RO | super::cfi::garde(),
         }
 }
 pub fn matches(actual: u64, wanted: u64) -> bool {
@@ -117,6 +117,7 @@ global_asm!(
 .global nova_switch_root
 .hidden nova_switch_root
 nova_switch_root:
+    bti c
     msr ttbr1_el1, x1
     isb
     tlbi vmalle1is
@@ -154,7 +155,8 @@ pub fn activate(space: &AddressSpace, frames: &mut Frames) -> Result<()> {
     Ok(())
 }
 
-pub const RETURN_42: [u8; 8] = [0x40, 0x05, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6];
+// BTI C en tête : cible de BLR valide sur une page gardée (v0.25.2).
+pub const RETURN_42: [u8; 12] = [0x5f, 0x24, 0x03, 0xd5, 0x40, 0x05, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6];
 
 pub fn sync_code(written: u64, execute: u64) {
     let ctr: u64;

@@ -11,6 +11,7 @@ nova_iret: .skip 8
 .global nova_syscall
 .hidden nova_syscall
 nova_syscall:
+    endbr64
     swapgs
     mov gs:[8],rsp
     // KPTI : la pile du thread n'existe que dans la racine du processus.

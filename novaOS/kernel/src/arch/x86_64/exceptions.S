@@ -2,6 +2,7 @@
 .pushsection .text.kpti,"ax"
 .macro stub n
 nova_fault_\n:
+    endbr64
     .if (\n != 8) && (\n != 10) && (\n != 11) && (\n != 12) && (\n != 13) && (\n != 14) && (\n != 17) && (\n != 21)
         push 0
     .endif

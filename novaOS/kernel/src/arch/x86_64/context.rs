@@ -83,6 +83,7 @@ pub unsafe extern "C" fn switch(
     _: *const core::sync::atomic::AtomicUsize,
 ) {
     naked_asm!(
+        "endbr64",
         "push rbp",
         "push rbx",
         "push r12",
@@ -139,6 +140,7 @@ pub fn kernel_stack(top: usize) {
 #[unsafe(naked)]
 pub unsafe extern "C" fn enter_user(_: usize, _: usize, _: usize, _: usize) -> ! {
     naked_asm!(
+        "endbr64",
         "mov rsp,rdi",
         "mov rdi,rcx",
         "push 0x4b",

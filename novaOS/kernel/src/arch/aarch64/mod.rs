@@ -1,4 +1,5 @@
 //! Amorçage de la machine QEMU virt sous UEFI/Limine.
+pub(crate) mod cfi;
 pub(crate) mod context;
 mod exceptions;
 mod pan_logiciel;

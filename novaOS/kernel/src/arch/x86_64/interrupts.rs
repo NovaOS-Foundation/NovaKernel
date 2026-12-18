@@ -81,7 +81,7 @@ extern "C" fn ignore_spurious() {}
 #[unsafe(naked)]
 #[unsafe(link_section = ".text.kpti")]
 extern "C" fn fault_entry() {
-    naked_asm!(concat!(kpti_racine_noyau!(), "cld\n", "and rsp, -16\n", "call {f}"),
+    naked_asm!(concat!("endbr64\n", kpti_racine_noyau!(), "cld\n", "and rsp, -16\n", "call {f}"),
         f = sym fatal, kpti = sym NOVA_KPTI);
 }
 
@@ -347,7 +347,7 @@ pub(super) fn allow_keyboard() {
 #[unsafe(naked)]
 #[unsafe(link_section = ".text.kpti")]
 extern "C" fn page_fault_entry() {
-    naked_asm!("mov rdi, cr2", "mov rsi, [rsp]", "mov rdx, [rsp+8]", "mov rcx, [rsp+16]",
+    naked_asm!("endbr64", "mov rdi, cr2", "mov rsi, [rsp]", "mov rdx, [rsp+8]", "mov rcx, [rsp+16]",
         "test cl,3","jz 2f","swapgs",
         "cmp qword ptr [rip+{kpti}],0","je 3f","mov rax,gs:[16]","mov cr3,rax","3:",
         "mov rsp,gs:[0]","swapgs","jmp 4f",
@@ -402,7 +402,7 @@ macro_rules! irq_entry {
         #[unsafe(naked)]
         #[unsafe(link_section = ".text.kpti")]
         extern "C" fn $name() {
-            naked_asm!(kpti_entree_irq!(), "push rax","push rbx","push rcx","push rdx","push rsi","push rdi",
+            naked_asm!("endbr64", kpti_entree_irq!(), "push rax","push rbx","push rcx","push rdx","push rsi","push rdi",
                 "push rbp","push r8","push r9","push r10","push r11","push r12","push r13","push r14","push r15",
                 "mov rdi,[rsp+128]", // CS matériel après 15 GPR et RIP
                 "mov ax,ds","push rax","mov ax,es","push rax","mov ax,fs","push rax","mov ax,gs","push rax",

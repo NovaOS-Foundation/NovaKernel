@@ -102,7 +102,8 @@ pub fn publish() {
     core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
 }
 
-pub const RETURN_42: [u8; 8] = [0xb8, 42, 0, 0, 0, 0xc3, 0, 0];
+// ENDBR64 en tête : cible d'appel indirect valide sous IBT (v0.25.2).
+pub const RETURN_42: [u8; 12] = [0xf3, 0x0f, 0x1e, 0xfa, 0xb8, 42, 0, 0, 0, 0xc3, 0, 0];
 pub fn sync_code(_: u64, _: u64) {
     // Sérialise le flot d’instructions après publication de code sur ce BSP.
     core::arch::x86_64::__cpuid(0);

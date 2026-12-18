@@ -109,6 +109,7 @@ unsafe extern "C" fn secondary(info: &limine::mp::Cpu) -> ! {
     crate::live_smp::started(cpu);
     check_stop();
     arch::init_secondary(cpu);
+    arch::cfi::activer();
     crate::sched::secondary(cpu)
 }
 
