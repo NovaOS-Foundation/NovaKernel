@@ -1,4 +1,4 @@
-//! Laboratory broker for one boot-keyboard interrupt IN endpoint.
+//! Laboratory broker for one Boot Keyboard or Boot Mouse interrupt IN endpoint.
 //! Enumeration, the IOMMU domain and final invalidation belong to the external
 //! supervisor on Q35 or ArmVirt. Only the kernel and that authority can write the handoff. Neither the UART nor a user address supplies a mapping.
 use crate::{abi::*, memory, sched};
@@ -32,6 +32,9 @@ const INVALIDATED: u64 = 6;
 const QUARANTINE: u64 = 7;
 const CONSUMED: u64 = 8;
 const PAGE: u64 = 4096;
+/// Every IN requests the eight-byte report page. A Boot Mouse may end it early.
+const REPORT: u32 = 8;
+const MOUSE_MIN: u32 = 3;
 
 #[repr(C, align(4096))]
 pub struct Mailbox([AtomicU64; 64]);
@@ -110,6 +113,7 @@ pub(super) struct Native {
     dci: u32,
     attach: [u8; 128],
     attach_len: usize,
+    mouse: bool,
     announced: bool,
     stopped: bool,
     withdrawing: Option<u64>,
@@ -177,11 +181,11 @@ impl Native {
         for i in 0..descriptor_len {
             attach[6 + i] = (word(18 + i / 8) >> (8 * (i % 8))) as u8
         }
-        require(
-            super::hid_contract::discover(&attach[6..6 + descriptor_len], word(16) as u8)
-                .map(u64::from)
-                == Ok(word(15)),
-        )?;
+        let (kind, endpoint) =
+            super::hid_contract::identify(&attach[6..6 + descriptor_len], word(16) as u8)
+                .map_err(|_| REFUSED)?;
+        require(u64::from(endpoint) == word(15))?;
+        let mouse = kind == super::hid_contract::Kind::Mouse;
         let isolation = Isolation::open(root, unit, rid as u16, bar, shared)?;
         let cap = Window::new(bar, 0, false)?;
         let op = (cap.r(0) & 255) as usize;
@@ -213,6 +217,7 @@ impl Native {
             dci: dci as u32,
             attach,
             attach_len: descriptor_len + 6,
+            mouse,
             announced: false,
             stopped: false,
             withdrawing: None,
@@ -273,7 +278,7 @@ impl Native {
         require(self.ring.r(i * 16 + 12) & 1 != cycle)?;
         self.ring.w(i * 16, 0xa000);
         self.ring.w(i * 16 + 4, 0);
-        self.ring.w(i * 16 + 8, 8);
+        self.ring.w(i * 16 + 8, REPORT);
         fence(Ordering::Release);
         self.ring.w(i * 16 + 12, 1 << 10 | 1 << 5 | cycle);
         self.pending = Some(0x8000 + i as u64 * 16);
@@ -298,16 +303,25 @@ impl Native {
         }
         fence(Ordering::Acquire);
         device_barrier();
+        // Success, or for a mouse only, Short Packet (13) with the residual length.
+        let status = self.event.r(off + 8);
+        let residual = status & 0xff_ffff;
+        let size = match status >> 24 {
+            1 if residual == 0 => REPORT,
+            13 if self.mouse && residual <= REPORT - MOUSE_MIN => REPORT - residual,
+            _ => 0,
+        };
         require(
             c >> 10 & 63 == 32
                 && c >> 24 == self.slot
                 && (c >> 16) & 31 == self.dci
                 && c & 4 == 0
                 && Some(self.event.q(off)) == self.pending
-                && self.event.r(off + 8) == 1 << 24,
+                && size != 0,
         )?;
+        let size = size as usize;
         dst[..5].copy_from_slice(&[2, 1, 0, 0, 0]);
-        dst[5..13].copy_from_slice(&self.report.q(0).to_le_bytes());
+        dst[5..5 + size].copy_from_slice(&self.report.q(0).to_le_bytes()[..size]);
         self.pending = None;
         self.events = self.events.checked_add(1).ok_or(LIMIT)?;
         self.ir.w(
@@ -317,7 +331,7 @@ impl Native {
         self.ir.w(self.ir_off + 28, 0);
         put(40, self.events);
         put(41, self.submitted);
-        Ok(Some(13))
+        Ok(Some(5 + size))
     }
     pub(super) fn retired(&self) -> bool {
         self.stopped
