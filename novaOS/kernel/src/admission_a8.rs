@@ -1186,8 +1186,13 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
             if regs.gsts & (1 << 31) == 0 { return Err("traduction DMA inactive"); }
             Err::<(), _>("propriete des tables DMA et des anneaux non etablie")
         });
+        #[cfg(not(feature = "novalogs-usb-ecriture"))]
         if let Err(m) = observation {
             afficher(&mut console, &format!("NOVALOGS REFUS | {m} | continuite du port non prouvee | secours QR"));
+        }
+        #[cfg(feature = "novalogs-usb-ecriture")]
+        if let Err(m) = observation {
+            afficher(&mut console, &format!("Observation passive USB | {m} | pilote natif ensuite"));
         }
     }
     // Un seul instantané post-EBS pour les deux transports. Une extension
@@ -1243,7 +1248,7 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
             Err(m) => { afficher(&mut console, &format!("NOVALOGS REFUS | {m} | secours QR")); false }
         }
     };
-    #[cfg(all(feature = "collecte-pci", not(feature = "novalogs-diagnostic-q35")))]
+    #[cfg(all(feature = "collecte-pci", not(feature = "novalogs-diagnostic-q35"), not(feature = "novalogs-usb-ecriture")))]
     let enregistre = false;
     #[cfg(feature="photo-decodeurs")]
     if let Ok(inv)=&capture { detail_trafic(inv, |s|afficher(&mut console,s)); }
@@ -1254,6 +1259,32 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
         if let Ok(inv)=&capture { inv.traces.temps.lignes(cal[11],|s|afficher(&mut console,s)); photographie(inv, |s|afficher(&mut console,s)); }
         afficher(&mut console,&format!("Mode {mode} | lot COLLECTE"));
     }
+    // Écriture native sur la clé d'origine, après toutes les lignes à photographier.
+    // Un refus laisse le secours QR et l'écran inchangés.
+    #[cfg(feature = "novalogs-usb-ecriture")]
+    let enregistre = {
+        let tentative = (|| {
+            let brut = collecte.as_ref().ok_or("collecte desactivee")?.as_ref().map_err(|e| *e)?;
+            let (o, _) = capture.as_ref().map_err(|e| *e)?.usb.as_ref().map_err(|e| *e)?;
+            let (journal, sature) = console.as_ref().map(|c| c.journal_brut()).ok_or("console absente")?;
+            let mut copie = alloc::string::String::new();
+            copie.try_reserve(journal.len() + 160).map_err(|_| "memoire insuffisante")?;
+            copie.push_str(journal);
+            if sature { copie.push_str("[journal console sature]\n"); }
+            copie.push_str(resultat.as_ref().err().copied().unwrap_or("VERDICT PASSIF OK"));
+            copie.push('\n');
+            let o = o.clone();
+            crate::journal_usb::exporter(&o, &copie, brut, resultat.is_ok(), cpu as u64, cal[11],
+                |s| afficher(&mut console, s))
+        })();
+        match tentative {
+            Ok(d) => {
+                afficher(&mut console, &format!("NOVALOGS BOOT{:04} | journal ecrit et relu sur la cle | {} octets", d.numero, d.octets));
+                true
+            }
+            Err(m) => { afficher(&mut console, &format!("NOVALOGS REFUS | {m} | secours QR")); false }
+        }
+    };
     let ok = "VERDICT PASSIF OK | arret local | A8 ferme";
     if resultat.is_ok() && !console.as_mut().is_some_and(|c| c.place(ok)) {
         resultat = Err("journal RAM plein");

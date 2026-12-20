@@ -12,6 +12,8 @@ bench = false
 
 [features]
 photo-decodeurs = ["novalogs-usb-natif"]
+# Écriture du diagnostic sur la clé d'origine par le pilote xHCI natif (sans reçu de laboratoire).
+novalogs-usb-ecriture = ["photo-decodeurs"]
 novalogs-usb-natif = ["collecte-pci"]
 novalogs-diagnostic-q35 = ["collecte-pci", "live-logs-6c-qemu"]
 collecte-pci = ["live-admission-a8", "dep:qrcodegen-no-heap", "dep:ruzstd"]

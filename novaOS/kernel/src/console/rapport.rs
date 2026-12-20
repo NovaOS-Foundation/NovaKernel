@@ -145,6 +145,12 @@ impl Rapport {
         (!self.plein).then_some(self.journal.as_str())
     }
 
+    /// Texte complet de la console, même saturée (la saturation est signalée à part).
+    #[cfg(feature = "novalogs-usb-ecriture")]
+    pub(crate) fn journal_brut(&self) -> (&str, bool) {
+        (self.journal.as_str(), self.plein)
+    }
+
     pub(crate) fn memoire(&self) -> (usize, usize) {
         (self.journal.len(), self.journal.capacity())
     }

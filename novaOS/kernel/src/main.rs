@@ -14,6 +14,8 @@ mod boot;
 mod boot_id;
 #[cfg(all(target_arch = "x86_64", feature = "live-admission-a8"))]
 mod admission_a8;
+#[cfg(all(target_arch = "x86_64", feature = "novalogs-usb-ecriture"))]
+mod journal_usb;
 mod console;
 pub mod hal;
 mod hardware;
