@@ -56,6 +56,7 @@ pub fn prepare() {
     }
     crate::hal::log(format_args!("SMP LAPIC {}", if x2 { "x2APIC" } else { "xAPIC" }));
     write(0xf0, read(0xf0) | 0x1ff);
+    publier();
     write(0x3e0, 3);
     write(0x320, (1 << 16) | 0xe0);
     write(0x380, u32::MAX);
@@ -75,6 +76,81 @@ pub fn prepare() {
     assert!(period > 0);
     PERIOD.store(period as u32, Ordering::Release);
 }
+
+/// Fenêtre du LAPIC utilisable par la porte des interruptions sans titulaire.
+static PRET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn en_service() -> bool {
+    (0..8).any(|i| read(0x100 + i * 16) != 0)
+}
+
+/// Acquitte une interruption sans titulaire. Sans EOI, elle resterait en
+/// service et bloquerait tous les vecteurs de priorité inférieure ou égale.
+/// Rend faux tant que la fenêtre du LAPIC n'est pas prête.
+pub(super) fn acquitter_orpheline() -> bool {
+    let pret = PRET.load(Ordering::Acquire);
+    if pret && en_service() {
+        write(0xb0, 0);
+    }
+    pret
+}
+
+/// Publie la fenêtre puis solde ce qui est arrivé avant elle. Appelée sur le
+/// BSP hors de tout gestionnaire : rien d'encore en service n'a de titulaire.
+fn publier() {
+    let _garde = crate::hal::interrupts::Guard::new();
+    let mut soldees = 0;
+    while en_service() {
+        assert!(soldees < 256, "interruption locale impossible à acquitter");
+        write(0xb0, 0);
+        soldees += 1;
+    }
+    PRET.store(true, Ordering::Release);
+    if soldees != 0 {
+        crate::hal::log(format_args!("IRQ orphelines soldees={soldees}"));
+    }
+}
+
+/// Un seul CPU : le tick reste au PIC, mais une interruption sans titulaire
+/// passe quand même par le LAPIC et doit pouvoir être acquittée.
+#[cfg(not(feature = "live-apic-6b1"))]
+pub fn ouvrir() {
+    let base = read_msr(0x1b);
+    if base & (1 << 11) == 0 {
+        return;
+    }
+    let x2 = base & (1 << 10) != 0;
+    if !x2 && crate::memory::map_io(base & !0xfff, BASE as u64).is_err() {
+        crate::hal::log(format_args!("IRQ orphelines : fenetre LAPIC refusee"));
+        return;
+    }
+    X2.store(x2, Ordering::Release);
+    publier();
+}
+
+/// Sonde `irq-orpheline` : des vecteurs sans titulaire, du plus au moins
+/// prioritaire. Chacun doit être livré malgré les précédents.
+pub(crate) fn sonder_orphelines() -> bool {
+    let mut ok = PRET.load(Ordering::Acquire);
+    // 0x51 est la porte du disque : sans disque actif, elle est aussi orpheline.
+    for vecteur in [0xf0u32, 0x60, 0x51, 0x30] {
+        let (mot, bit) = ((vecteur / 32 * 16) as usize, 1 << (vecteur % 32));
+        wait_delivery(super::timer::counter());
+        if X2.load(Ordering::Acquire) {
+            write_msr(0x830, 0x4_4000 | u64::from(vecteur));
+        } else {
+            write(0x300, 0x4_4000 | vecteur);
+        }
+        for _ in 0..1_000_000 {
+            core::hint::spin_loop();
+        }
+        let (attente, service) = (read(0x200 + mot) & bit != 0, read(0x100 + mot) & bit != 0);
+        crate::hal::log(format_args!("IRQ orpheline vecteur={vecteur:#x} en_attente={attente} en_service={service}"));
+        ok &= !attente && !service;
+    }
+    ok
+}
+
 pub fn start() {
     let x2 = X2.load(Ordering::Acquire);
     assert_eq!(read_msr(0x1b) & 0xc00, if x2 { 0xc00 } else { 0x800 }, "mode LAPIC secondaire");

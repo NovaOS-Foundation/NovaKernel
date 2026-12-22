@@ -79,6 +79,8 @@ pub fn launch() {
             crate::smp_stage!(Apic);
             arch::prepare_boot_timer();
         }
+        #[cfg(all(target_arch = "x86_64", not(feature = "live-apic-6b1")))]
+        arch::ouvrir_lapic();
         return;
     }
     crate::smp_stage!(Apic);

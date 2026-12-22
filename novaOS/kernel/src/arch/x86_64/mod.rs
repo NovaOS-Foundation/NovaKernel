@@ -108,7 +108,9 @@ pub(crate) fn prepare_secondaries() {
     crate::heap::with_pages(|m| m.kpti_completer()).expect("KPTI : tables des CPU secondaires");
     lapic::prepare();
 }
-pub(crate) use lapic::{kick, kick_one, poll_translation, stop_budget, stop_ipi};
+pub(crate) use lapic::{kick, kick_one, poll_translation, sonder_orphelines, stop_budget, stop_ipi};
+#[cfg(not(feature = "live-apic-6b1"))]
+pub(crate) use lapic::ouvrir as ouvrir_lapic;
 
 #[cfg(feature = "user-fpu")]
 pub(crate) mod fpu;

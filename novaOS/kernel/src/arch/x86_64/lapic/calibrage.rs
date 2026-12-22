@@ -343,6 +343,7 @@ pub fn prepare() {
     Port::PicMask.write(Port::PicMask.read() | 1);
     LOCAL.store(true, Ordering::Release);
     write(0xf0, read(0xf0) | 0x1ff);
+    super::publier();
     write(0x3e0, 3);
     write(0x320, (1 << 16) | 0xe0);
     if read(0x3e0) & 0xb != 3 || read(0x80) & 0xf0 >= 0xe0 {

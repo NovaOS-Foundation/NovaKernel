@@ -417,6 +417,12 @@ fn main_thread() {
         sched::process::ipc::thread_probe::run();
         hal::cpu::halt()
     }
+    #[cfg(target_arch = "x86_64")]
+    if scenario == b"irq-orpheline" {
+        let ok = arch::sonder_orphelines();
+        log(format_args!("IRQ orphelines bilan ok={ok} cpus={}", smp::count()));
+        hal::cpu::halt()
+    }
     if scenario == b"instances-reboot" {
         sched::process::ipc::instance_probe::reboot(None, false);
         hal::cpu::halt()

@@ -424,7 +424,7 @@ extern "C" fn disk_irq() {
         return;
     }
     crate::hardware::block::interrupt();
-    crate::hardware::block::eoi();
+    acquitter();
 }
 #[cfg(feature = "materiel-lab")]
 extern "C" fn edu_irq() {
@@ -436,7 +436,13 @@ extern "C" fn edu_irq() {
 irq_entry!(edu_entry, edu_irq);
 extern "C" fn orphan_irq() {
     crate::hardware::block::stray();
-    crate::hardware::block::eoi()
+    acquitter();
+}
+/// EOI indépendant du disque : sa route ne publie le LAPIC que s'il est actif.
+fn acquitter() {
+    if !super::lapic::acquitter_orpheline() {
+        crate::hardware::block::eoi();
+    }
 }
 irq_entry!(orphan_entry, orphan_irq);
 irq_entry!(disk_entry, disk_irq);
