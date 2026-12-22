@@ -670,6 +670,63 @@ fn projeter_io<const EXCLUSIF: bool>(pa: u64, va: u64, acces: Access) -> Result<
     })
 }
 
+/// Page de registres sous titre unique : feuille neuve, sans alias HHDM.
+#[cfg(all(target_arch = "x86_64", feature = "admission-i219"))]
+pub(crate) fn projeter_page_titree(pa: u64, va: u64) -> Result<()> {
+    crate::heap::with_pages(|m| {
+        match m.space.descriptor(&m.frames, m.frames.direct(pa) as u64) {
+            Err(Error::Missing) => Ok(()),
+            _ => Err(Error::Occupied),
+        }
+    })?;
+    projeter_io::<true>(pa, va, Access::ReadWrite)
+}
+
+/// Parcourt toute la fenêtre E/S : `n` pages physiques consécutives n'y ont
+/// qu'une projection chacune, à l'endroit prévu et avec les droits exacts.
+#[cfg(all(target_arch = "x86_64", feature = "admission-i219"))]
+pub(crate) fn fenetre_titree_seule(pa: u64, va: u64, n: usize) -> Result<()> {
+    let fin = pa + n as u64 * PAGE;
+    crate::heap::with_pages(|m| {
+        let mut vues = 0;
+        for slot in 0..4096u64 {
+            let ici = IO_BASE + slot * PAGE;
+            let Ok(d) = m.space.descriptor(&m.frames, ici) else { continue };
+            let cadre = d & frames::PHYS_MASK;
+            if d & 1 == 0 || !(pa..fin).contains(&cadre) {
+                continue;
+            }
+            let voulu = paging::leaf(cadre, Access::ReadWrite, paging::device_cache()?);
+            if ici != va + (cadre - pa) || !paging::matches(d, voulu) {
+                return Err(Error::Verification);
+            }
+            vues += 1;
+        }
+        if vues == n { Ok(()) } else { Err(Error::Verification) }
+    })
+}
+
+/// Vrai si une feuille existe à cette adresse de la fenêtre E/S.
+#[cfg(all(target_arch = "x86_64", feature = "admission-i219"))]
+pub(crate) fn projetee(va: u64) -> bool {
+    !matches!(crate::heap::with_pages(|m| m.space.descriptor(&m.frames, va)), Err(Error::Missing))
+}
+
+/// Fin du titre. Le cadre appartient au périphérique, jamais à l'allocateur.
+#[cfg(all(target_arch = "x86_64", feature = "admission-i219"))]
+pub(crate) fn retirer_page_titree(pa: u64, va: u64) -> Result<()> {
+    crate::heap::with_pages(|m| {
+        let voulu = paging::leaf(pa, Access::ReadWrite, paging::device_cache()?);
+        if !paging::matches(m.space.descriptor(&m.frames, va)?, voulu)
+            || m.space.remove(&mut m.frames, va)? != pa
+        {
+            return Err(Error::Verification);
+        }
+        paging::invalidate(va);
+        Ok(())
+    })
+}
+
 /// Retire uniquement une feuille superviseur du banc EDU. Le cadre de MMIO
 /// appartient au périphérique ; il ne rentre jamais dans l'allocateur de RAM.
 #[cfg(feature = "materiel-lab")]

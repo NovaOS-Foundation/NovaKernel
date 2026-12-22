@@ -1,4 +1,8 @@
 pub(crate) mod acpi;
+#[cfg(all(target_arch = "x86_64", feature = "garde-dma-pmr"))]
+pub(crate) mod garde_dma;
+#[cfg(all(target_arch = "x86_64", feature = "admission-i219"))]
+pub(crate) mod i219;
 #[cfg(all(target_arch = "x86_64", feature = "net-q35-lab"))]
 pub(crate) mod net_q35;
 #[cfg(all(target_arch = "x86_64", feature = "vtd-lab"))]

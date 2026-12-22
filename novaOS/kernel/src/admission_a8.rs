@@ -22,6 +22,10 @@ const GESTIONNAIRE: &[u8] = include_bytes!(env!("NOVA_A8_GESTIONNAIRE"));
 const ALX: &[u8] = include_bytes!(concat!(env!("NOVA_PAQUETS_ETHERNET"), "/alx.elf"));
 const INTEL: &[u8] = include_bytes!(concat!(env!("NOVA_PAQUETS_ETHERNET"), "/e1000e.elf"));
 
+/// Repris sur l'écran final, seul visible sans clavier.
+#[cfg(feature="releve-i219")]
+static PILOTES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 fn cpu() -> ([u8; 48], u32) {
     let mut nom = [0; 48];
     if __cpuid(0x80000000).eax >= 0x80000004 {
@@ -776,6 +780,8 @@ fn bilan(inv: &Capture, tsc_hz: u64, ecrire: &mut impl FnMut(&str)) -> Result<()
             ecrire(&format!("ACPI {nom} : {etat}"));
         }
     }
+    #[cfg(feature="releve-i219")]
+    PILOTES.store(pilotes as u32, core::sync::atomic::Ordering::Relaxed);
     ecrire(&format!(
         "Pilotes Ethernet identifies en Ring 3 : {pilotes} | actifs : 0"
     ));
@@ -1271,6 +1277,12 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
     {
         if let Ok(inv)=&capture { inv.traces.temps.lignes(cal[11],|s|afficher(&mut console,s)); photographie(inv, |s|afficher(&mut console,s)); }
         afficher(&mut console,&format!("Mode {mode} | lot COLLECTE"));
+        #[cfg(feature="releve-i219")]
+        {
+            afficher(&mut console,"--- Essai DMA et I219 ---");
+            crate::hardware::i219::releve(|s|afficher(&mut console,s));
+            afficher(&mut console,&format!("Pilotes Ethernet identifies en Ring 3 : {} | actifs : 0",PILOTES.load(Ordering::Relaxed)));
+        }
     }
     let ok = "VERDICT PASSIF OK | arret local | A8 ferme";
     if resultat.is_ok() && !console.as_mut().is_some_and(|c| c.place(ok)) {

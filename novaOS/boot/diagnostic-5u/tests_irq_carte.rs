@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: MIT
+//! Unités simulées avec cache d'interruptions : un message hostile est tenté
+//! après chaque écriture.
+extern crate std;
+use super::*;
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc, vec, vec::Vec};
+
+type Ram = Rc<RefCell<BTreeMap<u64, Vec<u64>>>>;
+struct Mem(Ram, u64);
+impl Cadres for Mem {
+    fn nouveau(&mut self) -> Option<u64> {
+        self.1 += 4096;
+        self.0.borrow_mut().insert(self.1, vec![0; 512]);
+        Some(self.1)
+    }
+    fn lire(&self, c: u64, i: usize) -> u64 {
+        self.0.borrow()[&c][i]
+    }
+    fn ecrire(&mut self, c: u64, i: usize, v: u64) {
+        self.0.borrow_mut().get_mut(&c).unwrap()[i] = v;
+    }
+}
+impl Memoire for Mem {
+    fn vider(&self) {}
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Panne { Aucune, Irtp, Ire, File, Descripteur, IecVide, TeRetiree }
+
+struct Banc {
+    ram: Ram,
+    regs: Vec<BTreeMap<usize, u64>>,
+    cache: Vec<Option<(u64, u64)>>,
+    panne: Panne,
+    trou_dma: bool,
+}
+const ECAPS: [u64; 4] = [0x29a00f0505e, 0xf050da, 0x7e3ff0505e, 0xf050da];
+const RACINES: [u64; 4] = [0x1000, 0x2000, 0x3000, 0x4000];
+
+impl Banc {
+    fn nouveau(panne: Panne) -> (Self, Mem) {
+        let ram = Ram::default();
+        let regs = (0..4).map(|u| BTreeMap::from([
+            (ECAP, ECAPS[u]), (GSTS, u64::from(TE | RTP)), (RTADDR, RACINES[u]),
+        ])).collect();
+        (Self { ram: ram.clone(), regs, cache: vec![None; 4], panne, trou_dma: false }, Mem(ram, 0x10_0000))
+    }
+    /// Livraison d'un message, comme le matériel : vecteur ou rejet.
+    fn message(&mut self, u: usize, rid: u16, m: Message) -> Option<u8> {
+        let g = self.regs[u][&GSTS] as u32;
+        if g & IRE == 0 {
+            return Some(m.donnee as u8);
+        }
+        if m.adresse & 16 == 0 {
+            return (g & CFI != 0).then_some(m.donnee as u8);
+        }
+        let i = (m.adresse >> 5 & 0x7fff) as usize;
+        let irta = self.regs[u][&IRTA];
+        let lue = || {
+            let r = self.ram.borrow();
+            let t = &r[&(irta & !4095)];
+            (t[i * 2], t[i * 2 + 1])
+        };
+        // Le cache ne garde que l'entrée d'essai : pire cas de rétention.
+        let (bas, haut) = if i == ENTREE { *self.cache[u].get_or_insert_with(lue) } else { lue() };
+        (bas & 1 != 0 && haut >> 18 & 3 == 1 && haut as u16 == rid).then_some((bas >> 16) as u8)
+    }
+}
+impl Registres for Banc {
+    fn lire32(&mut self, u: usize, o: usize) -> u32 {
+        self.lire64(u, o) as u32
+    }
+    fn lire64(&mut self, u: usize, o: usize) -> u64 {
+        self.regs[u].get(&o).copied().unwrap_or(0)
+    }
+    fn ecrire32(&mut self, u: usize, o: usize, v: u32) {
+        assert_eq!(o, GCMD);
+        assert_eq!((v & QIE != 0) as u32 + (v & IRE != 0) as u32 * 2 & 2, (v & IRE != 0) as u32 * 2);
+        let mut g = v & PERSISTANTS | RTP | self.regs[u][&GSTS] as u32 & IRTP;
+        if v & IRTP != 0 && self.panne != Panne::Irtp {
+            g |= IRTP;
+        }
+        if self.panne == Panne::Ire {
+            g &= !IRE;
+        }
+        if self.panne == Panne::TeRetiree && v & IRE != 0 {
+            g &= !TE;
+        }
+        self.trou_dma |= v & TE == 0;
+        self.regs[u].insert(GSTS, g.into());
+    }
+    fn ecrire64(&mut self, u: usize, o: usize, v: u64) {
+        self.regs[u].insert(o, v);
+        if o != IQT || self.regs[u][&GSTS] as u32 & QIE == 0 || self.panne == Panne::File {
+            return;
+        }
+        let file = self.regs[u][&IQA];
+        let mut t = self.regs[u].get(&IQH).copied().unwrap_or(0);
+        while t != v {
+            let i = (t >> 4) as usize * 2;
+            let (a, b) = { let r = self.ram.borrow(); (r[&file][i], r[&file][i + 1]) };
+            if self.panne == Panne::Descripteur {
+                self.regs[u].insert(FSTS, 0x10);
+                return;
+            }
+            match a & 15 {
+                4 => if self.panne != Panne::IecVide { self.cache[u] = None },
+                5 => self.ram.borrow_mut().get_mut(&b).unwrap()[0] = a >> 32,
+                x => panic!("descripteur {x}"),
+            }
+            t = (t + 16) % 4096;
+        }
+        self.regs[u].insert(IQH, t);
+    }
+    fn attendre(&mut self, mut pret: impl FnMut(&mut Self) -> bool) -> bool {
+        (0..3).any(|_| pret(self))
+    }
+}
+
+const CARTE: u16 = 0xfe;
+fn preparer(panne: Panne) -> (Banc, Mem, Result<(), Etape>, Vec<Unite>) {
+    let (mut b, mut m) = Banc::nouveau(panne);
+    let mut v = vec![];
+    let r = fermer(&mut b, &mut m, &RACINES, false, |x| v.push(x));
+    (b, m, r, v)
+}
+
+#[test]
+fn tout_message_est_refuse_puis_une_seule_route() {
+    let (mut b, mut m, r, mut v) = preparer(Panne::Aucune);
+    assert_eq!((r, v.len(), b.trou_dma), (Ok(()), 4, false));
+    let ancien = Message { adresse: 0xfee0_0000, donnee: 0x60 };
+    let mien = Message { adresse: 0xfee0_0030, donnee: 0 };
+    for u in 0..4 {
+        for x in [ancien, mien] {
+            assert_eq!(b.message(u, CARTE, x), None);
+        }
+    }
+    let (route, msg) = ouvrir(&mut b, &mut m, 3, &mut v[3], CARTE, 0x60, 0).unwrap();
+    assert_eq!(msg, mien);
+    assert_eq!(b.message(3, CARTE, msg), Some(0x60));
+    // Autre émetteur (SSD compris), autre unité, autre entrée, autre format.
+    assert_eq!(b.message(3, 0xe8, msg), None);
+    assert_eq!(b.message(1, CARTE, msg), None);
+    assert_eq!(b.message(3, CARTE, Message { adresse: 0xfee0_0050, donnee: 0 }), None);
+    assert_eq!(b.message(3, CARTE, ancien), None);
+    // Une seconde route est impossible.
+    assert_eq!(ouvrir(&mut b, &mut m, 3, &mut v[3], CARTE, 0x61, 0), Err(Refus::Reservation));
+    // Fermée, y compris pour une entrée restée en cache.
+    assert_eq!(fermer_route(&mut b, &mut m, &mut v[3], route), Ok(()));
+    assert_eq!(b.message(3, CARTE, msg), None);
+    // La file boucle sans se perdre.
+    for _ in 0..300 {
+        let (r, x) = ouvrir(&mut b, &mut m, 3, &mut v[3], CARTE, 0x60, 0).unwrap();
+        assert_eq!(b.message(3, CARTE, x), Some(0x60));
+        fermer_route(&mut b, &mut m, &mut v[3], r).unwrap();
+        assert_eq!(b.message(3, CARTE, x), None);
+    }
+}
+
+#[test]
+fn chaque_panne_est_refusee_sans_ouvrir_le_dma() {
+    for (p, r) in [
+        (Panne::Irtp, Refus::Delai), (Panne::Ire, Refus::Delai), (Panne::File, Refus::Delai),
+        (Panne::Descripteur, Refus::Delai), (Panne::TeRetiree, Refus::Relecture),
+    ] {
+        let (b, _, e, _) = preparer(p);
+        assert_eq!(e, Err(Etape { unite: 0, refus: r }), "{p:?}");
+        assert!(!b.trou_dma);
+    }
+}
+
+#[test]
+fn capacite_vecteur_et_garde() {
+    let (mut b, mut m) = Banc::nouveau(Panne::Aucune);
+    b.regs[2].insert(ECAP, ECAPS[2] & !8);
+    let avant = b.regs.clone();
+    assert_eq!(fermer(&mut b, &mut m, &RACINES, false, |_| ()), Err(Etape { unite: 2, refus: Refus::Capacite }));
+    assert_eq!(b.regs, avant);
+    let (mut b, mut m) = Banc::nouveau(Panne::Aucune);
+    b.regs[1].insert(RTADDR, 0x9000);
+    assert_eq!(fermer(&mut b, &mut m, &RACINES, false, |_| ()), Err(Etape { unite: 1, refus: Refus::Protection }));
+    let (mut b, mut m, _, mut v) = preparer(Panne::Aucune);
+    for vecteur in [0, 14, 0x21, 0xff] {
+        assert_eq!(ouvrir(&mut b, &mut m, 3, &mut v[3], CARTE, vecteur, 0), Err(Refus::Table));
+    }
+    assert_eq!(ouvrir(&mut b, &mut m, 3, &mut v[3], CARTE, 0x60, 255), Err(Refus::Table));
+    b.regs[3].insert(GSTS, u64::from(TE | RTP | QIE | IRTP));
+    assert_eq!(ouvrir(&mut b, &mut m, 3, &mut v[3], CARTE, 0x60, 0), Err(Refus::Protection));
+}
+
+/// Témoin du banc : sans vidage effectif, l'entrée en cache resterait livrable.
+#[test]
+fn le_banc_voit_un_cache_non_vide() {
+    let (mut b, mut m, _, mut v) = preparer(Panne::Aucune);
+    let (r, msg) = ouvrir(&mut b, &mut m, 3, &mut v[3], CARTE, 0x60, 0).unwrap();
+    assert_eq!(b.message(3, CARTE, msg), Some(0x60));
+    b.panne = Panne::IecVide;
+    fermer_route(&mut b, &mut m, &mut v[3], r).unwrap();
+    assert_eq!(b.message(3, CARTE, msg), Some(0x60));
+}
+
+#[test]
+fn identifiants_etendus_x2apic() {
+    let (mut b, mut m) = Banc::nouveau(Panne::Aucune);
+    b.regs[1].insert(ECAP, ECAPS[1] & !16);
+    assert_eq!(fermer(&mut b, &mut m, &RACINES, true, |_| ()), Err(Etape { unite: 1, refus: Refus::Capacite }));
+    let (mut b, mut m) = Banc::nouveau(Panne::Aucune);
+    let mut v = vec![];
+    fermer(&mut b, &mut m, &RACINES, true, |x| v.push(x)).unwrap();
+    assert_eq!(b.regs[3][&IRTA] & 4095, 0x807);
+    ouvrir(&mut b, &mut m, 3, &mut v[3], CARTE, 0x60, 0x1234).unwrap();
+    assert_eq!(m.lire(v[3].table, 2), 0x1234_0060_0001);
+    // En xAPIC, l'identifiant occupe l'octet haut de la destination.
+    let (mut b, mut m, _, mut v) = preparer(Panne::Aucune);
+    ouvrir(&mut b, &mut m, 3, &mut v[3], CARTE, 0x60, 3).unwrap();
+    assert_eq!((b.regs[3][&IRTA] & 4095, m.lire(v[3].table, 2)), (7, 0x300_0060_0001));
+}

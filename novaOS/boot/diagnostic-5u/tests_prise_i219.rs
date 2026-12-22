@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: MIT
+extern crate std;
+use super::*;
+use std::{collections::BTreeMap, vec, vec::Vec};
+
+struct Banc {
+    r: BTreeMap<usize, u32>,
+    ecrits: Vec<(usize, u32)>,
+    acces: usize,
+    /// Rang d'accès à partir duquel la fonction disparaît ou l'accès échoue.
+    coupe: Option<(usize, bool)>,
+    ouverte: bool,
+    ouvertures: u32,
+    recues: u32,
+    multiplicateur: u32,
+    collant: bool,
+    /// Vidange jamais finie ; arrêt des accès maîtres impossible à lever.
+    maitre: (bool, bool),
+    phy: [u32; 2],
+    mdic: u32,
+}
+fn banc() -> Banc {
+    Banc {
+        r: BTreeMap::from([
+            (CTRL, 0x1810_0240), (STATUS, 0x8000_0600), (IMS, 0), (RCTL, 0), (TCTL, 0x3103_f0f8), (EXTCNF, 0x1234_0000),
+            (MANC, 0), (FWSM, 0x40), (DEBUG, 0x1000), (MDIC, 0), (ICR, 0x80),
+        ]),
+        ecrits: vec![], acces: 0, coupe: None, ouverte: false, ouvertures: 0, recues: 0,
+        multiplicateur: 1, collant: false, maitre: (false, false), phy: [0x154, 0xa4], mdic: 1 << 28,
+    }
+}
+impl Banc {
+    fn passe(&mut self) -> Result<bool, Faute> {
+        self.acces += 1;
+        match self.coupe {
+            Some((n, dure)) if self.acces > n => if dure { Err(Faute::Acces) } else { Ok(false) },
+            _ => Ok(true),
+        }
+    }
+    fn irq(&mut self) {
+        if self.ouverte && self.r[&CTRL] & ARRET_MAITRE == 0 && self.r[&IMS] & self.r[&ICR] != 0 {
+            self.recues += self.multiplicateur;
+        }
+    }
+}
+impl Carte for Banc {
+    fn lire(&mut self, o: usize) -> Result<u32, Faute> {
+        if !self.passe()? {
+            return Ok(u32::MAX);
+        }
+        let mut v = self.r[&o];
+        if o == STATUS && (self.r[&CTRL] & ARRET_MAITRE == 0 || self.maitre.0) {
+            v |= MAITRE;
+        }
+        if o == ICR {
+            self.r.insert(ICR, 0);
+        }
+        Ok(v)
+    }
+    fn ecrire(&mut self, o: usize, v: u32) -> Result<(), Faute> {
+        if !self.passe()? {
+            return Ok(());
+        }
+        self.ecrits.push((o, v));
+        match o {
+            MDIC => {
+                assert_ne!(self.r[&EXTCNF] & SWFLAG, 0, "MDIC sans verrou");
+                assert_eq!(v >> 26, 2, "lecture seulement");
+                self.r.insert(MDIC, v | self.mdic | self.phy[(v >> 16 & 31) as usize - 2]);
+            }
+            CTRL => {
+                assert_eq!((self.r[&CTRL] ^ v) & !ARRET_MAITRE, 0, "seul l'arrêt maître peut changer");
+                self.r.insert(CTRL, if self.maitre.1 { v | ARRET_MAITRE } else { v });
+            }
+            EXTCNF => {
+                self.r.insert(o, if self.collant { v | SWFLAG } else { v });
+            }
+            IMS => { self.r.insert(IMS, self.r[&IMS] | v); self.irq(); }
+            IMC => { self.r.insert(IMS, self.r[&IMS] & !v); }
+            ICS => { self.r.insert(ICR, self.r[&ICR] | v); self.irq(); }
+            _ => panic!("écriture interdite {o:x}"),
+        }
+        Ok(())
+    }
+    fn attendre(&mut self, mut p: impl FnMut(&mut Self) -> Result<bool, Faute>) -> Result<bool, Faute> {
+        for _ in 0..3 {
+            if p(self)? { return Ok(true); }
+        }
+        Ok(false)
+    }
+    fn ouvrir_irq(&mut self) -> Result<(), Faute> {
+        assert_eq!(self.r[&IMS], 0);
+        self.ouverte = true;
+        self.ouvertures += 1;
+        Ok(())
+    }
+    fn fermer_irq(&mut self) -> Result<(), Faute> {
+        self.ouverte = false;
+        Ok(())
+    }
+    fn recues(&mut self) -> u32 {
+        self.recues
+    }
+}
+
+#[test]
+fn cycle_nominal_rend_exactement_l_etat() {
+    let mut b = banc();
+    let avant = b.r.clone();
+    assert_eq!(cycle(&mut b), Issue::Rendue { phy: 0x0154_00a4 });
+    assert_eq!(b.ecrits, [
+        (EXTCNF, 0x1234_0020), (CTRL, 0x1810_0244), (MDIC, 0x0842_0000), (MDIC, 0x0843_0000),
+        (CTRL, 0x1810_0240), (IMS, 4), (ICS, 4), (IMC, u32::MAX), (CTRL, 0x1810_0244),
+        (IMC, u32::MAX), (CTRL, 0x1810_0240), (EXTCNF, 0x1234_0000),
+    ]);
+    for (o, v) in avant {
+        assert!(b.r[&o] == v || o == MDIC || o == ICR, "{o:x}");
+    }
+    assert_eq!((b.ouvertures, b.ouverte), (1, false));
+}
+
+#[test]
+fn carte_non_admissible_jamais_ecrite() {
+    for (o, v, f) in [
+        (FWSM, 0x8000, Faute::Gestion), (MANC, 2, Faute::Gestion), (RCTL, 2, Faute::Agitee),
+        (TCTL, 2, Faute::Agitee), (IMS, 1, Faute::Agitee), (CTRL, 1 << 26, Faute::Agitee),
+        (DEBUG, 0, Faute::Agitee), (EXTCNF, 0x20, Faute::Verrou), (STATUS, u32::MAX, Faute::Absente),
+    ] {
+        let mut b = banc();
+        b.r.insert(o, v);
+        assert_eq!(cycle(&mut b), Issue::Refusee(f), "{o:x}");
+        assert!(b.ecrits.is_empty() && b.ouvertures == 0);
+    }
+}
+
+#[test]
+fn defauts_pendant_l_usage_restituent() {
+    let essai = |f: fn(&mut Banc)| {
+        let mut b = banc();
+        f(&mut b);
+        let i = cycle(&mut b);
+        assert!(!b.ouverte && b.r[&IMS] == 0);
+        (i, b.r[&EXTCNF], b.ouvertures)
+    };
+    assert_eq!(essai(|b| b.phy = [0x154, 0x1234]), (Issue::Refusee(Faute::Phy), 0x1234_0000, 0));
+    assert_eq!(essai(|b| b.mdic = 0), (Issue::Refusee(Faute::Phy), 0x1234_0000, 0));
+    assert_eq!(essai(|b| b.mdic = 5 << 28), (Issue::Refusee(Faute::Phy), 0x1234_0000, 0));
+    assert_eq!(essai(|b| b.multiplicateur = 0), (Issue::Refusee(Faute::Interruption), 0x1234_0000, 1));
+    assert_eq!(essai(|b| b.multiplicateur = 2), (Issue::Refusee(Faute::Interruption), 0x1234_0000, 1));
+    // Requêtes maîtres jamais finies, puis arrêt impossible à lever.
+    assert_eq!(essai(|b| b.maitre.0 = true), (Issue::Perdue(Faute::Agitee, Faute::Agitee), 0x1234_0000, 0));
+    assert!(matches!(essai(|b| b.maitre.1 = true), (Issue::Perdue(..), _, 1)));
+    // Verrou impossible à rendre : la carte est perdue, pas déclarée libre.
+    assert_eq!(essai(|b| b.collant = true).0, Issue::Perdue(Faute::Verrou, Faute::Verrou));
+}
+
+/// La fonction disparaît, ou le titre est refusé, à chaque accès possible.
+#[test]
+fn coupure_a_chaque_acces() {
+    let mut b = banc();
+    cycle(&mut b);
+    let total = b.acces;
+    assert!(total > 60);
+    for dure in [false, true] {
+        for n in 0..total {
+            let mut b = banc();
+            b.coupe = Some((n, dure));
+            let i = cycle(&mut b);
+            assert!(!b.ouverte, "bus mastering resté ouvert, accès {n}");
+            match i {
+                Issue::Rendue { .. } => panic!("faux succès, accès {n}"),
+                Issue::Refusee(_) => assert_eq!((b.r[&EXTCNF], b.r[&CTRL]), (0x1234_0000, 0x1810_0240), "{n}"),
+                Issue::Perdue(..) => {}
+            }
+        }
+    }
+}
+
+/// Une carte rendue par le firmware avec ses accès maîtres déjà arrêtés est
+/// restituée ainsi.
+#[test]
+fn acces_maitres_deja_arretes() {
+    let mut b = banc();
+    b.r.insert(CTRL, 0x1810_0244);
+    assert!(matches!(cycle(&mut b), Issue::Rendue { .. }));
+    assert_eq!(b.r[&CTRL], 0x1810_0244);
+}

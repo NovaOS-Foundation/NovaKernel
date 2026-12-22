@@ -11,6 +11,12 @@ test = false
 bench = false
 
 [features]
+# Relais des PMR armées par le chargeur vers la traduction NovaOS (lot L2 I219).
+garde-dma-pmr = []
+# Profil fermé de l'I219 du Dynabook, sans trame (lots L3 à L5).
+admission-i219 = ["garde-dma-pmr"]
+# Premier démarrage : la carte est lue et affichée, jamais écrite ni prise.
+releve-i219 = ["admission-i219"]
 retrait-efi-ram = []
 garde-efi-vtd = ["retrait-efi-ram"]
 suite-pcie = ["voisin-pcie"]

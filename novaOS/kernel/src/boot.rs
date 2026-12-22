@@ -52,7 +52,7 @@ macro_rules! request {
 // Limine 10.8.5 désactive les remappeurs x86 avant le saut si cette requête
 // manque. La crate 0.5 ne déclare pas encore ce type. Le dernier mot est la
 // réponse écrite par le chargeur. Son acquittement ne prouve pas l'isolation.
-#[cfg(all(target_arch = "x86_64", any(feature = "live-logs-6c", feature = "input-6d-xhci", feature = "live-admission-a8", feature = "retrait-efi-ram", feature = "dynabook-remise")))]
+#[cfg(all(target_arch = "x86_64", any(feature = "live-logs-6c", feature = "input-6d-xhci", feature = "live-admission-a8", feature = "retrait-efi-ram", feature = "dynabook-remise", feature = "garde-dma-pmr")))]
 #[used]
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".limine_requests")]
@@ -379,10 +379,27 @@ pub(crate) fn origine_usb() -> Result<crate::admission_a8::usb::Origine, &'stati
     Origine::lire(&copie)
 }
 
-#[cfg(all(target_arch = "x86_64", any(feature = "retrait-efi-ram", feature = "dynabook-remise")))]
+#[cfg(all(target_arch = "x86_64", any(feature = "retrait-efi-ram", feature = "dynabook-remise", feature = "garde-dma-pmr")))]
 pub(crate) fn maintien_demande() -> bool {
     // Réponse Limine lue par le BSP avant restitution des pages du chargeur.
     unsafe { core::ptr::read_volatile(&raw const NOVA6C_KEEP_IOMMU[5]) != 0 }
+}
+
+/// Compte rendu du chargeur qui a armé les PMR avant ExitBootServices. Sans
+/// réponse, le chargeur ignore la garde et rien ne prouve la protection.
+#[cfg(all(target_arch = "x86_64", feature = "garde-dma-pmr"))]
+pub(crate) fn remise_garde(rapport: &mut [u8]) -> bool {
+    #[used]
+    #[unsafe(link_section = ".limine_requests")]
+    static mut REQUETE: [u64; 6] = [
+        0xc7b1dd30df4c8b88, 0x0a82e883a194f07b,
+        0x7d1f0c5a9be34e62, 0xd3a86b1475f2c09e, 0, 0,
+    ];
+    let Ok(info) = memory() else { return false };
+    // Sûreté : requête statique du noyau, écrite par Limine avant le saut.
+    let va = unsafe { core::ptr::read_volatile((&raw const REQUETE).cast::<u64>().add(5)) };
+    va.checked_sub(info.offset)
+        .is_some_and(|pa| pa != 0 && crate::memory::firmware::copier_remise(pa, rapport))
 }
 
 // Le PE ne cède jamais la main. Aucun format de preuve positive n'existe

@@ -97,7 +97,7 @@ pub(super) fn acquitter_orpheline() -> bool {
 
 /// Publie la fenêtre puis solde ce qui est arrivé avant elle. Appelée sur le
 /// BSP hors de tout gestionnaire : rien d'encore en service n'a de titulaire.
-fn publier() {
+pub(super) fn publier() {
     let _garde = crate::hal::interrupts::Guard::new();
     let mut soldees = 0;
     while en_service() {
@@ -256,7 +256,7 @@ pub fn stop_budget() -> u64 {
     (TIMEOUT_CYCLES.load(Ordering::Acquire) / 5).max(1)
 }
 
-#[cfg(feature="vtd-natif-q35")]
+#[cfg(any(feature="vtd-natif-q35", feature="admission-i219"))]
 pub(crate) fn mode_irq_ethernet() -> Option<bool> {
     if crate::smp::index()!=0 || core::arch::x86_64::__cpuid(1).edx&(1<<9)==0 {return None;}
     let base=read_msr(0x1b);
@@ -279,7 +279,7 @@ pub(crate) fn mode_irq_ethernet() -> Option<bool> {
 pub(crate) fn vecteur_vide() -> bool {
     vecteur_local_vide(crate::hardware::physical_dma::VECTEUR_ETHERNET)
 }
-#[cfg(feature="vtd-natif-q35")]
+#[cfg(any(feature="vtd-natif-q35", feature="admission-i219"))]
 pub(crate) fn vecteur_local_vide(v:u8) -> bool {
     let v=u32::from(v);
     let o=(v as usize/32)*16;
@@ -295,3 +295,17 @@ pub(super) extern "C" fn ethernet() {
 
 #[cfg(feature="vtd-natif-q35")]
 pub(crate) fn eoi_stockage_natif() { write(0xb0,0); }
+
+/// Vecteurs en attente : `None` si l'un d'eux porte un numéro d'exception.
+#[cfg(feature = "admission-i219")]
+pub(super) fn en_attente() -> Option<bool> {
+    (read(0x200) == 0).then(|| (1..8).any(|i| read(0x200 + i * 16) != 0))
+}
+
+/// Vecteur de l'I219, routé pour cette seule fonction par la garde.
+#[cfg(feature = "admission-i219")]
+pub(super) extern "C" fn carte() {
+    let v = usize::from(crate::hardware::i219::VECTEUR);
+    crate::hardware::i219::signaler(read(0x100 + v / 32 * 16) & 1 << (v % 32) != 0);
+    write(0xb0, 0);
+}

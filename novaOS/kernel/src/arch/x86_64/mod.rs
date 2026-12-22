@@ -3,8 +3,12 @@ pub(crate) mod context;
 mod interrupts;
 pub(crate) mod keyboard;
 mod lapic;
+#[cfg(any(feature="vtd-natif-q35", feature="admission-i219"))]
+pub(crate) use lapic::{mode_irq_ethernet, vecteur_local_vide};
+#[cfg(feature = "admission-i219")]
+pub(crate) use interrupts::solder_interruptions;
 #[cfg(feature="vtd-natif-q35")]
-pub(crate) use lapic::{mode_irq_ethernet, vecteur_vide, vecteur_local_vide};
+pub(crate) use lapic::vecteur_vide;
 #[cfg(any(feature = "live-logs-6c-qemu", feature = "live-admission-a8"))]
 pub(crate) use lapic::releve_journal;
 #[cfg(feature = "live-apic-6b1")]

@@ -251,6 +251,30 @@ pub(crate) fn origine_inventaire(args: core::fmt::Arguments<'_>) {
     }
 }
 
+/// Message d'arrêt lisible sur une photo : quatre lignes de 31 caractères.
+#[cfg(feature = "garde-dma-pmr")]
+pub(crate) fn cause_arret(args: core::fmt::Arguments<'_>) {
+    struct Texte([u8; 124], usize);
+    impl core::fmt::Write for Texte {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            for c in s.chars().take(self.0.len() - self.1) {
+                self.0[self.1] = match c { 'é' | 'è' => b'e', 'à' => b'a', c if c.is_ascii() => c as u8, _ => b'?' };
+                self.1 += 1;
+            }
+            Ok(())
+        }
+    }
+    let mut t = Texte([0; 124], 0);
+    let _ = core::fmt::write(&mut t, args);
+    surface(|slot| {
+        if let Some(s) = slot {
+            for (i, l) in t.0[..t.1].chunks(31).enumerate() {
+                ligne(s, 22 + i, l);
+            }
+        }
+    });
+}
+
 pub fn panique() {
     let etat = NOVA6A_JOURNAL.load(Ordering::Acquire);
     if etat >> 16 == 0 {

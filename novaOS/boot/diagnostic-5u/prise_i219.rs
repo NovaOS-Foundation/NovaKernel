@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: MIT
+//! Prise et restitution de l'I219 sans aucune trame (lot L5).
+//!
+//! Écritures possibles, et aucune autre : SWFLAG, une lecture PHY par MDIC, le
+//! masque d'interruptions, une cause d'interruption logicielle et le seul bit
+//! d'arrêt des accès maîtres de CTRL. Le firmware laisse la carte capable
+//! d'accès maîtres : ils sont arrêtés et leur vidange est prouvée avant tout
+//! usage, puis CTRL est remis tel quel. Réception, émission, interruptions ou
+//! gestion à distance actives restent un refus.
+pub const CTRL: usize = 0x0000;
+pub const STATUS: usize = 0x0008;
+pub const MDIC: usize = 0x0020;
+pub const ICR: usize = 0x00c0;
+pub const ICS: usize = 0x00c8;
+pub const IMS: usize = 0x00d0;
+pub const IMC: usize = 0x00d8;
+pub const RCTL: usize = 0x0100;
+pub const TCTL: usize = 0x0400;
+pub const EXTCNF: usize = 0x0f00;
+pub const MANC: usize = 0x5820;
+pub const FWSM: usize = 0x5b54;
+pub const DEBUG: usize = 0x5f04;
+const SWFLAG: u32 = 1 << 5;
+/// CTRL : la carte n'émet plus aucune requête maître, messages compris.
+const ARRET_MAITRE: u32 = 1 << 2;
+/// STATUS : requêtes maîtres permises ou encore en cours.
+const MAITRE: u32 = 1 << 19;
+/// CTRL : réinitialisations de la carte et du PHY.
+const REINIT: u32 = 1 << 26 | 1 << 31;
+/// Changement de lien : cause sans descripteur ni DMA.
+pub const CAUSE: u32 = 1 << 2;
+const PHY: u32 = 2;
+/// Famille de PHY des I217 à I219, révision exclue.
+const PHY_ID: u32 = 0x0154_00a0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Faute {
+    /// Titre, projection, garde ou configuration PCI.
+    Acces,
+    /// Lecture à tous les bits : fonction disparue.
+    Absente,
+    /// Gestion à distance active ou suspecte.
+    Gestion,
+    /// Émission, réception, interruption ou vidange en cours.
+    Agitee,
+    /// Verrou tenu par le micrologiciel, refusé ou perdu.
+    Verrou,
+    Phy,
+    /// Aucune interruption, ou plus d'une.
+    Interruption,
+}
+
+pub trait Carte {
+    fn lire(&mut self, o: usize) -> Result<u32, Faute>;
+    fn ecrire(&mut self, o: usize, v: u32) -> Result<(), Faute>;
+    /// Rappelle `pret` jusqu'à vrai (`Ok(true)`) ou la borne de temps.
+    fn attendre(&mut self, pret: impl FnMut(&mut Self) -> Result<bool, Faute>) -> Result<bool, Faute>;
+    /// Route et MSI ouverts, bus mastering permis pour les seuls messages.
+    fn ouvrir_irq(&mut self) -> Result<(), Faute>;
+    /// Bus mastering, MSI et route fermés. Toujours tenté.
+    fn fermer_irq(&mut self) -> Result<(), Faute>;
+    /// Interruptions reçues depuis l'ouverture.
+    fn recues(&mut self) -> u32;
+}
+
+/// Résultat final. `Perdue` interdit tout nouvel usage jusqu'au redémarrage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Issue {
+    Rendue { phy: u32 },
+    /// Refusée ou en défaut, mais rendue dans son état d'origine.
+    Refusee(Faute),
+    /// La restitution n'a pas pu être prouvée.
+    Perdue(Faute, Faute),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Repos {
+    ctrl: u32,
+    ext: u32,
+    gestion: (u32, u32),
+}
+
+fn mot(c: &mut impl Carte, o: usize) -> Result<u32, Faute> {
+    match c.lire(o)? {
+        u32::MAX => Err(Faute::Absente),
+        v => Ok(v),
+    }
+}
+
+/// Registres de décision, lus sans aucun effet de bord.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Etat {
+    pub ctrl: u32,
+    pub status: u32,
+    pub rctl: u32,
+    pub tctl: u32,
+    pub ims: u32,
+    pub ext: u32,
+    pub fwsm: u32,
+    pub manc: u32,
+    pub debug: u32,
+}
+impl Etat {
+    pub fn lire(c: &mut impl Carte) -> Result<Self, Faute> {
+        Ok(Self {
+            fwsm: mot(c, FWSM)?, manc: mot(c, MANC)?, ims: mot(c, IMS)?, rctl: mot(c, RCTL)?,
+            tctl: mot(c, TCTL)?, status: mot(c, STATUS)?, debug: mot(c, DEBUG)?, ctrl: mot(c, CTRL)?,
+            ext: mot(c, EXTCNF)?,
+        })
+    }
+    /// Mêmes critères que le port existant de la pile réseau. Les accès
+    /// maîtres sont jugés à part : la prise sait les arrêter.
+    pub fn juger(&self) -> Result<(), Faute> {
+        if self.fwsm & 0x0100_838e != 0 || self.manc & 0x0036_2003 != 0 {
+            return Err(Faute::Gestion);
+        }
+        if self.ims != 0 || (self.rctl | self.tctl) & 2 != 0 || self.debug & 0x1000 == 0 || self.ctrl & REINIT != 0 {
+            return Err(Faute::Agitee);
+        }
+        Ok(())
+    }
+    pub fn maitre(&self) -> bool {
+        self.status & MAITRE != 0
+    }
+}
+
+fn repos(c: &mut impl Carte) -> Result<(Repos, bool), Faute> {
+    let e = Etat::lire(c)?;
+    e.juger()?;
+    Ok((Repos { ctrl: e.ctrl, ext: e.ext, gestion: (e.fwsm, e.manc) }, e.maitre()))
+}
+
+/// Arrête les requêtes maîtres et attend la fin de celles déjà parties. CTRL
+/// est relu avant et après : aucun autre bit ne change.
+fn vidanger(c: &mut impl Carte, avant: Repos) -> Result<(), Faute> {
+    let ctrl = mot(c, CTRL)?;
+    if (ctrl ^ avant.ctrl) & !ARRET_MAITRE != 0 {
+        return Err(Faute::Agitee);
+    }
+    if ctrl & ARRET_MAITRE == 0 {
+        c.ecrire(CTRL, avant.ctrl | ARRET_MAITRE)?;
+    }
+    if mot(c, CTRL)? != avant.ctrl | ARRET_MAITRE || !c.attendre(|c| Ok(mot(c, STATUS)? & MAITRE == 0))? {
+        return Err(Faute::Agitee);
+    }
+    Ok(())
+}
+
+fn tenue(c: &mut impl Carte, avant: Repos) -> Result<(), Faute> {
+    match repos(c)? {
+        (_, true) => Err(Faute::Agitee),
+        (r, false) if r == (Repos { ext: avant.ext | SWFLAG, ctrl: avant.ctrl | ARRET_MAITRE, ..avant }) => Ok(()),
+        _ => Err(Faute::Verrou),
+    }
+}
+
+fn phy(c: &mut impl Carte, avant: Repos, registre: u32) -> Result<u32, Faute> {
+    tenue(c, avant)?;
+    if mot(c, MDIC)? & 1 << 29 != 0 {
+        return Err(Faute::Phy);
+    }
+    let commande = 2 << 26 | PHY << 21 | registre << 16;
+    c.ecrire(MDIC, commande)?;
+    let mut lu = 0;
+    if !c.attendre(|c| {
+        lu = mot(c, MDIC)?;
+        Ok(lu & 1 << 28 != 0)
+    })? || lu & 1 << 30 != 0 || lu & 0x03ff_0000 != commande & 0x03ff_0000 {
+        return Err(Faute::Phy);
+    }
+    tenue(c, avant)?;
+    Ok(lu & 0xffff)
+}
+
+fn usage(c: &mut impl Carte, avant: Repos) -> Result<u32, Faute> {
+    if !c.attendre(|c| Ok(mot(c, EXTCNF)? & SWFLAG != 0))? {
+        return Err(Faute::Verrou);
+    }
+    vidanger(c, avant)?;
+    let id = phy(c, avant, 2)? << 16 | phy(c, avant, 3)?;
+    if id & !15 != PHY_ID {
+        return Err(Faute::Phy);
+    }
+    // Le message d'interruption est une requête maître. Réception et émission
+    // sont arrêtées et la garde n'accorde aucune mémoire : lui seul peut sortir.
+    c.ouvrir_irq()?;
+    let ouvert = avant.ctrl & !ARRET_MAITRE;
+    c.ecrire(CTRL, ouvert)?;
+    if mot(c, CTRL)? != ouvert {
+        return Err(Faute::Agitee);
+    }
+    // Causes anciennes effacées par lecture, sous masque complet.
+    mot(c, ICR)?;
+    c.ecrire(IMS, CAUSE)?;
+    if mot(c, IMS)? != CAUSE || c.recues() != 0 {
+        return Err(Faute::Interruption);
+    }
+    c.ecrire(ICS, CAUSE)?;
+    if !c.attendre(|c| Ok(c.recues() != 0))? {
+        return Err(Faute::Interruption);
+    }
+    c.ecrire(IMC, u32::MAX)?;
+    mot(c, ICR)?;
+    vidanger(c, avant)?;
+    c.fermer_irq()?;
+    if c.recues() != 1 {
+        return Err(Faute::Interruption);
+    }
+    tenue(c, avant)?;
+    Ok(id)
+}
+
+/// Toutes les étapes sont tentées, même après une faute : la première est
+/// rapportée. Le masque et la fermeture PCI précèdent le verrou.
+fn rendre(c: &mut impl Carte, avant: Repos) -> Result<(), Faute> {
+    let masque = c.ecrire(IMC, u32::MAX);
+    // Vidange avant la coupure PCI, si la prise a commencé.
+    let vide = match mot(c, EXTCNF) {
+        Ok(e) if e & SWFLAG != 0 => vidanger(c, avant),
+        r => r.map(|_| ()),
+    };
+    let pci = c.fermer_irq();
+    let verrou = (|| {
+        let ext = mot(c, EXTCNF)?;
+        if ext | SWFLAG != avant.ext | SWFLAG {
+            return Err(Faute::Verrou);
+        }
+        let ctrl = mot(c, CTRL)?;
+        if (ctrl ^ avant.ctrl) & !ARRET_MAITRE != 0 {
+            return Err(Faute::Verrou);
+        }
+        // Le bus mastering PCI est déjà coupé : rien ne repart.
+        if ctrl != avant.ctrl {
+            c.ecrire(CTRL, avant.ctrl)?;
+        }
+        if ext & SWFLAG != 0 {
+            c.ecrire(EXTCNF, avant.ext)?;
+        }
+        mot(c, ICR)?;
+        for _ in 0..2 {
+            if repos(c)?.0 != avant {
+                return Err(Faute::Verrou);
+            }
+        }
+        Ok(())
+    })();
+    masque.and(vide).and(pci).and(verrou)
+}
+
+pub fn cycle(c: &mut impl Carte) -> Issue {
+    let avant = match (repos(c), repos(c)) {
+        (Ok((a, _)), Ok((b, _))) if a == b && a.ext & SWFLAG == 0 => a,
+        (Err(f), _) | (_, Err(f)) => return Issue::Refusee(f),
+        _ => return Issue::Refusee(Faute::Verrou),
+    };
+    let r = c.ecrire(EXTCNF, avant.ext | SWFLAG).and_then(|()| usage(c, avant));
+    match (r, rendre(c, avant)) {
+        (Ok(phy), Ok(())) => Issue::Rendue { phy },
+        (Err(f), Ok(())) => Issue::Refusee(f),
+        (Ok(_), Err(r)) => Issue::Perdue(r, r),
+        (Err(f), Err(r)) => Issue::Perdue(f, r),
+    }
+}
+
+#[cfg(test)]
+#[path = "tests_prise_i219.rs"]
+mod tests;

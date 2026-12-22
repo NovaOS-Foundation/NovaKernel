@@ -161,6 +161,9 @@ pub extern "C" fn nova_start() -> ! {
     #[cfg(all(target_arch = "x86_64", feature = "live-logs-6c"))]
     live_logs::event(live_logs::PAGES_LIBRES, [memory.free_pages(), 0, 0, 0]);
     heap::install(memory);
+    // Avant l'ordonnanceur : aucune interruption n'a encore été servie.
+    #[cfg(all(target_arch = "x86_64", feature = "garde-dma-pmr"))]
+    hardware::garde_dma::demarrer();
     // v0.25.1 : DMA hérité du firmware coupé avant AP, processus et réemploi.
     #[cfg(dma_ferme)]
     hardware::dma_ferme::fermer();
@@ -194,6 +197,8 @@ fn main_thread() {
     live_video::jalon(live_video::ORDONNANCEUR);
     smp_stage!(Bsp);
     boot_id::init();
+    #[cfg(all(target_arch = "x86_64", feature = "admission-i219"))]
+    hardware::i219::demarrer();
     #[cfg(feature = "ethernet-oem-amont-ram")]
     let passage = amont::initialiser(boot::scenario()).expect("entrée de laboratoire amont");
     // Le diagnostic capture les tables tant que le chargeur les possède, sur le BSP seul.
@@ -616,6 +621,8 @@ fn panic(info: &PanicInfo<'_>) -> ! {
         let fichier = lieu.file().rsplit('/').next().unwrap_or("?");
         live_video::origine_inventaire(format_args!("{fichier}:{}", lieu.line()));
     }
+    #[cfg(all(target_arch = "x86_64", feature = "live-video-6a", feature = "garde-dma-pmr"))]
+    live_video::cause_arret(format_args!("{}", info.message()));
     #[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
     live_video::panique();
     smp::shutdown("panique", format_args!("Panique du noyau : {info}"))

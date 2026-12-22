@@ -306,6 +306,10 @@ pub(super) fn install() {
     {table.0[crate::hardware::block::shared::HID_VECTOR as usize]=Gate::new(shared_hid_entry as *const () as usize, cs);}
     #[cfg(feature="vtd-natif-q35")]
     { table.0[crate::hardware::physical_dma::VECTEUR_ETHERNET as usize]=Gate::new(ethernet_native_entry as *const () as usize,cs); }
+    #[cfg(feature = "admission-i219")]
+    {
+        table.0[usize::from(crate::hardware::i219::VECTEUR)] = Gate::new(carte_entry as *const () as usize, cs);
+    }
     #[cfg(feature = "suite-pcie")]
     { table.0[227] = Gate::new(relais_entry as *const () as usize, cs); }
     table.0[0x51] = Gate::new(disk_entry as *const () as usize, cs);
@@ -631,6 +635,58 @@ irq_entry!(local_tick_entry, super::lapic::tick);
 irq_entry!(local_ipi_entry, super::lapic::ipi);
 
 irq_entry!(wake_entry, super::lapic::wake);
+#[cfg(feature = "admission-i219")]
+irq_entry!(carte_entry, super::lapic::carte);
+
+#[cfg(feature = "admission-i219")]
+static JETEES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[cfg(feature = "admission-i219")]
+extern "C" fn jeter() {
+    JETEES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    super::lapic::acquitter_orpheline();
+}
+#[cfg(feature = "admission-i219")]
+irq_entry!(jeter_entry, jeter);
+
+/// Sert une seule fois, avant l'ordonnanceur : tout message reçu avant la
+/// fermeture passe par une table provisoire qui le jette. Les portes du noyau
+/// n'en voient aucun. Un vecteur d'exception forgé est un refus.
+#[cfg(feature = "admission-i219")]
+pub(crate) fn solder_interruptions() -> Option<u32> {
+    let _garde = hal::interrupts::Guard::new();
+    super::lapic::publier();
+    super::lapic::en_attente()?;
+    // Sûreté : lecture de la table installée et scellée, sans écrivain.
+    let mut table = alloc::boxed::Box::new(unsafe { (&raw const IDT).read() });
+    let cs = table.0[0x51].cs;
+    for porte in &mut table.0[32..] {
+        *porte = Gate::new(jeter_entry as *const () as usize, cs);
+    }
+    let charger = |adresse: usize| {
+        let d = Descriptor { limit: (size_of::<Idt>() - 1) as u16, address: adresse };
+        // Sûreté : table complète, vivante jusqu'au rechargement de l'originale.
+        unsafe { asm!("lidt [{}]", in(reg) &d, options(readonly, nostack, preserves_flags)) }
+    };
+    use Port::{PicMask, SlaveMask};
+    let masques = (PicMask.read(), SlaveMask.read());
+    PicMask.write(0xff);
+    SlaveMask.write(0xff);
+    charger(&raw const *table as usize);
+    let mut calme = false;
+    for _ in 0..1000 {
+        // Sûreté : seules les portes provisoires peuvent être prises, pile valide.
+        unsafe { asm!("sti", "nop", "nop", "cli") }
+        match super::lapic::en_attente() {
+            Some(true) => {}
+            Some(false) => { calme = true; break }
+            None => break,
+        }
+    }
+    charger((&raw const IDT) as usize);
+    PicMask.write(masques.0);
+    SlaveMask.write(masques.1);
+    calme.then(|| JETEES.load(core::sync::atomic::Ordering::Relaxed))
+}
 
 #[cfg(feature="vtd-natif-q35")]
 irq_entry!(ethernet_native_entry, super::lapic::ethernet);

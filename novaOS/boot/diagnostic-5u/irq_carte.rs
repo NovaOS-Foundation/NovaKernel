@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: MIT
+//! Interruptions remappées en refus par défaut (lot L4, admission I219).
+//!
+//! Après le relais de `garde_pmr`, chaque unité reçoit une table de 256
+//! entrées absentes. Toute interruption par message est alors rejetée, format
+//! historique compris (CFI nul). Une seule route peut être ouverte ensuite,
+//! pour une seule fonction, avec vérification de l'émetteur par le matériel.
+use super::garde_pmr::{Cadres, Etape, GCMD, GSTS, RTADDR, Refus, Registres, FSTS, IQH, IQT, ECAP};
+
+pub const IQA: usize = 0x90;
+pub const IRTA: usize = 0xb8;
+const TE: u32 = 1 << 31;
+const RTP: u32 = 1 << 30;
+const QIE: u32 = 1 << 26;
+const IRE: u32 = 1 << 25;
+const IRTP: u32 = 1 << 24;
+const CFI: u32 = 1 << 23;
+const PERSISTANTS: u32 = 0x96ff_ffff;
+/// Erreur de file, de délai ou de descripteur.
+const ERREURS: u32 = 0x70;
+/// L'entrée 0 reste absente : un message nul ne désigne rien.
+const ENTREE: usize = 1;
+
+/// Écritures poussées jusqu'à la mémoire : les unités ne sondent pas toutes
+/// les caches du processeur.
+pub trait Memoire: Cadres {
+    fn vider(&self);
+}
+
+/// Structures d'une unité, référencées par le matériel jusqu'à l'arrêt.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Unite {
+    racine: u64,
+    table: u64,
+    file: u64,
+    etat: u64,
+    queue: usize,
+    sequence: u32,
+    x2: bool,
+}
+
+/// Route ouverte. Ni copiable ni clonable : sa fermeture la consomme.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Route {
+    unite: usize,
+}
+
+/// Message à écrire dans la capacité MSI de la fonction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Message {
+    pub adresse: u32,
+    pub donnee: u16,
+}
+
+pub fn capacite(ecap: u64, x2: bool) -> bool {
+    ecap != u64::MAX && ecap & 0b1010 == 0b1010 && (!x2 || ecap & 16 != 0)
+}
+
+fn commander(r: &mut impl Registres, u: usize, pose: u32) -> Result<(), Refus> {
+    let g = r.lire32(u, GSTS) & PERSISTANTS & !CFI;
+    r.ecrire32(u, GCMD, g | pose);
+    if !r.attendre(|r| r.lire32(u, GSTS) & pose == pose) {
+        return Err(Refus::Delai);
+    }
+    Ok(())
+}
+
+/// Vidage global du cache d'interruptions, confirmé par une écriture d'état.
+fn invalider(r: &mut impl Registres, m: &mut impl Memoire, u: usize, x: &mut Unite) -> Result<(), Refus> {
+    x.sequence = x.sequence.checked_add(1).ok_or(Refus::Delai)?;
+    m.ecrire(x.file, x.queue * 2, 4);
+    m.ecrire(x.file, x.queue * 2 + 1, 0);
+    let suite = (x.queue + 1) % 256;
+    // Attente : écriture d'état et barrière sur les descripteurs précédents.
+    m.ecrire(x.file, suite * 2, u64::from(x.sequence) << 32 | 1 << 6 | 1 << 5 | 5);
+    m.ecrire(x.file, suite * 2 + 1, x.etat);
+    m.vider();
+    x.queue = (suite + 1) % 256;
+    r.ecrire64(u, IQT, (x.queue << 4) as u64);
+    let (etat, voulu) = (x.etat, x.sequence);
+    if !r.attendre(|r| r.lire32(u, FSTS) & ERREURS != 0 || m.lire(etat, 0) as u32 == voulu)
+        || r.lire32(u, FSTS) & ERREURS != 0
+        || m.lire(etat, 0) as u32 != voulu
+    {
+        return Err(Refus::Delai);
+    }
+    Ok(())
+}
+
+/// Traduction et remappage tous deux tenus par NovaOS, sans format historique.
+pub fn en_vigueur(r: &mut impl Registres, u: usize, x: &Unite) -> bool {
+    const TOUT: u32 = TE | RTP | QIE | IRE | IRTP;
+    r.lire32(u, GSTS) & (TOUT | CFI) == TOUT
+        && r.lire64(u, RTADDR) == x.racine
+        && r.lire64(u, IQA) == x.file
+        && r.lire64(u, IRTA) == x.irta()
+        && r.lire32(u, FSTS) & ERREURS == 0
+}
+
+impl Unite {
+    fn irta(&self) -> u64 {
+        // 2^(7+1) entrées ; identifiants de 32 bits en x2APIC.
+        self.table | u64::from(self.x2) << 11 | 7
+    }
+}
+
+/// Ferme les interruptions par message sur toutes les unités. La traduction
+/// DMA en place n'est jamais interrompue. Aucune écriture si une unité n'a pas
+/// la capacité.
+pub fn fermer(
+    r: &mut impl Registres,
+    m: &mut impl Memoire,
+    racines: &[u64],
+    x2: bool,
+    mut garder: impl FnMut(Unite),
+) -> Result<(), Etape> {
+    let ici = |unite| move |refus| Etape { unite, refus };
+    for (u, &racine) in racines.iter().enumerate() {
+        if !capacite(r.lire64(u, ECAP), x2) {
+            return Err(ici(u)(Refus::Capacite));
+        }
+        if !super::garde_pmr::en_vigueur(r, u, racine) || r.lire32(u, FSTS) & ERREURS != 0 {
+            return Err(ici(u)(Refus::Protection));
+        }
+    }
+    for (u, &racine) in racines.iter().enumerate() {
+        let mut cadre = || m.nouveau().ok_or(ici(u)(Refus::Memoire));
+        let (table, file, etat) = (cadre()?, cadre()?, cadre()?);
+        let mut x = Unite { racine, table, file, etat, queue: 0, sequence: 0, x2 };
+        m.vider();
+        let suite = (|| {
+            r.ecrire64(u, IQT, 0);
+            r.ecrire64(u, IQA, file);
+            commander(r, u, QIE)?;
+            // La file est vide : rien n'est lu avant la première écriture de IQT.
+            if r.lire64(u, IQA) != file || r.lire64(u, IQH) != 0 {
+                return Err(Refus::Relecture);
+            }
+            r.ecrire64(u, IRTA, x.irta());
+            if r.lire64(u, IRTA) != x.irta() {
+                return Err(Refus::Relecture);
+            }
+            commander(r, u, IRTP)?;
+            invalider(r, m, u, &mut x)?;
+            commander(r, u, IRE)?;
+            if en_vigueur(r, u, &x) { Ok(()) } else { Err(Refus::Relecture) }
+        })();
+        suite.map_err(ici(u))?;
+        garder(x);
+    }
+    Ok(())
+}
+
+/// Ouvre l'unique route : messages de `rid` seulement, vers un vecteur fixe
+/// d'un seul processeur, sur front.
+pub fn ouvrir(
+    r: &mut impl Registres,
+    m: &mut impl Memoire,
+    u: usize,
+    x: &mut Unite,
+    rid: u16,
+    vecteur: u8,
+    processeur: u32,
+) -> Result<(Route, Message), Refus> {
+    if vecteur < 0x30 || vecteur == 0xff || (!x.x2 && processeur > 0xfe) {
+        return Err(Refus::Table);
+    }
+    if !en_vigueur(r, u, x) {
+        return Err(Refus::Protection);
+    }
+    if (0..512).any(|i| m.lire(x.table, i) != 0) {
+        return Err(Refus::Reservation);
+    }
+    let destination = if x.x2 { processeur } else { processeur << 8 };
+    let bas = u64::from(destination) << 32 | u64::from(vecteur) << 16 | 1;
+    // SVT=1, SQ=0 : les seize bits de l'émetteur sont comparés.
+    let haut = 1 << 18 | u64::from(rid);
+    m.ecrire(x.table, ENTREE * 2 + 1, haut);
+    m.vider();
+    m.ecrire(x.table, ENTREE * 2, bas);
+    m.vider();
+    let route = Route { unite: u };
+    if (m.lire(x.table, ENTREE * 2), m.lire(x.table, ENTREE * 2 + 1)) != (bas, haut) {
+        fermer_route(r, m, x, route)?;
+        return Err(Refus::Relecture);
+    }
+    if let Err(e) = invalider(r, m, u, x) {
+        m.ecrire(x.table, ENTREE * 2, 0);
+        m.vider();
+        return Err(e);
+    }
+    Ok((route, Message { adresse: 0xfee0_0000 | (ENTREE as u32) << 5 | 1 << 4, donnee: 0 }))
+}
+
+/// Entrée retirée puis cache vidé : plus aucun message n'est livrable.
+pub fn fermer_route(
+    r: &mut impl Registres,
+    m: &mut impl Memoire,
+    x: &mut Unite,
+    route: Route,
+) -> Result<(), Refus> {
+    m.ecrire(x.table, ENTREE * 2, 0);
+    m.vider();
+    m.ecrire(x.table, ENTREE * 2 + 1, 0);
+    m.vider();
+    invalider(r, m, route.unite, x)?;
+    if en_vigueur(r, route.unite, x) { Ok(()) } else { Err(Refus::Protection) }
+}
+
+#[cfg(test)]
+#[path = "tests_irq_carte.rs"]
+mod tests;

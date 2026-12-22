@@ -1,0 +1,400 @@
+//! Relais de la protection DMA au démarrage (lot L2, admission I219).
+//!
+//! Le chargeur a armé les régions protégées (PMR) de toutes les unités VT-d
+//! juste avant ExitBootServices. Le BSP installe ici une racine NovaOS vide
+//! par unité, puis rend les PMR. Seul l'affichage reçoit sa plage réservée.
+//! Appelé une fois, avant le lancement des autres processeurs et avant la
+//! restitution des pages du chargeur.
+extern crate alloc;
+use super::{
+    acpi,
+    block::io::{Frame, Region, barrier, wait},
+    pci_ports,
+};
+use crate::{boot, hal::log, memory};
+use alloc::vec::Vec;
+use core::{cell::UnsafeCell, sync::atomic::{AtomicBool, Ordering}};
+#[cfg(feature = "admission-i219")]
+use novaos_vtd_multi::irq_carte::{self, Memoire};
+use novaos_vtd_multi::garde_pmr::{
+    self as regles, Attendu, Cadres, Etape, Plage, Refus, Registres, UNITES_MAX,
+};
+
+/// Emplacements réservés de la fenêtre E/S du noyau (un par unité).
+const SLOT: usize = 3072;
+const TAILLE_UNITE: usize = 136;
+const ENTETE: usize = 64;
+const RAPPORT: usize = ENTETE + UNITES_MAX * TAILLE_UNITE;
+
+struct Installee {
+    #[cfg(feature = "admission-i219")]
+    base: u64,
+    #[cfg(feature = "admission-i219")]
+    irq: Option<irq_carte::Unite>,
+    regs: Region,
+    racine: u64,
+}
+/// Donnée du BSP, utilisable avant l'ordonnanceur. Un accès concurrent ou
+/// récursif arrête le noyau au lieu d'attendre.
+pub(super) struct Reserve<T>(AtomicBool, UnsafeCell<T>);
+// Sûreté : `avec` impose un accès exclusif, interruptions masquées.
+unsafe impl<T: Send> Sync for Reserve<T> {}
+impl<T> Reserve<T> {
+    pub(super) const fn new(v: T) -> Self {
+        Self(AtomicBool::new(false), UnsafeCell::new(v))
+    }
+    pub(super) fn avec<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        let _irq = crate::hal::interrupts::Guard::new();
+        assert!(!self.0.swap(true, Ordering::Acquire), "garde DMA déjà en cours d'usage");
+        // Sûreté : exclusivité vérifiée ci-dessus, référence limitée à l'appel.
+        let r = f(unsafe { &mut *self.1.get() });
+        self.0.store(false, Ordering::Release);
+        r
+    }
+}
+static INSTALLEES: Reserve<Vec<Installee>> = Reserve::new(Vec::new());
+
+struct Unites<'a>(&'a [Region]);
+impl Registres for Unites<'_> {
+    fn lire32(&mut self, u: usize, o: usize) -> u32 {
+        self.0[u].r32(o)
+    }
+    fn lire64(&mut self, u: usize, o: usize) -> u64 {
+        self.0[u].r64(o)
+    }
+    fn ecrire32(&mut self, u: usize, o: usize, v: u32) {
+        barrier();
+        self.0[u].w32(o, v);
+    }
+    fn ecrire64(&mut self, u: usize, o: usize, v: u64) {
+        barrier();
+        self.0[u].w64(o, v);
+    }
+    fn attendre(&mut self, mut pret: impl FnMut(&mut Self) -> bool) -> bool {
+        wait(|| pret(self)).is_ok()
+    }
+}
+
+/// Cadres DMA épinglés pour toujours : ils portent la racine active.
+struct Tables(Vec<Frame>);
+impl Tables {
+    fn cadre(&self, pa: u64) -> Frame {
+        *self.0.iter().find(|f| f.pa == pa).expect("table étrangère")
+    }
+    /// Les unités du Dynabook ne sondent pas les caches (ECAP.C nul).
+    fn vider(&self) {
+        for f in &self.0 {
+            for o in (0..4096).step_by(64) {
+                // Sûreté : ligne d'un cadre privé, projeté pour toujours.
+                unsafe { core::arch::x86_64::_mm_clflush((f.mem.base() + o) as *const u8) }
+            }
+        }
+        // Sûreté : ordonne les vidages avant la première commande VT-d.
+        unsafe { core::arch::x86_64::_mm_mfence() }
+    }
+}
+impl Cadres for Tables {
+    fn nouveau(&mut self) -> Option<u64> {
+        self.0.try_reserve(1).ok()?;
+        let f = Frame::allocate().ok()?;
+        for o in (0..4096).step_by(8) {
+            f.mem.w64(o, 0);
+        }
+        self.0.push(f);
+        Some(f.pa)
+    }
+    fn lire(&self, cadre: u64, mot: usize) -> u64 {
+        self.cadre(cadre).mem.r64(mot * 8)
+    }
+    fn ecrire(&mut self, cadre: u64, mot: usize, v: u64) {
+        self.cadre(cadre).mem.w64(mot * 8, v)
+    }
+}
+
+fn dmar() -> Result<regles::Table, Refus> {
+    let rsdp = boot::rsdp_physical().ok_or(Refus::Table)?;
+    let mut table = Err(Refus::Table);
+    acpi::discover_with(rsdp, memory::firmware::copy_acpi, |signature, octets| {
+        if &signature == b"DMAR" {
+            table = regles::lire_dmar(octets);
+        }
+        Ok(())
+    })
+    .map_err(|_| Refus::Table)?;
+    table
+}
+
+/// Toute mémoire que le noyau ou le firmware d'exécution utilise.
+fn memoire_vive() -> Result<Vec<Plage>, Refus> {
+    use limine::memory_map::EntryType;
+    let mut v: Vec<Plage> = Vec::new();
+    for e in boot::memory().map_err(|_| Refus::Table)?.entries {
+        if e.length == 0
+            || matches!(
+                e.entry_type,
+                EntryType::RESERVED | EntryType::BAD_MEMORY | EntryType::FRAMEBUFFER
+            )
+        {
+            continue;
+        }
+        v.try_reserve(1).map_err(|_| Refus::Memoire)?;
+        v.push(Plage {
+            debut: e.base,
+            fin: e.base.checked_add(e.length).ok_or(Refus::Table)?,
+        });
+    }
+    Ok(v)
+}
+
+fn preparer(rapport: &[u8; RAPPORT]) -> Result<(Vec<Region>, Vec<Attendu>, Vec<Plage>, Tables), Etape> {
+    let general = |refus| Etape { unite: UNITES_MAX, refus };
+    let d32 = |o: usize| u32::from_le_bytes(rapport[o..o + 4].try_into().unwrap());
+    let d64 = |o: usize| u64::from_le_bytes(rapport[o..o + 8].try_into().unwrap());
+    let table = dmar().map_err(general)?;
+    let ram = memoire_vive().map_err(general)?;
+    let n = table.unites.len();
+    if &rapport[..8] != b"NVPMR001" || d32(8) as usize != RAPPORT || d32(12) as usize != n || d32(24) != 2 {
+        return Err(general(Refus::Table));
+    }
+    // Une protection tombée pendant ExitBootServices a laissé une fenêtre :
+    // la mémoire n'est plus digne de confiance, même réarmée.
+    if d32(16) != 0 {
+        return Err(general(Refus::Protection));
+    }
+    let mut regs = Vec::new();
+    let mut attendus = Vec::new();
+    let mut tables = Tables(Vec::new());
+    regs.try_reserve(n).map_err(|_| general(Refus::Memoire))?;
+    attendus.try_reserve(n).map_err(|_| general(Refus::Memoire))?;
+    for (unite, &(base, _)) in table.unites.iter().enumerate() {
+        let ici = |refus| Etape { unite, refus };
+        let o = ENTETE + unite * TAILLE_UNITE;
+        if d64(o) != base {
+            return Err(ici(Refus::Table));
+        }
+        let r = Region::map(base, SLOT + unite, 4096).map_err(|_| ici(Refus::Memoire))?;
+        log(format_args!(
+            "GARDE DMA unite={unite} base={base:x} ver={:x} cap={:x} ecap={:x} gsts={:x}/{:x}/{:x} pmen={:x}/{:x} plm={:x}-{:x} phm={:x}-{:x}",
+            r.r32(regles::VER), r.r64(regles::CAP), r.r64(regles::ECAP),
+            d32(o + 40), d32(o + 44), r.r32(regles::GSTS), d32(o + 48), r.r32(regles::PMEN),
+            r.r32(regles::PLMBASE), r.r32(regles::PLMLIMIT), r.r64(regles::PHMBASE), r.r64(regles::PHMLIMIT)
+        ));
+        let racine = tables.nouveau().ok_or(ici(Refus::Memoire))?;
+        regs.push(r);
+        attendus.push(Attendu { masque_bas: d32(o + 52), masque_haut: d64(o + 56), racine });
+    }
+    // Sans sa plage réservée, l'affichage intégré perdrait l'image. Aucune
+    // autre réservation n'est honorée : ses accès seront refusés et comptés.
+    for (i, r) in table.reservations.iter().enumerate() {
+        if table.reservations[..i].iter().any(|p| p.rid == r.rid) {
+            continue;
+        }
+        let ici = |refus| Etape { unite: r.unite, refus };
+        let classe = pci_ports::port(r.rid, 8, 4, None) >> 24;
+        let affichage = classe == 3;
+        log(format_args!(
+            "GARDE DMA reservation rid={:x} classe={classe:x} {:x}-{:x} {}",
+            r.rid, r.plage.debut, r.plage.fin, if affichage { "ouverte" } else { "refusee" }
+        ));
+        if !affichage {
+            continue;
+        }
+        let mut plages = Vec::new();
+        for p in table.reservations.iter().filter(|p| p.rid == r.rid) {
+            plages.try_reserve(1).map_err(|_| ici(Refus::Memoire))?;
+            plages.push(p.plage);
+        }
+        regles::ouvrir(
+            &mut tables, attendus[r.unite].racine, regs[r.unite].r64(regles::CAP), r.rid, &plages, &ram,
+        )
+        .map_err(ici)?;
+    }
+    tables.vider();
+    Ok((regs, attendus, ram, tables))
+}
+
+fn relayer() -> Result<usize, Etape> {
+    #[cfg(feature = "admission-i219")]
+    let bases = dmar().map_err(|refus| Etape { unite: UNITES_MAX, refus })?.unites;
+    let mut rapport = [0u8; RAPPORT];
+    let absent = Etape { unite: UNITES_MAX, refus: Refus::Protection };
+    if !boot::remise_garde(&mut rapport) {
+        return Err(absent);
+    }
+    let (regs, attendus, ram, tables) = preparer(&rapport)?;
+    // Désormais référencés par le matériel : jamais rendus, même sur échec.
+    core::mem::forget(tables);
+    regles::relayer(&mut Unites(&regs), &attendus, &ram)?;
+    INSTALLEES.avec(|installees| {
+        for (_unite, (regs, a)) in regs.into_iter().zip(attendus).enumerate() {
+            installees.push(Installee {
+                #[cfg(feature = "admission-i219")]
+                base: bases[_unite].0,
+                #[cfg(feature = "admission-i219")]
+                irq: None,
+                regs,
+                racine: a.racine,
+            });
+        }
+        Ok(installees.len())
+    })
+}
+
+/// Registres des unités tenues par la garde.
+#[cfg(feature = "admission-i219")]
+pub(crate) fn bases() -> Vec<u64> {
+    INSTALLEES.avec(|v| v.iter().map(|i| i.base).collect())
+}
+
+/// Tables d'interruptions et files, épinglées jusqu'à l'arrêt.
+#[cfg(feature = "admission-i219")]
+static TABLES_IRQ: Reserve<Tables> = Reserve::new(Tables(Vec::new()));
+#[cfg(feature = "admission-i219")]
+impl Memoire for Tables {
+    fn vider(&self) {
+        Tables::vider(self);
+    }
+}
+
+/// Rejette toute interruption par message, sur toutes les unités.
+#[cfg(feature = "admission-i219")]
+fn fermer_interruptions(x2: bool) -> Result<(), Etape> {
+    INSTALLEES.avec(|v| {
+        if v.is_empty() || v.iter().any(|i| i.irq.is_some()) {
+            return Err(Etape { unite: UNITES_MAX, refus: Refus::Protection });
+        }
+        let regs: Vec<Region> = v.iter().map(|i| i.regs).collect();
+        let racines: Vec<u64> = v.iter().map(|i| i.racine).collect();
+        let mut faites = Vec::new();
+        let r = TABLES_IRQ.avec(|t| irq_carte::fermer(&mut Unites(&regs), t, &racines, x2, |x| faites.push(x)));
+        for (i, x) in v.iter_mut().zip(faites) {
+            i.irq = Some(x);
+        }
+        r
+    })
+}
+
+/// Motif du filtrage absent, pour l'écran final.
+#[cfg(feature = "releve-i219")]
+static MOTIF: Reserve<Option<alloc::string::String>> = Reserve::new(None);
+
+/// État vivant de chaque unité et premier accès refusé. Lectures seulement :
+/// aucune faute n'est acquittée.
+#[cfg(feature = "releve-i219")]
+pub(crate) fn releve(mut ligne: impl FnMut(&str)) {
+    if let Some(m) = MOTIF.avec(Option::take) {
+        ligne(&m);
+    }
+    if let Ok(t) = dmar() {
+        for r in &t.reservations {
+            ligne(&alloc::format!("RMRR rid {:04x} {:x}-{:x} classe {:06x}", r.rid, r.plage.debut, r.plage.fin,
+                pci_ports::port(r.rid, 8, 4, None) >> 8));
+        }
+    }
+    let etats: Vec<_> = INSTALLEES.avec(|v| {
+        v.iter().map(|i| {
+            let cap = i.regs.r64(regles::CAP);
+            let f = (cap >> 24 & 0x3ff) as usize * 16;
+            // Enregistrement de faute borné à la page projetée.
+            let faute = if f + 16 <= 4096 { (i.regs.r64(f), i.regs.r64(f + 8)) } else { (0, 0) };
+            (i.base, i.regs.r32(regles::GSTS), i.regs.r32(regles::PMEN), i.regs.r32(0x34), faute)
+        }).collect()
+    });
+    for (base, gsts, pmen, fsts, (adresse, info)) in etats {
+        ligne(&alloc::format!("DRHD {base:x} GSTS {gsts:08x} PMEN {pmen:08x} FSTS {fsts:08x} | {}",
+            if info >> 63 != 0 { alloc::format!("refus RID {:04x} adresse {adresse:x} cause {:02x}", info as u16, info >> 32 & 0xff) }
+            else { "aucun refus note".into() }));
+    }
+}
+
+/// Vrai si toutes les unités refusent les interruptions par message.
+#[cfg(feature = "admission-i219")]
+pub(crate) fn interruptions_fermees() -> bool {
+    INSTALLEES.avec(|v| !v.is_empty() && v.iter().all(|i| i.irq.is_some()))
+}
+
+/// Depuis l'entrée du noyau, aucune interruption n'a été servie. Les messages
+/// reçus avant la fermeture sont donc encore en attente dans le LAPIC : ils
+/// sont soldés ici par une porte qui les compte et les jette.
+#[cfg(feature = "admission-i219")]
+fn isoler_interruptions() {
+    let Some(x2) = crate::arch::mode_irq_ethernet() else {
+        log(format_args!("GARDE IRQ refusee mode APIC inattendu"));
+        #[cfg(feature = "releve-i219")]
+        MOTIF.avec(|m| *m = Some("Filtrage IRQ refuse : mode APIC inattendu".into()));
+        return;
+    };
+    if let Err(e) = fermer_interruptions(x2) {
+        log(format_args!("GARDE IRQ refusee {e:?}"));
+        #[cfg(feature = "releve-i219")]
+        MOTIF.avec(|m| *m = Some(alloc::format!("Filtrage IRQ refuse : {e:?}")));
+        return;
+    }
+    match crate::arch::solder_interruptions() {
+        Some(n) => log(format_args!("GARDE IRQ active x2apic={x2} politique=refus anterieures_jetees={n}")),
+        None => panic!("Garde IRQ : interruption forgée avant la fermeture"),
+    }
+}
+
+/// Unique route d'interruption, sur l'unité qui traduit `rid`.
+#[cfg(feature = "admission-i219")]
+pub(crate) struct Voie {
+    unite: usize,
+    route: irq_carte::Route,
+}
+#[cfg(feature = "admission-i219")]
+pub(crate) fn ouvrir_voie(rid: u16, vecteur: u8, processeur: u32) -> Result<(Voie, irq_carte::Message), Refus> {
+    let table = dmar()?;
+    let unite = table.unite(rid).ok_or(Refus::Table)?;
+    INSTALLEES.avec(|v| {
+        let i = v.get_mut(unite).ok_or(Refus::Table)?;
+        if i.base != table.unites[unite].0 {
+            return Err(Refus::Table);
+        }
+        let x = i.irq.as_mut().ok_or(Refus::Protection)?;
+        let mut r = Unites(core::slice::from_ref(&i.regs));
+        TABLES_IRQ.avec(|t| irq_carte::ouvrir(&mut r, t, 0, x, rid, vecteur, processeur))
+            .map(|(route, m)| (Voie { unite, route }, m))
+    })
+}
+#[cfg(feature = "admission-i219")]
+pub(crate) fn fermer_voie(voie: Voie) -> Result<(), Refus> {
+    INSTALLEES.avec(|v| {
+        let i = &mut v[voie.unite];
+        let x = i.irq.as_mut().ok_or(Refus::Protection)?;
+        let mut r = Unites(core::slice::from_ref(&i.regs));
+        TABLES_IRQ.avec(|t| irq_carte::fermer_route(&mut r, t, x, voie.route))
+    })
+}
+
+/// Vrai si chaque unité traduit encore avec la racine posée au démarrage.
+pub(crate) fn intacte() -> bool {
+    INSTALLEES.avec(|v| {
+        !v.is_empty()
+            && v.iter().all(|i| {
+                let mut r = Unites(core::slice::from_ref(&i.regs));
+                #[cfg(feature = "admission-i219")]
+                if let Some(x) = &i.irq {
+                    return irq_carte::en_vigueur(&mut r, 0, x);
+                }
+                regles::en_vigueur(&mut r, 0, i.racine)
+            })
+    })
+}
+
+/// Refuse de poursuivre si la continuité ne peut pas être établie. Les PMR
+/// restent alors actives : la machine s'arrête protégée. Appelé interruptions
+/// masquées depuis l'entrée du noyau, avant l'ordonnanceur.
+pub(crate) fn demarrer() {
+    if !boot::maintien_demande() {
+        panic!("Garde DMA : le chargeur a pu désactiver les remappeurs");
+    }
+    match relayer() {
+        Ok(n) if intacte() => log(format_args!("GARDE DMA active unites={n} politique=refus")),
+        Ok(_) => panic!("Garde DMA : traduction perdue après le relais"),
+        Err(Etape { unite: UNITES_MAX, refus }) => panic!("Garde DMA refusée : remise du chargeur, {refus:?}"),
+        Err(Etape { unite, refus }) => panic!("Garde DMA refusée : unité {unite}, {refus:?}"),
+    }
+    #[cfg(feature = "admission-i219")]
+    isoler_interruptions();
+}
