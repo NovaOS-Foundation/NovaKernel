@@ -142,6 +142,15 @@ fn main() {
         println!("cargo::rustc-link-arg-bin=novaos=--no-dynamic-linker");
     }
 
+    // v0.25.2 : un constructeur qui remplace RUSTFLAGS perd les options de
+    // .cargo/config.toml. Refuser plutôt que produire un noyau PC affaibli.
+    if env::var("TARGET").unwrap() == "x86_64-unknown-none" {
+        let options = env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+        for exigee in ["relocation-model=pie", "stack-protector=strong", "cf-protection=branch", "jump-tables=no"] {
+            assert!(options.contains(exigee), "protection obligatoire absente de RUSTFLAGS : {exigee}");
+        }
+    }
+
     let user = Path::new("../user");
     println!("cargo::rerun-if-changed=../user");
     println!("cargo::rerun-if-changed=../abi");
@@ -320,6 +329,7 @@ fn main() {
             continue;
         }
         let mut rust = Command::new(env::var_os("RUSTC").unwrap());
+        rust.arg(format!("--remap-path-prefix={}/.rustup=/rustup", env::var("HOME").unwrap()));
         let linker = if nvme_rw {
             format!("link-arg=-T{}", user.join("novafs/service.ld").display())
         } else {
@@ -459,7 +469,9 @@ fn main() {
     // Workspace et target-dir séparés pour que les dépendances invitées ne soient
     // jamais liées à l'ELF superviseur, même en compilation incrémentale.
     let options = [format!("-C{modele}")].into_iter().chain(liens.iter().map(|l| format!("-C{l}"))).collect::<Vec<_>>();
+    let remap = format!("--remap-path-prefix={}/.rustup=/rustup", env::var("HOME").unwrap());
     let flags = options.iter().map(String::as_str).chain([
+        remap.as_str(),
         "-Cno-redzone=yes",
         "-Coverflow-checks=on",
         "--cfg",
