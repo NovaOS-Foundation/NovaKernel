@@ -7,8 +7,9 @@ use core::arch::x86_64::__cpuid_count;
 
 const S_CET: u32 = 0x6a2;
 const ENDBR_EN: u64 = 1 << 2;
-/// Les tables de sauts de LLVM utilisent le préfixe NOTRACK.
-const NO_TRACK_EN: u64 = 1 << 4;
+// NO_TRACK_EN (bit 4) reste nul : les tables de sauts sont désactivées à la
+// compilation (-C jump-tables=no), car LLVM les émet ici sans préfixe NOTRACK
+// ni ENDBR64, ce qui provoquerait #CP. Aucun saut indirect n'échappe au contrôle.
 const CR4_CET: u64 = 1 << 23;
 
 pub fn ibt() -> bool {
@@ -24,7 +25,7 @@ pub(crate) fn activer() {
     // Sûreté : MSR IA32_S_CET documenté quand CPUID annonce CET_IBT ; CR4.CET
     // ensuite. Toutes les cibles indirectes du noyau portent ENDBR64.
     unsafe {
-        let v = ENDBR_EN | NO_TRACK_EN;
+        let v = ENDBR_EN;
         asm!("wrmsr", in("ecx") S_CET, in("eax") v as u32, in("edx") (v >> 32) as u32,
              options(nomem, nostack, preserves_flags));
         let cr4: u64;
