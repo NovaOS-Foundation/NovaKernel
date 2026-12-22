@@ -57,3 +57,27 @@ pub fn counter_hz() -> u64 {
 pub fn start_secondary() {
     super::lapic::start();
 }
+
+/// Attente active, sans interruption ni ordonnanceur. Avant le calibrage, une
+/// fréquence haute est supposée : l'attente réelle est plutôt plus longue.
+#[cfg(all(feature = "releve-i219", feature = "live-video-6a"))]
+pub fn patienter(secondes: u64) {
+    let hz = super::lapic::measured_tsc().unwrap_or(3_000_000_000);
+    let debut = counter();
+    while counter().wrapping_sub(debut) < secondes * hz {
+        core::hint::spin_loop();
+    }
+}
+
+/// Fin d'un essai physique. Si l'écran est perdu, le redémarrage du PC prouve
+/// que NovaOS a tourné jusqu'ici. Aucun support n'est écrit.
+#[cfg(all(feature = "releve-i219", feature = "live-video-6a"))]
+pub fn redemarrer_apres(secondes: u64) -> ! {
+    patienter(secondes);
+    // Sûreté : registre de réinitialisation du chipset, noyau déjà arrêté.
+    unsafe {
+        core::arch::asm!("out dx, al", in("dx") 0xcf9u16, in("al") 2u8, options(nostack));
+        core::arch::asm!("out dx, al", in("dx") 0xcf9u16, in("al") 6u8, options(nostack));
+    }
+    crate::hal::cpu::park_local()
+}

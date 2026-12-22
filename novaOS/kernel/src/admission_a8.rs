@@ -1281,6 +1281,7 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
         {
             afficher(&mut console,"--- Essai DMA et I219 ---");
             crate::hardware::i219::releve(|s|afficher(&mut console,s));
+            afficher(&mut console,"Redemarrage automatique 5 minutes apres cet ecran");
             afficher(&mut console,&format!("Pilotes Ethernet identifies en Ring 3 : {} | actifs : 0",PILOTES.load(Ordering::Relaxed)));
         }
     }
@@ -1328,5 +1329,8 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
 #[inline(never)]
 #[unsafe(no_mangle)]
 pub extern "C" fn nova_a8_terminal() -> ! {
+    #[cfg(feature="releve-i219")]
+    crate::hal::timer::redemarrer_apres(300);
+    #[cfg(not(feature="releve-i219"))]
     hal::cpu::park_local()
 }

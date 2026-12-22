@@ -269,7 +269,10 @@ fn ligne_amorcage() -> &'static [u8] {
 
 #[cfg(all(target_arch = "x86_64", feature = "collecte-pci"))]
 pub(crate) fn sans_collecte() -> bool {
-    ligne_amorcage() == b"smp-test sans-qr"
+    let l = ligne_amorcage();
+    l == b"smp-test sans-qr"
+        || (cfg!(feature = "releve-i219")
+            && (l == b"smp-test sans-qr garde-ecran-exempte" || l == b"smp-test sans-qr garde-apres-sortie"))
 }
 
 #[cfg(all(target_arch = "x86_64", feature = "collecte-pci"))]

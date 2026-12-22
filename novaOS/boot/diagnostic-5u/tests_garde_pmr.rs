@@ -104,7 +104,7 @@ impl Banc {
     fn attendus(&self) -> Vec<Attendu> {
         RACINES[..self.u.len()]
             .iter()
-            .map(|&racine| Attendu { masque_bas: 0xfffff, masque_haut: 0xfffff, racine })
+            .map(|&racine| Attendu { masque_bas: 0xfffff, masque_haut: 0xfffff, racine, plafond: u64::MAX, exempte: false })
             .collect()
     }
     fn lancer(&mut self) -> Result<(), Etape> {
@@ -219,6 +219,40 @@ fn relais_des_quatre_unites_sans_instant_ouvert() {
     let retrait = b.ecritures.iter().position(|e| e.1 == PMEN).unwrap();
     assert!(b.ecritures[retrait..].iter().all(|e| e.1 == PMEN));
     assert_eq!(b.ecritures.len() - retrait, 4);
+}
+
+/// L'unité de l'écran s'arrête sous sa mémoire ; les autres, jamais.
+#[test]
+fn unite_de_l_ecran() {
+    for u in 0..4 {
+        for (limite, plafond, admis) in [
+            (0x4ff0_0000, 0x5000_0000, true),
+            (0x4ff0_0000, 0x5008_0000, true),
+            (0x4fe0_0000, 0x5000_0000, false),
+            (0x4ff0_0000, u64::MAX, false),
+            (0x5a50_0000, 0x6400_0000, true),
+            (0x5a40_0000, 0x6400_0000, false),
+        ] {
+            let mut b = Banc::nouveau();
+            b.u[u].plm.1 = limite;
+            let mut a = b.attendus();
+            a[u].plafond = plafond;
+            let r = relayer(&mut b, &a, &RAM);
+            assert_eq!(r.is_ok(), admis, "{limite:x} {plafond:x}");
+            assert!(admis || (b.ecritures.is_empty() && r == Err(Etape { unite: u, refus: Refus::Couverture })));
+        }
+        // Exemptée : traduite comme les autres, sans jamais toucher ses PMR.
+        let mut b = Banc::nouveau();
+        b.u[u].pmen = 0;
+        let mut a = b.attendus();
+        a[u].exempte = true;
+        relayer(&mut b, &a, &RAM).unwrap();
+        assert!(!b.ecritures.iter().any(|e| (e.0, e.1) == (u, PMEN)));
+        assert!((0..4).all(|i| b.protegee(i) && b.u[i].pmen == 0));
+        let mut b = Banc::nouveau();
+        assert_eq!(relayer(&mut b, &a, &RAM), Err(Etape { unite: u, refus: Refus::Protection }));
+        assert!(b.ecritures.is_empty());
+    }
 }
 
 #[test]

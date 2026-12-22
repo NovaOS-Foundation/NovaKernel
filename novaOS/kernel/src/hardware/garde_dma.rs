@@ -156,6 +156,12 @@ fn preparer(rapport: &[u8; RAPPORT]) -> Result<(Vec<Region>, Vec<Attendu>, Vec<P
     if &rapport[..8] != b"NVPMR001" || d32(8) as usize != RAPPORT || d32(12) as usize != n || d32(24) != 2 {
         return Err(general(Refus::Table));
     }
+    // Les modes affaiblis servent au seul relevé, sans aucune prise de carte.
+    let mode = d64(48);
+    if mode > 2 || (mode != 0 && !cfg!(feature = "releve-i219")) {
+        return Err(general(Refus::Protection));
+    }
+    log(format_args!("GARDE DMA mode={mode}"));
     // Une protection tombée pendant ExitBootServices a laissé une fenêtre :
     // la mémoire n'est plus digne de confiance, même réarmée.
     if d32(16) != 0 {
@@ -181,7 +187,12 @@ fn preparer(rapport: &[u8; RAPPORT]) -> Result<(Vec<Region>, Vec<Attendu>, Vec<P
         ));
         let racine = tables.nouveau().ok_or(ici(Refus::Memoire))?;
         regs.push(r);
-        attendus.push(Attendu { masque_bas: d32(o + 52), masque_haut: d64(o + 56), racine });
+        let drapeaux = d32(o + 108);
+        let exempte = drapeaux & 2 != 0;
+        if exempte != (mode != 0 && drapeaux & 1 != 0) || (exempte && table.unites[unite].1) {
+            return Err(ici(Refus::Table));
+        }
+        attendus.push(Attendu { masque_bas: d32(o + 52), masque_haut: d64(o + 56), racine, plafond: u64::MAX, exempte });
     }
     // Sans sa plage réservée, l'affichage intégré perdrait l'image. Aucune
     // autre réservation n'est honorée : ses accès seront refusés et comptés.
@@ -199,10 +210,14 @@ fn preparer(rapport: &[u8; RAPPORT]) -> Result<(Vec<Region>, Vec<Attendu>, Vec<P
         if !affichage {
             continue;
         }
+        let propre = table.propre(r.rid);
         let mut plages = Vec::new();
         for p in table.reservations.iter().filter(|p| p.rid == r.rid) {
             plages.try_reserve(1).map_err(|_| ici(Refus::Memoire))?;
             plages.push(p.plage);
+            if let Some(u) = propre {
+                attendus[u].plafond = attendus[u].plafond.min(p.plage.debut);
+            }
         }
         regles::ouvrir(
             &mut tables, attendus[r.unite].racine, regs[r.unite].r64(regles::CAP), r.rid, &plages, &ram,
@@ -284,6 +299,14 @@ static MOTIF: Reserve<Option<alloc::string::String>> = Reserve::new(None);
 pub(crate) fn releve(mut ligne: impl FnMut(&str)) {
     if let Some(m) = MOTIF.avec(Option::take) {
         ligne(&m);
+    }
+    let mut rapport = [0u8; RAPPORT];
+    if boot::remise_garde(&mut rapport) {
+        ligne(match rapport[48] {
+            0 => "Entree 1 : protection complete avant NovaOS",
+            1 => "Entree 2 : ecran sans protection avant NovaOS",
+            _ => "Entree 3 : ecran exempte, armement apres le firmware",
+        });
     }
     if let Ok(t) = dmar() {
         for r in &t.reservations {
@@ -389,12 +412,18 @@ pub(crate) fn demarrer() {
     if !boot::maintien_demande() {
         panic!("Garde DMA : le chargeur a pu désactiver les remappeurs");
     }
+    #[cfg(all(feature = "releve-i219", feature = "live-video-6a"))]
+    crate::live_video::etape_dma(b"Relais VT-d dans 3 s");
     match relayer() {
         Ok(n) if intacte() => log(format_args!("GARDE DMA active unites={n} politique=refus")),
         Ok(_) => panic!("Garde DMA : traduction perdue après le relais"),
         Err(Etape { unite: UNITES_MAX, refus }) => panic!("Garde DMA refusée : remise du chargeur, {refus:?}"),
         Err(Etape { unite, refus }) => panic!("Garde DMA refusée : unité {unite}, {refus:?}"),
     }
+    #[cfg(all(feature = "releve-i219", feature = "live-video-6a"))]
+    crate::live_video::etape_dma(b"Relais VT-d fait");
     #[cfg(feature = "admission-i219")]
     isoler_interruptions();
+    #[cfg(all(feature = "releve-i219", feature = "live-video-6a"))]
+    crate::live_video::etape_dma(b"Relais VT-d et IRQ faits");
 }

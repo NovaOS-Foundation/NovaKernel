@@ -203,5 +203,8 @@ pub(crate) fn shutdown(reason: &str, details: core::fmt::Arguments<'_>) -> ! {
     }
     #[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
     crate::live_video::terminer(reason == "normal" && ack == expected);
+    #[cfg(all(target_arch = "x86_64", feature = "live-video-6a", feature = "releve-i219"))]
+    hal::timer::redemarrer_apres(120);
+    #[cfg(not(all(target_arch = "x86_64", feature = "live-video-6a", feature = "releve-i219")))]
     hal::cpu::park_local();
 }

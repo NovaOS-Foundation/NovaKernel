@@ -89,6 +89,11 @@ pub struct Attendu {
     pub masque_bas: u32,
     pub masque_haut: u64,
     pub racine: u64,
+    /// Début de la mémoire réservée à l'écran, pour la seule unité propre à
+    /// l'affichage : ses PMR s'arrêtent au bloc qui précède. Sinon `u64::MAX`.
+    pub plafond: u64,
+    /// Essai seulement : unité laissée sans PMR par le chargeur.
+    pub exempte: bool,
 }
 
 fn masque_admis(m: u64) -> bool {
@@ -109,6 +114,7 @@ fn couverture(
     if (bb | bl) & a.masque_bas != 0 || (hb | hl) & a.masque_haut != 0 {
         return Err(Refus::Couverture);
     }
+    let plafond = a.plafond & !u64::from(a.masque_bas);
     // Limite incluse. Une base au-delà de la limite désigne une région vide.
     let bas = Plage { debut: bb.into(), fin: u64::from(bl | a.masque_bas) + 1 };
     let haut = Plage { debut: hb, fin: (hl | a.masque_haut) + 1 };
@@ -116,7 +122,7 @@ fn couverture(
         // Une entrée peut enjamber 4 Gio : chaque moitié a sa région.
         let quatre = 1u64 << 32;
         for (m, zone) in [
-            (Plage { debut: p.debut, fin: p.fin.min(quatre) }, bas),
+            (Plage { debut: p.debut, fin: p.fin.min(quatre).min(plafond) }, bas),
             (Plage { debut: p.debut.max(quatre), fin: p.fin }, haut),
         ] {
             if m.debut < m.fin && !(zone.debut <= m.debut && m.fin <= zone.fin) {
@@ -228,6 +234,12 @@ pub fn relayer(
         if !capacite(r.lire32(u, VER), r.lire64(u, CAP), r.lire64(u, ECAP)) {
             return Err(ici(u)(Refus::Capacite));
         }
+        if a.exempte {
+            if r.lire32(u, PMEN) & PMR_ACTIVES != 0 {
+                return Err(ici(u)(Refus::Protection));
+            }
+            continue;
+        }
         if r.lire32(u, PMEN) != PMR_ACTIVES {
             return Err(ici(u)(Refus::Protection));
         }
@@ -239,7 +251,7 @@ pub fn relayer(
     }
     // 3. Dernière relecture de toutes les unités avant le premier retrait.
     for (u, a) in unites.iter().enumerate() {
-        if r.lire32(u, PMEN) != PMR_ACTIVES {
+        if !a.exempte && r.lire32(u, PMEN) != PMR_ACTIVES {
             return Err(ici(u)(Refus::Protection));
         }
         if !en_vigueur(r, u, a.racine) {
@@ -247,6 +259,9 @@ pub fn relayer(
         }
     }
     for (u, a) in unites.iter().enumerate() {
+        if a.exempte {
+            continue;
+        }
         r.ecrire32(u, PMEN, 0);
         if !r.attendre(|r| r.lire32(u, PMEN) & PMR_ACTIVES == 0) {
             return Err(ici(u)(Refus::Delai));
@@ -285,6 +300,11 @@ impl Table {
     pub fn unite(&self, rid: u16) -> Option<usize> {
         self.directes.iter().find(|d| d.0 == rid).map(|d| d.1)
             .or_else(|| self.unites.iter().position(|u| u.1))
+    }
+
+    /// Unité réservée à cette fonction, hors unité « toutes les autres ».
+    pub fn propre(&self, rid: u16) -> Option<usize> {
+        self.directes.iter().find(|d| d.0 == rid).map(|d| d.1).filter(|&u| !self.unites[u].1)
     }
 }
 
