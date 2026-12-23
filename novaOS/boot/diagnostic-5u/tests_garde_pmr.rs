@@ -467,6 +467,24 @@ fn table_dmar() {
     }
 }
 
+#[test]
+fn table_enumeree() {
+    let gpu = portee(1, &[(2, 0)], 0);
+    let sans_defaut = dmar(&[
+        drhd(0xfed9_0000, false, 0, &[gpu.clone(), portee(1, &[(6, 0)], 0)]),
+        rmrr(0x6000_0000, 0x67ff_ffff, &[gpu]),
+        rmrr(0x5b00_0000, 0x5b0f_ffff, &[portee(1, &[(20, 0)], 0)]),
+    ]);
+    assert_eq!(lire_dmar(&sans_defaut), Err(Refus::Table));
+    let d = lire_dmar_enumeree(&sans_defaut).unwrap();
+    assert_eq!((d.unite(16), d.unite(48), d.unite(160)), (Some(0), Some(0), None));
+    // La réservation d'une fonction sans unité n'est jamais ouverte.
+    assert_eq!((d.reservations.len(), d.ecartees), (1, 1));
+    assert_eq!(lire_dmar_enumeree(&dmar(&[])), Err(Refus::Table));
+    let deux = dmar(&[drhd(0xfed9_0000, true, 0, &[]), drhd(0xfed9_1000, true, 0, &[])]);
+    assert_eq!(lire_dmar_enumeree(&deux), Err(Refus::Table));
+}
+
 struct Pages {
     p: BTreeMap<u64, [u64; 512]>,
     reste: usize,

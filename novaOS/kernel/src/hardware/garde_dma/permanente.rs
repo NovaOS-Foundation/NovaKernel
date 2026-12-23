@@ -38,7 +38,8 @@ struct Prete {
 }
 
 /// Mémoire, cartes et fenêtres de ponts : tout ce qu'une adresse pourrait
-/// désigner si VT-d était contourné. Lectures seulement.
+/// désigner si VT-d était contourné. Refuse une carte présente qu'aucune unité
+/// ne traduit. Lectures seulement.
 fn occupations(table: &Table) -> Result<Vec<Plage>, Refus> {
     let mut v = Vec::new();
     let mut ajouter = |debut: u64, fin: u64| {
@@ -64,6 +65,9 @@ fn occupations(table: &Table) -> Result<Vec<Plage>, Refus> {
                     continue;
                 }
                 let entete = lire(rid, 0xc) >> 16;
+                if entete & 0x7f != 1 && table.unite(rid).is_none() {
+                    return Err(Refus::Table);
+                }
                 let n = match entete & 0x7f { 0 => 6, 1 => 2, _ => 0 };
                 let mut i = 0;
                 while i < n {
@@ -103,7 +107,7 @@ fn occupations(table: &Table) -> Result<Vec<Plage>, Refus> {
 /// Tout ce qui peut faire renoncer. Aucune écriture dans une unité VT-d.
 fn preparer() -> Result<Prete, Etape> {
     let general = |refus| Etape { unite: UNITES_MAX, refus };
-    let table = dmar().map_err(general)?;
+    let table = dmar_par(regles::lire_dmar_enumeree).map_err(general)?;
     let ram = memoire_vive().map_err(general)?;
     let occupes = occupations(&table).map_err(general)?;
     let x2 = crate::arch::mode_irq_ethernet().ok_or(general(Refus::Capacite))?;

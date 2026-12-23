@@ -374,6 +374,16 @@ fn portees(mut s: &[u8]) -> Option<(Vec<u16>, bool)> {
 
 /// Table DMAR déjà contrôlée (signature, somme) par le lecteur ACPI.
 pub fn lire_dmar(t: &[u8]) -> Result<Table, Refus> {
+    let table = lire_dmar_enumeree(t)?;
+    // Sans unité « toutes les autres fonctions », un périphérique échapperait
+    // à la fois aux PMR et à la traduction.
+    if table.unites.iter().any(|u| u.1) { Ok(table) } else { Err(Refus::Table) }
+}
+
+/// Même lecture, mais une table qui énumère ses fonctions sans unité par
+/// défaut est admise. L'appelant doit alors refuser toute fonction présente
+/// pour laquelle `Table::unite` ne rend rien.
+pub fn lire_dmar_enumeree(t: &[u8]) -> Result<Table, Refus> {
     if t.get(..4) != Some(b"DMAR")
         || t.get(4..8).is_none_or(|n| u32::from_le_bytes(n.try_into().unwrap()) as usize != t.len())
     {
@@ -400,10 +410,8 @@ pub fn lire_dmar(t: &[u8]) -> Result<Table, Refus> {
         }
         ajouter(&mut table.unites, (base, r[4] & 1 != 0)).map_err(|_| Refus::Memoire)?;
     }
-    // Sans unité « toutes les autres fonctions », un périphérique échapperait
-    // à la fois aux PMR et à la traduction.
-    let defaut = table.unites.iter().position(|u| u.1).ok_or(Refus::Table)?;
-    if table.unites.iter().filter(|u| u.1).count() != 1 {
+    let defaut = table.unites.iter().position(|u| u.1);
+    if table.unites.is_empty() || table.unites.iter().filter(|u| u.1).count() > 1 {
         return Err(Refus::Table);
     }
     for &(genre, r) in &liste {
@@ -423,7 +431,10 @@ pub fn lire_dmar(t: &[u8]) -> Result<Table, Refus> {
             continue;
         }
         for rid in rids {
-            let unite = directes.iter().find(|d| d.0 == rid).map_or(defaut, |d| d.1);
+            let Some(unite) = directes.iter().find(|d| d.0 == rid).map(|d| d.1).or(defaut) else {
+                table.ecartees += 1;
+                continue;
+            };
             ajouter(&mut table.reservations, Reservation { unite, rid, plage: Plage { debut, fin } })
                 .map_err(|_| Refus::Memoire)?;
         }

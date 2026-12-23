@@ -116,12 +116,16 @@ impl Cadres for Tables {
     }
 }
 
+#[cfg(feature = "garde-dma-pmr")]
 fn dmar() -> Result<regles::Table, Refus> {
+    dmar_par(regles::lire_dmar)
+}
+fn dmar_par(lire: fn(&[u8]) -> Result<regles::Table, Refus>) -> Result<regles::Table, Refus> {
     let rsdp = boot::rsdp_physical().ok_or(Refus::Table)?;
     let mut table = Err(Refus::Table);
     acpi::discover_with(rsdp, memory::firmware::copy_acpi, |signature, octets| {
         if &signature == b"DMAR" {
-            table = regles::lire_dmar(octets);
+            table = lire(octets);
         }
         Ok(())
     })
