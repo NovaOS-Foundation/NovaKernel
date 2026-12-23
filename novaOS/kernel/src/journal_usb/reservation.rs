@@ -34,7 +34,7 @@ pub struct Novalogs {
     pub emplacements: Vec<(u16, [Etendue; 5])>,
 }
 
-fn crc32(data: &[u8]) -> u32 {
+pub(super) fn crc32(data: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &b in data {
         crc ^= u32::from(b);
@@ -128,6 +128,17 @@ pub fn localiser(
         }
     }
     let partition = partition.ok_or("partition NOVALOGS absente")?;
+    // Aucune autre partition ne doit partager un secteur avec NOVALOGS.
+    let mut chevauchements = 0;
+    for e in t[..octets].chunks(taille_entree) {
+        let (debut, fin) = (le64(e, 32), le64(e, 40));
+        if e[..16] != [0; 16] && debut < partition.lba + partition.blocs && fin >= partition.lba {
+            chevauchements += 1;
+        }
+    }
+    if chevauchements != 1 {
+        return Err("partition GPT qui recouvre NOVALOGS");
+    }
     let emplacements = fat32(partition, lire)?;
     Ok(Novalogs { partition, esp, emplacements })
 }

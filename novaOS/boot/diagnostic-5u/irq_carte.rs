@@ -140,51 +140,27 @@ pub fn refus_note(r: &mut impl Registres, u: usize, rid: u16) -> bool {
         })
 }
 
-/// Refus notés par une unité depuis le dernier relevé.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Bilan {
-    /// Accès refusés à la fonction interrogée.
-    pub propres: usize,
-    /// Accès refusés à d'autres fonctions, acquittés ici.
-    pub etrangers: usize,
-    /// Dernier émetteur étranger noté.
-    pub emetteur: u16,
-    /// Un refus de plus n'a pas pu être noté : il peut venir de n'importe qui.
-    pub perdus: bool,
-}
-
-/// Relève le journal de l'unité. Les refus d'autres cartes sont acquittés pour
-/// ne pas masquer le suivant. Ceux de `rid` et le débordement ne le sont que
-/// si `solder` : la carte est alors hors d'état d'émettre et le compte est fait.
-/// `None` si le journal est illisible ou si l'unité n'est plus tenue.
-pub fn relever(r: &mut impl Registres, u: usize, x: &Unite, rid: u16, solder: bool) -> Option<Bilan> {
-    let mut b = Bilan::default();
-    // Lu avant les enregistrements : un débordement ultérieur reste posé.
-    b.perdus = r.lire32(u, FSTS) & 1 != 0;
+/// Lit et acquitte tout le journal de l'unité, l'émetteur de chaque refus allant
+/// à `noter` : c'est à l'appelant de ne pas les oublier. Rend vrai si un refus
+/// de plus n'a pas pu être noté, et peut donc venir de n'importe qui. `None` si
+/// le journal est illisible ou si l'unité n'est plus tenue.
+pub fn recolter(r: &mut impl Registres, u: usize, x: &Unite, mut noter: impl FnMut(u16)) -> Option<bool> {
     let n = notes(r, u);
     if n.is_empty() || !en_vigueur(r, u, x) {
         return None;
     }
     for (o, haut) in n {
-        if haut >> 63 == 0 {
-            continue;
-        }
-        let propre = haut as u16 == rid;
-        if propre {
-            b.propres += 1;
-        } else {
-            b.etrangers += 1;
-            b.emetteur = haut as u16;
-        }
-        if !propre || solder {
+        if haut >> 63 != 0 {
+            noter(haut as u16);
             r.ecrire32(u, o + 12, 1 << 31);
         }
     }
-    b.perdus |= r.lire32(u, FSTS) & 1 != 0;
-    if b.perdus && solder {
+    // Lu après : un débordement pendant la lecture compte aussi.
+    let perdus = r.lire32(u, FSTS) & 1 != 0;
+    if perdus {
         r.ecrire32(u, FSTS, 1);
     }
-    Some(b)
+    Some(perdus)
 }
 
 /// Journal lisible et interruption de faute masquée. Un refus attend sa lecture.

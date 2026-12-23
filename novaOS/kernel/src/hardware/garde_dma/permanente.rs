@@ -16,9 +16,40 @@ use regles::{Table, adresse_vide, fin_naturelle};
 struct Etat {
     base: u64,
     table: Table,
-    /// Domaine d'une carte et s'il est tenu par un pilote. Jamais détruit.
-    domaines: Vec<(Domaine, bool)>,
+    places: Vec<Place>,
     etrangers: u64,
+}
+/// Domaine d'une carte, jamais détruit, et ce que VT-d lui a refusé depuis sa
+/// prise. Les refus restent attribués à leur auteur, quel que soit le pilote
+/// qui a lu le journal de l'unité.
+struct Place {
+    d: Domaine,
+    unite: usize,
+    pris: bool,
+    refus: usize,
+    perdu: bool,
+}
+impl Etat {
+    /// Vide le journal d'une unité et range chaque refus. Un débordement peut
+    /// venir de n'importe qui : il rend fausses toutes les sessions de l'unité.
+    fn recolter(&mut self, i: &Installee, unite: usize) -> Option<()> {
+        let mut r = Unites(core::slice::from_ref(&i.regs));
+        let (places, etrangers) = (&mut self.places, &mut self.etrangers);
+        let perdus = irq_carte::recolter(&mut r, 0, i.irq.as_ref()?, |rid| {
+            if let Some(p) = places.iter_mut().find(|p| p.pris && p.d.rid() == rid) {
+                p.refus += 1;
+            } else {
+                *etrangers += 1;
+                if *etrangers <= 16 {
+                    log(format_args!("GARDE DMA acces refuse a {rid:04x}, sans pilote (total {etrangers})"));
+                }
+            }
+        })?;
+        if perdus {
+            places.iter_mut().filter(|p| p.unite == unite).for_each(|p| p.perdu = true);
+        }
+        Some(())
+    }
 }
 static ETAT: Reserve<Option<Etat>> = Reserve::new(None);
 static TABLES: Reserve<Tables> = Reserve::new(Tables(Vec::new()));
@@ -44,7 +75,9 @@ pub(crate) fn constat() -> (bool, alloc::string::String) {
         Err(e) => (false, format!("Protection DMA ABSENTE | {e} | toutes les cartes restent coupees")),
         Ok((unites, ecrans, continu)) => {
             let _v = VERROU.lock();
-            let active = intacte();
+            let active = intacte() && INSTALLEES.avec(|v| ETAT.avec(|e| {
+                e.as_mut().is_some_and(|e| v.iter().enumerate().all(|(n, i)| e.recolter(i, n).is_some()))
+            }));
             let etrangers = ETAT.avec(|e| e.as_ref().map_or(0, |e| e.etrangers));
             (active, format!(
                 "Protection DMA {} | VT-d {unites} unite(s), refus par defaut | ecran {ecrans} | des le chargeur : {} | refus d'autres cartes {etrangers}",
@@ -65,21 +98,29 @@ struct Prete {
     x2: bool,
 }
 
+/// Fonctions 1 à 7 sans fonction 0 : hors norme, mais possible sur le bus de la
+/// puce. Seul ce bus est assez petit pour être lu en entier.
+fn suivante_utile(bus: u16) -> bool {
+    bus == 0
+}
+
 /// Mémoire, cartes et fenêtres de ponts : tout ce qu'une adresse pourrait
 /// désigner si VT-d était contourné. Refuse une carte présente qu'aucune unité
 /// ne traduit. Lectures seulement.
-fn occupations(table: &Table) -> Result<Vec<Plage>, Refus> {
+/// Rend aussi le nombre de premières plages qui sont de la mémoire.
+fn occupations(table: &Table) -> Result<(Vec<Plage>, usize), Refus> {
     let mut v = Vec::new();
-    let mut ajouter = |debut: u64, fin: u64| {
+    let ajouter = |v: &mut Vec<Plage>, debut: u64, fin: u64| {
         v.try_reserve(1).map_err(|_| Refus::Memoire)?;
         v.push(Plage { debut, fin });
         Ok(())
     };
     for e in boot::memory().map_err(|_| Refus::Table)?.entries {
-        ajouter(e.base, e.base.checked_add(e.length).ok_or(Refus::Table)?)?;
+        ajouter(&mut v, e.base, e.base.checked_add(e.length).ok_or(Refus::Table)?)?;
     }
+    let memoire = v.len();
     for u in &table.unites {
-        ajouter(u.0, u.0 + 4096)?;
+        ajouter(&mut v, u.0, u.0.checked_add(4096).ok_or(Refus::Table)?)?;
     }
     let lire = |rid: u16, o: usize| pci_ports::port(rid, o, 4, None);
     for bus in 0..256u16 {
@@ -87,7 +128,7 @@ fn occupations(table: &Table) -> Result<Vec<Plage>, Refus> {
             for f in 0..8u16 {
                 let rid = bus << 8 | dev << 3 | f;
                 if lire(rid, 0) as u16 == 0xffff {
-                    if f == 0 {
+                    if f == 0 && !suivante_utile(bus) {
                         break;
                     }
                     continue;
@@ -107,7 +148,7 @@ fn occupations(table: &Table) -> Result<Vec<Plage>, Refus> {
                             base |= u64::from(lire(rid, 0x10 + 4 * i)) << 32;
                         }
                         if base != 0 {
-                            ajouter(base, fin_naturelle(base))?;
+                            ajouter(&mut v, base, fin_naturelle(base))?;
                         }
                     }
                     i += 1;
@@ -120,7 +161,7 @@ fn occupations(table: &Table) -> Result<Vec<Plage>, Refus> {
                         haut(0x2c) | u64::from(p >> 16 & 0xfff0) << 16 | 0xf_ffff,
                     );
                     if a <= b {
-                        ajouter(a, b + 1)?;
+                        ajouter(&mut v, a, b.saturating_add(1))?;
                     }
                 }
                 if f == 0 && entete & 0x80 == 0 {
@@ -129,7 +170,7 @@ fn occupations(table: &Table) -> Result<Vec<Plage>, Refus> {
             }
         }
     }
-    Ok(v)
+    Ok((v, memoire))
 }
 
 /// Tout ce qui peut faire renoncer. Aucune écriture dans une unité VT-d.
@@ -137,7 +178,7 @@ fn preparer() -> Result<Prete, Etape> {
     let general = |refus| Etape { unite: UNITES_MAX, refus };
     let table = dmar_par(regles::lire_dmar_enumeree).map_err(general)?;
     let ram = memoire_vive().map_err(general)?;
-    let occupes = occupations(&table).map_err(general)?;
+    let (occupes, memoire) = occupations(&table).map_err(general)?;
     let x2 = crate::arch::mode_irq_ethernet().ok_or(general(Refus::Capacite))?;
     let mut tables = Tables(Vec::new());
     let (mut regs, mut attendus): (Vec<Region>, Vec<Attendu>) = (Vec::new(), Vec::new());
@@ -152,8 +193,11 @@ fn preparer() -> Result<Prete, Etape> {
         ));
         let seule = [r];
         let mut u = Unites(&seule);
-        // Une file déjà en erreur ne pourrait pas confirmer un retrait.
-        if !irq_carte::capacite(ecap, x2) || !irq_carte::journal_lisible(&mut u, 0) || r.r32(regles::FSTS) & 0x70 != 0 {
+        // Quatre niveaux, sans tampon d'écriture à vider à part, et accès en
+        // cours menés à leur terme par un vidage : sans cela, aucun retrait
+        // n'est prouvé. Une file déjà en erreur ne le confirmerait pas non plus.
+        const VOULU: u64 = 1 << 10 | 3 << 54;
+        if cap & (VOULU | 1 << 4) != VOULU || !irq_carte::capacite(ecap, x2) || !irq_carte::journal_lisible(&mut u, 0) || r.r32(regles::FSTS) & 0x70 != 0 {
             return Err(ici(Refus::Capacite));
         }
         // Même étendue libre pour toutes : la plus étroite décide.
@@ -170,25 +214,34 @@ fn preparer() -> Result<Prete, Etape> {
     if occupes.iter().any(|o| o.recouvre(Plage { debut: base, fin: base + regles::ETENDUE })) {
         return Err(general(Refus::Reservation));
     }
-    let ecrans = ouvrir_ecrans(&table, &regs, &mut attendus, &mut tables, &ram)?;
+    // La plage de l'écran ne doit toucher ni la mémoire vive, ni un registre
+    // VT-d, ni la fenêtre d'une carte.
+    let mut interdites = occupes;
+    interdites.drain(..memoire);
+    interdites.try_reserve(ram.len()).map_err(|_| general(Refus::Memoire))?;
+    interdites.extend(ram.iter().map(|p| Plage { debut: p.debut, fin: p.fin }));
+    let ecrans = ouvrir_ecrans(&table, &regs, &mut attendus, &mut tables, &interdites)?;
     tables.vider();
     regles::examiner(&mut Unites(&regs), &attendus, &ram)?;
     Ok(Prete { regs, attendus, ram, tables, table, base, ecrans, x2 })
 }
 
 /// Vrai si le chargeur NovaOS a coupé les cartes et armé toutes les unités dès
-/// la sortie du firmware. Sert au journal : la suite est la même.
-fn continuite() -> bool {
+/// la sortie du firmware, et si elles le sont encore. Sert au journal : la
+/// suite est la même.
+fn continuite(regs: &[Region]) -> bool {
     let mut r = [0u8; RAPPORT];
     boot::remise_garde(&mut r)
         && &r[..8] == b"NVPMR002"
         && r[16..20] == [0; 4]
         && r[24..28] == [2, 0, 0, 0]
         && r[58..60] == [0; 2]
+        && regs.iter().all(|r| r.r32(regles::PMEN) & 0x8000_0001 == 0x8000_0001)
 }
 
 /// Appelé interruptions masquées depuis l'entrée du noyau, avant
-/// l'ordonnanceur, les autres processeurs et le réemploi de la mémoire.
+/// l'ordonnanceur et les autres processeurs. Le tas du noyau existe déjà : sans
+/// le chargeur NovaOS, une carte restée active a pu y écrire jusqu'ici.
 pub(crate) fn demarrer() {
     let p = match preparer() {
         Ok(p) => p,
@@ -205,7 +258,7 @@ pub(crate) fn demarrer() {
     // Les cartes d'abord : les unités ne protègent encore rien. L'écran intégré
     // garde son balayage, que sa seule plage réservée bornera juste après.
     super::super::dma_ferme::fermer(&p.ecrans, true);
-    let continu = continuite();
+    let continu = continuite(&p.regs);
     let unites = p.regs.len();
     // Désormais référencées par le matériel : jamais rendues.
     TABLES.avec(|t| *t = p.tables);
@@ -229,7 +282,7 @@ pub(crate) fn demarrer() {
         panic!("Garde DMA : interruption forgée avant la fermeture");
     };
     assert!(intacte(), "Garde DMA : traduction perdue après la pose");
-    ETAT.avec(|e| *e = Some(Etat { base: p.base, table: p.table, domaines: Vec::new(), etrangers: 0 }));
+    ETAT.avec(|e| *e = Some(Etat { base: p.base, table: p.table, places: Vec::new(), etrangers: 0 }));
     #[cfg(feature = "novalogs-usb-ecriture")]
     ISSUE.avec(|i| *i = Some(Ok((unites, p.ecrans.len(), continu))));
     log(format_args!(
@@ -252,6 +305,16 @@ pub(crate) struct Titre {
     rang: usize,
     voie: Option<irq_carte::Route>,
     irq_a_vider: bool,
+    rendu: bool,
+}
+impl Drop for Titre {
+    /// Abandon : la carte perd tout accès, ses cadres restent épinglés.
+    fn drop(&mut self) {
+        if !self.rendu {
+            let r = self.fermer();
+            log(format_args!("GARDE DMA titre de {:04x} abandonne, carte condamnee : {r:?}", self.rid));
+        }
+    }
 }
 
 struct Acces<'a> {
@@ -271,7 +334,9 @@ impl Acces<'_> {
 }
 
 fn maitre(rid: u16) -> bool {
-    pci_ports::port(rid, 4, 2, None) & 4 != 0
+    let c = pci_ports::port(rid, 4, 2, None);
+    // Une carte retirée répond 0xffff : elle n'est plus maître de rien.
+    c != 0xffff && c & 4 != 0
 }
 
 /// Rouvre les seuls ponts entre la racine et `rid`, que le chargeur a coupés.
@@ -301,38 +366,33 @@ fn ouvrir_chemin(rid: u16) -> Result<(), Refus> {
 /// Prend le domaine de `rid`, vide et fermé. La carte doit être coupée.
 pub(crate) fn prendre(rid: u16) -> Result<Titre, Refus> {
     let _v = VERROU.lock();
-    if maitre(rid) {
+    if maitre(rid) || pci_ports::port(rid, 0, 2, None) == 0xffff {
         return Err(Refus::Protection);
     }
-    let (titre, b) = INSTALLEES.avec(|v| ETAT.avec(|e| TABLES.avec(|t| {
+    let titre = INSTALLEES.avec(|v| ETAT.avec(|e| TABLES.avec(|t| {
         let e = e.as_mut().ok_or(Refus::Protection)?;
         let unite = e.table.unite(rid).ok_or(Refus::Table)?;
         let i = v.get_mut(unite).ok_or(Refus::Table)?;
-        let x = i.irq.as_ref().ok_or(Refus::Protection)?;
-        let mut r = Unites(core::slice::from_ref(&i.regs));
-        // Les refus antérieurs sont comptés puis effacés : ceux de la session
+        // Les refus antérieurs sont rangés avant la prise : ceux de la session
         // à venir ne doivent pas s'y confondre.
-        let b = irq_carte::relever(&mut r, 0, x, rid, true).ok_or(Refus::Protection)?;
-        let rang = match e.domaines.iter().position(|d| d.0.rid() == rid) {
+        e.recolter(i, unite).ok_or(Refus::Protection)?;
+        let rang = match e.places.iter().position(|p| p.d.rid() == rid) {
             Some(n) => n,
             None => {
-                e.domaines.try_reserve(1).map_err(|_| Refus::Memoire)?;
-                let numero = u16::try_from(e.domaines.len()).map_err(|_| Refus::Capacite)? + PREMIER_NUMERO;
+                e.places.try_reserve(1).map_err(|_| Refus::Memoire)?;
+                let numero = u16::try_from(e.places.len()).map_err(|_| Refus::Capacite)? + PREMIER_NUMERO;
                 let d = Domaine::nouveau(t, i.regs.r64(regles::CAP), rid, numero, e.base)?;
-                e.domaines.push((d, false));
-                e.domaines.len() - 1
+                e.places.push(Place { d, unite, pris: false, refus: 0, perdu: false });
+                e.places.len() - 1
             }
         };
-        let (d, pris) = &mut e.domaines[rang];
-        if *pris || d.posees() != 0 || d.ouvert(t, i.racine) {
+        let p = &mut e.places[rang];
+        if p.pris || p.d.posees() != 0 || p.d.ouvert(t, i.racine) {
             return Err(Refus::Reservation);
         }
-        *pris = true;
-        Ok((Titre { rid, unite, rang, voie: None, irq_a_vider: false }, b))
+        (p.pris, p.refus, p.perdu) = (true, 0, false);
+        Ok(Titre { rid, unite, rang, voie: None, irq_a_vider: false, rendu: false })
     })))?;
-    if b != Default::default() {
-        log(format_args!("GARDE DMA avant la prise de {rid:04x} : {b:?}"));
-    }
     Ok(titre)
 }
 
@@ -345,7 +405,7 @@ impl Titre {
                 r: Unites(core::slice::from_ref(&i.regs)),
                 x: i.irq.as_mut().expect("garde sans interruptions fermées"),
                 racine: i.racine,
-                d: &mut e.as_mut().expect("titre sans garde").domaines[self.rang].0,
+                d: &mut e.as_mut().expect("titre sans garde").places[self.rang].d,
                 t,
                 q,
             })
@@ -380,43 +440,46 @@ impl Titre {
     /// À appeler avant de croire une réponse de la carte. Un accès refusé, ou
     /// un refus perdu, rend la session fausse jusqu'à sa fermeture.
     pub(crate) fn saine(&self) -> bool {
-        let (b, total) = {
-            let _v = VERROU.lock();
-            INSTALLEES.avec(|v| ETAT.avec(|e| {
-                let i = &mut v[self.unite];
-                let mut r = Unites(core::slice::from_ref(&i.regs));
-                let b = i.irq.as_ref().and_then(|x| irq_carte::relever(&mut r, 0, x, self.rid, false));
-                let e = e.as_mut().expect("titre sans garde");
-                e.etrangers += b.map_or(0, |b| b.etrangers as u64);
-                (b, e.etrangers)
-            }))
-        };
-        let Some(b) = b else { return false };
-        if b.etrangers != 0 && total <= 16 {
-            log(format_args!("GARDE DMA acces refuse a {:04x}, etranger a {:04x} (total {total})", b.emetteur, self.rid));
-        }
-        b.propres == 0 && !b.perdus
+        matches!(self.compte(), Some((0, false)))
     }
 
-    /// Carte coupée d'abord. Ferme le domaine, attend la fin des accès, retire
-    /// toutes les pages. Les cadres ne sont rendus au noyau que sur `Ok`.
-    pub(crate) fn fermer(&mut self) -> Result<(), Refus> {
-        if maitre(self.rid) {
-            return Err(Refus::Protection);
-        }
-        self.derouter()?;
-        let rid = self.rid;
-        let b = self.sur(|mut a| {
+    /// Refus de VT-d à cette carte depuis sa prise, et compte perdu.
+    fn compte(&self) -> Option<(usize, bool)> {
+        let _v = VERROU.lock();
+        INSTALLEES.avec(|v| ETAT.avec(|e| {
+            let e = e.as_mut().expect("titre sans garde");
+            e.recolter(&v[self.unite], self.unite)?;
+            Some((e.places[self.rang].refus, e.places[self.rang].perdu))
+        }))
+    }
+
+    /// Retire le domaine et attend la fin des accès. Les pages restent posées
+    /// dans les tables, désormais hors d'atteinte.
+    fn isoler(&mut self) -> Result<(), Refus> {
+        self.sur(|mut a| {
             a.d.fermer(a.t, a.racine)?;
-            a.vider()?;
+            a.vider()
+        })
+    }
+
+    /// Retire toujours le domaine, même si la carte refuse d'être coupée ou a
+    /// disparu, puis attend la fin des accès et retire toutes les pages. Les
+    /// cadres ne sont rendus au noyau que sur `Ok`, qui dit aussi si VT-d n'a
+    /// rien refusé de toute la session.
+    pub(crate) fn fermer(&mut self) -> Result<bool, Refus> {
+        let coupee = !maitre(self.rid);
+        self.isoler()?;
+        let voie = self.derouter();
+        self.sur(|mut a| {
             a.d.tout_oter(a.t);
-            a.t.vider();
-            irq_carte::relever(&mut a.r, 0, a.x, rid, true).ok_or(Refus::Protection)
+            a.vider()
         })?;
-        if b != Default::default() {
-            log(format_args!("GARDE DMA fermeture de {rid:04x} : {b:?}"));
+        let (refus, perdu) = self.compte().ok_or(Refus::Protection)?;
+        if refus != 0 || perdu {
+            log(format_args!("GARDE DMA fermeture de {:04x} : refus={refus} compte_perdu={perdu}", self.rid));
         }
-        Ok(())
+        voie?;
+        if coupee { Ok(refus == 0 && !perdu) } else { Err(Refus::Protection) }
     }
 
     /// Route l'unique interruption de la carte vers un vecteur du BSP.
@@ -442,14 +505,15 @@ impl Titre {
     }
 
     /// Rend le domaine fermé. Un autre pilote pourra le prendre.
-    pub(crate) fn rendre(self) {
+    pub(crate) fn rendre(mut self) {
         assert!(self.voie.is_none() && !self.irq_a_vider);
         let _v = VERROU.lock();
         INSTALLEES.avec(|v| ETAT.avec(|e| TABLES.avec(|t| {
-            let (d, pris) = &mut e.as_mut().expect("titre sans garde").domaines[self.rang];
-            assert!(d.posees() == 0 && !d.ouvert(t, v[self.unite].racine), "domaine rendu ouvert");
-            *pris = false;
+            let p = &mut e.as_mut().expect("titre sans garde").places[self.rang];
+            assert!(p.d.posees() == 0 && !p.d.ouvert(t, v[self.unite].racine), "domaine rendu ouvert");
+            p.pris = false;
         })));
+        self.rendu = true;
     }
 
     /// Cadres des tables, pour les témoins de qualification.

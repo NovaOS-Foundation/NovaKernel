@@ -82,20 +82,24 @@ impl Registres for Unites<'_> {
 
 /// Cadres DMA épinglés pour toujours : ils portent la racine active.
 struct Tables(Vec<Frame>);
+fn vider_cadre(f: &Frame) {
+    // Sûreté : lignes d'un cadre privé, projeté pour toujours. Les barrières
+    // ordonnent les vidages après les écritures et avant toute commande VT-d.
+    unsafe {
+        core::arch::x86_64::_mm_mfence();
+        for o in (0..4096).step_by(64) {
+            core::arch::x86_64::_mm_clflush((f.mem.base() + o) as *const u8);
+        }
+        core::arch::x86_64::_mm_mfence();
+    }
+}
 impl Tables {
     fn cadre(&self, pa: u64) -> Frame {
         *self.0.iter().find(|f| f.pa == pa).expect("table étrangère")
     }
     /// Les unités du Dynabook ne sondent pas les caches (ECAP.C nul).
     fn vider(&self) {
-        for f in &self.0 {
-            for o in (0..4096).step_by(64) {
-                // Sûreté : ligne d'un cadre privé, projeté pour toujours.
-                unsafe { core::arch::x86_64::_mm_clflush((f.mem.base() + o) as *const u8) }
-            }
-        }
-        // Sûreté : ordonne les vidages avant la première commande VT-d.
-        unsafe { core::arch::x86_64::_mm_mfence() }
+        self.0.iter().for_each(vider_cadre);
     }
 }
 impl Cadres for Tables {
@@ -105,6 +109,9 @@ impl Cadres for Tables {
         for o in (0..4096).step_by(8) {
             f.mem.w64(o, 0);
         }
+        // En mémoire avant d'être reliée : une unité qui ne sonde pas les caches
+        // y lirait sinon l'ancien contenu du cadre comme une table.
+        vider_cadre(&f);
         self.0.push(f);
         Some(f.pa)
     }
@@ -167,7 +174,8 @@ fn ouvrir_ecrans(
         }
         let ici = |refus| Etape { unite: r.unite, refus };
         let classe = pci_ports::port(r.rid, 8, 4, None) >> 24;
-        let affichage = classe == 3;
+        // Seul l'écran intégré est sur le bus zéro.
+        let affichage = classe == 3 && r.rid >> 8 == 0;
         log(format_args!(
             "GARDE DMA reservation rid={:x} classe={classe:x} {:x}-{:x} {}",
             r.rid, r.plage.debut, r.plage.fin, if affichage { "ouverte" } else { "refusee" }

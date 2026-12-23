@@ -322,31 +322,31 @@ fn journal_releve_sans_masquer_ni_confondre() {
     b.regs[u].insert(CAP, 0x40 << 24 | 1 << 40);
     let (moi, autre) = (0xa0, 0xfa);
     let note = |b: &mut Banc, i: usize, rid: u16| { b.regs[u].insert(0x408 + 16 * i, 1 << 63 | u64::from(rid)); };
-    let vide = Bilan::default();
-    assert_eq!(relever(&mut b, u, &v[u], moi, false), Some(vide));
-    // Une autre carte : comptée, acquittée, sans effet sur la mienne.
-    note(&mut b, 0, autre);
-    assert_eq!(relever(&mut b, u, &v[u], moi, false), Some(Bilan { etrangers: 1, emetteur: autre, ..vide }));
-    assert_eq!(relever(&mut b, u, &v[u], moi, false), Some(vide));
-    // La mienne : persiste jusqu'au solde.
-    note(&mut b, 1, moi);
-    for _ in 0..2 {
-        assert_eq!(relever(&mut b, u, &v[u], moi, false), Some(Bilan { propres: 1, ..vide }));
+    fn lire(b: &mut Banc, x: &Unite) -> Option<(Vec<u16>, bool)> {
+        let mut v = Vec::new();
+        recolter(b, 1, x, |rid| v.push(rid)).map(|p| (v, p))
     }
+    assert_eq!(lire(&mut b, &v[u]), Some((vec![], false)));
+    // Deux cartes actives : chaque refus est rendu à son auteur, une seule fois.
+    note(&mut b, 0, autre);
+    note(&mut b, 1, moi);
+    assert_eq!(lire(&mut b, &v[u]), Some((vec![autre, moi], false)));
+    assert_eq!(lire(&mut b, &v[u]), Some((vec![], false)));
+    // Un débordement est signalé, puis acquitté.
+    note(&mut b, 0, moi);
     b.regs[u].insert(FSTS, 1);
-    assert_eq!(relever(&mut b, u, &v[u], moi, false), Some(Bilan { propres: 1, perdus: true, ..vide }));
-    assert_eq!(relever(&mut b, u, &v[u], moi, true), Some(Bilan { propres: 1, perdus: true, ..vide }));
-    assert_eq!(relever(&mut b, u, &v[u], moi, false), Some(vide));
+    assert_eq!(lire(&mut b, &v[u]), Some((vec![moi], true)));
+    assert_eq!(lire(&mut b, &v[u]), Some((vec![], false)));
     // File en erreur, traduction retirée ou journal hors de portée : jamais sain.
     b.regs[u].insert(FSTS, 0x10);
-    assert_eq!(relever(&mut b, u, &v[u], moi, true), None);
+    assert_eq!(lire(&mut b, &v[u]), None);
     b.regs[u].insert(FSTS, 0);
     let g = b.regs[u][&GSTS];
     b.regs[u].insert(GSTS, g & !u64::from(TE));
-    assert_eq!(relever(&mut b, u, &v[u], moi, true), None);
+    assert_eq!(lire(&mut b, &v[u]), None);
     b.regs[u].insert(GSTS, g);
     assert_eq!(masquer_fautes(&mut b, u), Ok(()));
     b.regs[u].insert(CAP, 0x3ff << 24);
-    assert_eq!(relever(&mut b, u, &v[u], moi, true), None);
+    assert_eq!(lire(&mut b, &v[u]), None);
     assert!(!journal_lisible(&mut b, u) && masquer_fautes(&mut b, u) == Err(Refus::Capacite));
 }

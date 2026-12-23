@@ -8,7 +8,7 @@
 //! désigné par le chargeur est énuméré. Les hubs ne sont pas pris en charge.
 //!
 //! Aucune adresse n'est fournie par un appelant : les pages DMA viennent de la
-//! plate-forme et restent épinglées jusqu'à l'arrêt.
+//! plate-forme, qui ne les reprend qu'une fois le domaine DMA fermé.
 
 extern crate alloc;
 pub type Resultat<T> = Result<T, &'static str>;
@@ -325,6 +325,8 @@ pub struct Xhci<P: Plateforme> {
     pub vitesse: Option<Vitesse>,
     pub port: u8,
     pub mps0: u32,
+    /// Octets non reçus de la dernière phase de données.
+    manque: u32,
     pub version: u16,
     pub scratchpads: u32,
     pub prise_bios: &'static str,
@@ -493,8 +495,12 @@ impl<P: Plateforme> Xhci<P> {
         }
         p.ecrire32(op, 1 << 1);
         let debut = p.ms();
+        // Contrôleurs Intel : aucun registre ne doit être lu pendant 1 ms après
+        // HCRST, sinon la machine peut se figer. 2 à 3 ms au compteur ici.
+        while p.ms().wrapping_sub(debut) < 3 {
+            p.pause();
+        }
         loop {
-            // Certains contrôleurs Intel exigent une pause avant la première lecture.
             p.pause();
             if p.lire32(op) & (1 << 1) == 0 && p.lire32(op + 4) & (1 << 11) == 0 {
                 break;
@@ -555,6 +561,7 @@ impl<P: Plateforme> Xhci<P> {
             vitesse: None,
             port: 0,
             mps0: 0,
+            manque: 0,
             version,
             scratchpads,
             prise_bios,
@@ -640,8 +647,12 @@ impl<P: Plateforme> Xhci<P> {
     fn attendre_trb(&mut self, genre: u32, trb: u64, delai_ms: u64) -> Resultat<Evenement> {
         let debut = self.p.ms();
         loop {
-            let reste = delai_ms.saturating_sub(self.p.ms().wrapping_sub(debut));
-            let e = self.evenement(reste.max(1))?;
+            let passe = self.p.ms().wrapping_sub(debut);
+            // Un contrôleur qui émet sans fin ne prolonge pas l'attente.
+            if passe > delai_ms {
+                return Err("delai d'evenement xHCI expire");
+            }
+            let e = self.evenement((delai_ms - passe).max(1))?;
             if e.genre == genre && e.trb == trb {
                 return Ok(e);
             }
@@ -650,6 +661,7 @@ impl<P: Plateforme> Xhci<P> {
                 if e.code != CC_SUCCES && e.code != CC_COURT {
                     return Ok(e);
                 }
+                self.manque = e.reste;
             }
         }
     }
@@ -791,6 +803,11 @@ impl<P: Plateforme> Xhci<P> {
         let tampon = if entree { self.recu } else { self.envoi };
         let setup = u64::from_le_bytes(requete);
         let trt = if longueur == 0 { 0 } else if entree { 3 } else { 2 };
+        // Rien d'un transfert précédent ne doit passer pour cette réponse.
+        if entree {
+            self.recu.effacer();
+        }
+        self.manque = 0;
         let anneau = self.ep0.as_mut().ok_or("endpoint 0 absent")?;
         anneau.pousser([
             setup as u32,
@@ -803,7 +820,8 @@ impl<P: Plateforme> Xhci<P> {
                 tampon.phys as u32,
                 (tampon.phys >> 32) as u32,
                 u32::from(longueur),
-                (T_DATA << 10) | (u32::from(entree) << 16),
+                // ISP : une réponse courte est signalée, avec ce qui manque.
+                (T_DATA << 10) | (u32::from(entree) << 16) | (1 << 2),
             ]);
         }
         let statut_entree = longueur == 0 || !entree;
@@ -817,13 +835,16 @@ impl<P: Plateforme> Xhci<P> {
         if e.code != CC_SUCCES {
             return Err("transfert de controle en erreur");
         }
-        Ok(usize::from(longueur))
+        Ok(usize::from(longueur).saturating_sub(self.manque as usize))
     }
 
     /// Lit un descripteur standard.
     pub fn descripteur(&mut self, genre: u8, longueur: u16) -> Resultat<alloc::vec::Vec<u8>> {
         let l = longueur.to_le_bytes();
         let n = self.controle([0x80, 6, 0, genre, 0, 0, l[0], l[1]], true, longueur)?;
+        if n != usize::from(longueur) {
+            return Err("descripteur USB plus court qu'annonce");
+        }
         Ok(self.recu.octets()[..n].to_vec())
     }
 

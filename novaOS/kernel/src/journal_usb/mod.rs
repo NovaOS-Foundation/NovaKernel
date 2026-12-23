@@ -52,28 +52,33 @@ fn maitre(rid: u16, oui: bool) -> bool {
 }
 
 impl Drop for Noyau {
-    /// Sur toute issue : bus coupé, domaine fermé, puis cadres rendus. Une
-    /// fermeture non prouvée garde les cadres épinglés et la carte condamnée.
     fn drop(&mut self) {
-        let Some(mut titre) = self.titre.take() else { return };
-        if !maitre(self.rid, false) {
-            crate::hal::log(format_args!("USB {:04x} : bus mastering non coupe, cadres gardes", self.rid));
-            return;
-        }
-        match titre.fermer() {
-            Ok(()) => {
-                titre.rendre();
-                crate::hal::log(format_args!("USB {:04x} : domaine ferme, {} pages rendues", self.rid, self.pages.len()));
-                // Sûreté : domaine retiré, traductions vidées et confirmées. Les
-                // anneaux qui pointent ces pages finissent avec le pilote.
-                self.pages.drain(..).for_each(|pa| unsafe { crate::memory::release_dma(pa) });
-            }
-            Err(e) => crate::hal::log(format_args!("USB {:04x} : fermeture non prouvee {e:?}, cadres gardes", self.rid)),
-        }
+        let _ = self.clore();
     }
 }
 
 impl Noyau {
+    /// Sur toute issue : bus coupé, domaine fermé, puis cadres rendus. Une
+    /// fermeture non prouvée garde les cadres épinglés et la carte condamnée.
+    /// Un accès refusé pendant la session, même tardif, en fait un échec.
+    fn clore(&mut self) -> Resultat<()> {
+        let Some(mut titre) = self.titre.take() else { return Ok(()) };
+        maitre(self.rid, false);
+        match titre.fermer() {
+            Ok(saine) => {
+                titre.rendre();
+                crate::hal::log(format_args!("USB {:04x} : domaine ferme, {} pages rendues, saine={saine}", self.rid, self.pages.len()));
+                // Sûreté : domaine retiré, traductions vidées et confirmées. Le
+                // pilote n'utilise plus ses anneaux après cet appel.
+                self.pages.drain(..).for_each(|pa| unsafe { crate::memory::release_dma(pa) });
+                if saine { Ok(()) } else { Err("acces memoire interdit tente par le controleur USB") }
+            }
+            Err(e) => {
+                crate::hal::log(format_args!("USB {:04x} : fermeture non prouvee {e:?}, cadres gardes", self.rid));
+                Err("fermeture DMA du controleur USB non prouvee")
+            }
+        }
+    }
     fn etendre(&mut self, octets: usize) -> Resultat<()> {
         let pages = octets.div_ceil(4096);
         if pages > FENETRE_PAGES {
@@ -168,6 +173,9 @@ struct Scsi<'a> {
     x: &'a mut Xhci<Noyau>,
     lun: u8,
     tag: u32,
+    /// Octets réellement passés pendant la dernière phase de données, comptés
+    /// par le contrôleur. Le résidu du CSW, faux sur certaines clés, est ignoré.
+    passes: usize,
 }
 
 impl Scsi<'_> {
@@ -185,8 +193,12 @@ impl Scsi<'_> {
         if c != CC_SUCCES {
             return Err("CBW refuse");
         }
+        self.passes = 0;
         if !donnees.is_empty() {
-            let (c, _) = self.x.bulk(entree, donnees)?;
+            let (c, reste) = self.x.bulk(entree, donnees)?;
+            if c == CC_SUCCES || c == CC_COURT {
+                self.passes = donnees.len().saturating_sub(reste as usize);
+            }
             if c == CC_STALL {
                 self.x.lever_stall(entree)?;
             } else if c != CC_SUCCES && c != CC_COURT {
@@ -233,7 +245,7 @@ impl Scsi<'_> {
 
     fn capacite(&mut self) -> Resultat<(u64, u32)> {
         let mut r = [0u8; 8];
-        if self.commande(&[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], true, &mut r)? != 0 {
+        if self.commande(&[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], true, &mut r)? != 0 || self.passes != 8 {
             return Err("READ CAPACITY refuse");
         }
         let dernier = u32::from_be_bytes(r[..4].try_into().unwrap());
@@ -251,24 +263,44 @@ impl Scsi<'_> {
         let lba = u32::try_from(lba).map_err(|_| "LBA hors READ(10)")?;
         let l = lba.to_be_bytes();
         let k = (n as u16).to_be_bytes();
+        tampon.fill(0);
         if self.commande(&[0x28, 0, l[0], l[1], l[2], l[3], 0, k[0], k[1], 0], true, tampon)? != 0 {
             return Err("READ(10) refuse");
+        }
+        // Une lecture courte ferait passer un secteur écrit pour vierge.
+        if self.passes != tampon.len() {
+            return Err("READ(10) incomplet");
         }
         Ok(())
     }
 }
 
 /// Transport natif : WRITE(10), SYNCHRONIZE CACHE(10) puis READ(10) comparé.
-/// Une clé qui refuse le vidage de cache (ILLEGAL REQUEST) reste admise :
-/// la relecture octet par octet est alors la seule preuve, et c'est signalé.
+/// Une clé qui refuse le vidage de cache (ILLEGAL REQUEST) reste admise, mais
+/// sa relecture peut venir de son cache interne : durabilité non prouvée, dit
+/// à l'écran. Tout est relu une seconde fois à la fin.
 struct Natif<'a> {
     scsi: Scsi<'a>,
     origine: Origine,
     sans_flush: bool,
     motif: Option<String>,
+    /// Position, longueur et CRC de chaque écriture, la dernière faisant foi.
+    ecrits: alloc::vec::Vec<(u64, usize, u32)>,
 }
 
 impl Natif<'_> {
+    /// Relit toute l'écriture, longtemps après chaque bloc.
+    fn relire_tout(&mut self) -> Resultat<()> {
+        let mut tampon = [0u8; 2048];
+        for &(lba, n, crc) in &self.ecrits {
+            let t = &mut tampon[..n];
+            self.scsi.lire(lba, t)?;
+            if reservation::crc32(t) != crc {
+                return Err("relecture finale differente");
+            }
+        }
+        Ok(())
+    }
     fn echec(&mut self, etape: &str, sense: Option<[u8; 3]>) -> Refus {
         self.motif = Some(match sense {
             Some([k, a, q]) => format!("{etape} refuse | sense {k:x}/{a:02x}/{q:02x}"),
@@ -307,7 +339,8 @@ impl courtier::Transport for Natif<'_> {
         let t = &mut tampon[..data.len()];
         t.copy_from_slice(data);
         match self.scsi.commande(&[0x2a, 0, lba[0], lba[1], lba[2], lba[3], 0, n[0], n[1], 0], false, t) {
-            Ok(0) => {}
+            Ok(0) if self.scsi.passes == data.len() => {}
+            Ok(0) => { self.motif = Some("WRITE(10) incomplet".into()); return Err(Refus::Quarantaine); }
             Ok(_) => { let s = self.scsi.sense(); return Err(self.echec("WRITE(10)", s)); }
             Err(e) => { self.motif = Some(format!("WRITE(10) | {e}")); return Err(Refus::Quarantaine); }
         }
@@ -325,13 +358,22 @@ impl courtier::Transport for Natif<'_> {
         let relu = &mut tampon[..data.len()];
         relu.fill(0);
         match self.scsi.commande(&[0x28, 0, lba[0], lba[1], lba[2], lba[3], 0, n[0], n[1], 0], true, relu) {
-            Ok(0) => {}
+            Ok(0) if self.scsi.passes == data.len() => {}
+            Ok(0) => { self.motif = Some("READ(10) incomplet".into()); return Err(Refus::Quarantaine); }
             Ok(_) => { let s = self.scsi.sense(); return Err(self.echec("READ(10)", s)); }
             Err(e) => { self.motif = Some(format!("READ(10) | {e}")); return Err(Refus::Quarantaine); }
         }
         if relu != data {
             self.motif = Some(format!("relecture differente au LBA {}", p.lba));
             return Err(Refus::Quarantaine);
+        }
+        let ecrit = (p.lba, data.len(), reservation::crc32(data));
+        match self.ecrits.iter_mut().find(|e| e.0 == p.lba) {
+            Some(e) => *e = ecrit,
+            None => {
+                self.ecrits.try_reserve(1).map_err(|_| Refus::Geometrie)?;
+                self.ecrits.push(ecrit);
+            }
         }
         Ok(())
     }
@@ -351,6 +393,8 @@ fn session(rid: u16) -> [u8; 16] {
 pub(crate) struct Depot {
     pub numero: u16,
     pub octets: usize,
+    /// La clé a vidé son cache à la demande.
+    pub durable: bool,
 }
 
 /// Exporte le diagnostic sur la clé d'origine. `statut` reçoit chaque étape pour l'écran.
@@ -396,9 +440,9 @@ pub(crate) fn exporter(
     }
     // Registres lisibles, INTx masqué, bus encore coupé : il n'est ouvert
     // qu'une fois le contrôleur réinitialisé et ses pages accordées.
+    let titre = permanente::prendre(rid).map_err(|_| "protection DMA absente ou refusee pour ce controleur")?;
     let commande = pci(4, 2, None);
     pci(4, 2, Some((commande & !4 | 0x2 | (1 << 10)) & 0xffff));
-    let titre = permanente::prendre(rid).map_err(|_| "protection DMA absente ou refusee pour ce controleur")?;
     let hz = if tsc_hz != 0 { tsc_hz } else { crate::hal::timer::counter_hz() };
     let mut n = Noyau { va: FENETRE as usize, taille: 0, pa: base, hz_ms: (hz / 1000).max(1), rid, titre: Some(titre), pages: alloc::vec::Vec::new(), hors: core::cell::Cell::new(false) };
     n.etendre(4096)?;
@@ -441,7 +485,7 @@ pub(crate) fn exporter(
         ));
         x.configurer(&interface)?;
         let lun = o.lun.unwrap_or(0);
-        let mut scsi = Scsi { x: &mut x, lun, tag: 0 };
+        let mut scsi = Scsi { x: &mut x, lun, tag: 0, passes: 0 };
         scsi.pret()?;
         let (blocs, taille) = scsi.capacite()?;
         if taille != SECTEUR as u32 || blocs != o.blocs {
@@ -477,7 +521,7 @@ pub(crate) fn exporter(
         };
         let plage = |e: Etendue| Plage { lba: e.lba, blocs: e.blocs };
         let rapport = rapport(&origine, verdict, cpu, (vendeur, produit), vitesse.nom())?;
-        let mut transport = Natif { scsi, origine, sans_flush: false, motif: None };
+        let mut transport = Natif { scsi, origine, sans_flush: false, motif: None, ecrits: alloc::vec::Vec::new() };
         let r = depot::publier(
             &mut transport,
             depot::Reservation {
@@ -490,7 +534,7 @@ pub(crate) fn exporter(
             usize::MAX,
         );
         if transport.sans_flush {
-            statut("Cle sans SYNCHRONIZE CACHE | durabilite prouvee par relecture seule");
+            statut("Cle sans vidage de cache | durabilite non prouvee");
         }
         let r = match r {
             Ok(r) => r,
@@ -504,11 +548,14 @@ pub(crate) fn exporter(
                 return Err("ecriture interrompue | detail ligne precedente");
             }
         };
-        Ok(Depot { numero, octets: r.octets })
+        transport.relire_tout()?;
+        Ok(Depot { numero, octets: r.octets, durable: !transport.sans_flush })
     })();
     let arret = x.arreter();
+    let cloture = x.p.clore();
     let d = r?;
     arret?;
+    cloture?;
     Ok(d)
 }
 

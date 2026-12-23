@@ -4,9 +4,9 @@
 //! mastering après la remise : un tel maître pourrait encore écrire dans des
 //! cadres que NovaOS réemploie. Au démarrage, sur le BSP seul et avant le
 //! premier processus, le noyau parcourt la hiérarchie PCI du segment 0 et coupe
-//! le bit Bus Master Enable de chaque fonction terminale. Il ne touche pas aux
-//! ponts : sans maître terminal derrière eux, ils ne relaient aucun DMA. Le
-//! chargeur NovaOS les a coupés ; la garde permanente rouvre le seul chemin
+//! le bit Bus Master Enable de chaque fonction terminale. Sous VT-d,
+//! il ne touche pas aux ponts ; sans VT-d, il les coupe aussi. Le chargeur
+//! NovaOS les a déjà coupés ; la garde permanente rouvre le seul chemin
 //! d'une carte admise.
 //!
 //! Aucun pilote du profil ordinaire ne réactive le DMA hors d'un domaine IOMMU
@@ -46,12 +46,13 @@ struct Bilan {
     fonctions: u32,
     coupees: u32,
     ponts: u32,
+    ponts_ouverts: u32,
     echecs: u32,
     /// Pont hôte ou ISA dont le bit est câblé : pas de moteur DMA derrière.
     cables: u32,
 }
 
-fn parcourir(bus: u8, ecrans: &[u16], bilan: &mut Bilan, vus: &mut [u64; 4]) {
+fn parcourir(bus: u8, ecrans: &[u16], protege: bool, bilan: &mut Bilan, vus: &mut [u64; 4]) {
     // Un bus n'est visité qu'une fois, même si un pont mal configuré y renvoie.
     let (mot, bit) = (usize::from(bus) / 64, bus % 64);
     if vus[mot] & (1 << bit) != 0 {
@@ -65,7 +66,8 @@ fn parcourir(bus: u8, ecrans: &[u16], bilan: &mut Bilan, vus: &mut [u64; 4]) {
                 continue;
             };
             if id & 0xffff == 0xffff {
-                if func == 0 {
+                // Le bus de la puce est lu en entier, même sans fonction 0.
+                if func == 0 && bus != 0 {
                     break;
                 }
                 continue;
@@ -99,9 +101,21 @@ fn parcourir(bus: u8, ecrans: &[u16], bilan: &mut Bilan, vus: &mut [u64; 4]) {
                 }
             } else {
                 bilan.ponts += 1;
+                // Sans VT-d, un pont coupé arrête aussi une carte branchée plus
+                // tard ou qui ignorerait son propre bit. Aucun pilote n'en a besoin.
+                #[cfg(target_arch = "x86_64")]
+                if !protege {
+                    let c = lire(bus, dev, func, 4).map_or(0, |v| v as u16);
+                    ecrire_commande(bus, dev, func, c & !BUS_MASTER);
+                    if lire(bus, dev, func, 4).is_none_or(|v| v as u16 & BUS_MASTER != 0) {
+                        bilan.ponts_ouverts += 1;
+                    }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                let _ = protege;
                 if let Some(secondaire) = lire(bus, dev, func, 0x18).map(|v| (v >> 8) as u8) {
                     if secondaire > bus {
-                        parcourir(secondaire, ecrans, bilan, vus);
+                        parcourir(secondaire, ecrans, protege, bilan, vus);
                     }
                 }
             }
@@ -118,15 +132,15 @@ fn parcourir(bus: u8, ecrans: &[u16], bilan: &mut Bilan, vus: &mut [u64; 4]) {
 pub(crate) fn fermer(ecrans: &[u16], protege: bool) {
     let mut bilan = Bilan::default();
     let mut vus = [0u64; 4];
-    parcourir(0, ecrans, &mut bilan, &mut vus);
+    parcourir(0, ecrans, protege, &mut bilan, &mut vus);
     // Un PC peut avoir d'autres bus racines, qu'aucun pont n'annonce.
     #[cfg(target_arch = "x86_64")]
     for bus in 1..=255u8 {
-        parcourir(bus, ecrans, &mut bilan, &mut vus);
+        parcourir(bus, ecrans, protege, &mut bilan, &mut vus);
     }
     log(format_args!(
-        "DMA ferme par defaut : fonctions={} maitres_coupes={} ponts={} echecs={} cables={}",
-        bilan.fonctions, bilan.coupees, bilan.ponts, bilan.echecs, bilan.cables
+        "DMA ferme par defaut : fonctions={} maitres_coupes={} ponts={} echecs={} cables={} ponts_ouverts={}",
+        bilan.fonctions, bilan.coupees, bilan.ponts, bilan.echecs, bilan.cables, bilan.ponts_ouverts
     ));
     assert!(
         protege || bilan.echecs == 0 || bilan.fonctions == 0,

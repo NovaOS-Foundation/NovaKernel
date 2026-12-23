@@ -1316,7 +1316,8 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
         })();
         match tentative {
             Ok(d) => {
-                afficher(&mut console, &format!("NOVALOGS BOOT{:04} | journal ecrit et relu sur la cle | {} octets", d.numero, d.octets));
+                afficher(&mut console, &format!("NOVALOGS BOOT{:04} | journal ecrit et relu sur la cle | {} octets{}", d.numero, d.octets,
+                    if d.durable { "" } else { " | cle sans vidage de cache, attendre 30 s avant l'arret" }));
                 true
             }
             Err(m) => { afficher(&mut console, &format!("NOVALOGS REFUS | {m} | photographier cet ecran")); false }

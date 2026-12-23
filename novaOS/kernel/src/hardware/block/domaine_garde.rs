@@ -108,7 +108,7 @@ impl Domain {
         if self.titre.saine() { Ok(()) } else { Err(Error::Fault) }
     }
     pub fn stop(&mut self, _: &Pages) -> Result<()> {
-        self.titre.fermer().map_err(|_| Error::Quarantine)
+        self.titre.fermer().map(|_| ()).map_err(|_| Error::Quarantine)
     }
     pub fn garer(self) {
         self.titre.rendre();

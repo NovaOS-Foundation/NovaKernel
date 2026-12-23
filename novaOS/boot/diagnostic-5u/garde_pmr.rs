@@ -209,7 +209,7 @@ fn prendre(r: &mut impl Registres, u: usize, a: &Attendu) -> Result<(), Refus> {
     }
     let cap = r.lire64(u, CAP);
     let iotlb = registre_iotlb(r.lire64(u, ECAP));
-    let drains = ((cap >> 54) & 1) << 49 | ((cap >> 55) & 1) << 48;
+    let drains = ((cap >> 54) & 1) << 48 | ((cap >> 55) & 1) << 49;
     r.ecrire64(u, iotlb, 1 << 63 | 1 << 60 | drains);
     if !r.attendre(|r| r.lire64(u, iotlb) >> 63 == 0) {
         return Err(Refus::Delai);
