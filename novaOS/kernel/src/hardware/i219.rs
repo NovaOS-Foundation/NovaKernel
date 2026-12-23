@@ -12,7 +12,7 @@ use crate::{boot, boot_id, hal::log, memory};
 use core::sync::atomic::{AtomicU32, Ordering, fence};
 use novaos_vtd_multi::{
     garde_pmr::Plage,
-    prise_i219::{Carte, Etat, Faute, Issue, cycle},
+    prise_i219::{Carte, Etat, Faute, Issue, Lien, cycle},
     titre_carte::{Cliche, Guichet, OCTETS, PAGES, RID, Refus, Titre, Usage},
 };
 
@@ -31,6 +31,8 @@ const USAGE: Usage = if cfg!(all(feature = "releve-i219", not(feature = "prise-i
 
 /// L6a : ni MSI, ni route, ni bus mastering. L6b : un seul message.
 const AVEC_IRQ: bool = cfg!(any(not(feature = "prise-i219"), feature = "interruption-i219"));
+/// L6c : état du lien lu pendant la prise.
+const AVEC_LIEN: bool = cfg!(feature = "lien-i219");
 
 #[derive(Debug)]
 #[allow(dead_code)] // Champs lus par le journal.
@@ -59,15 +61,18 @@ fn cfg16_ecrire(o: usize, v: u16) {
 
 /// Position d'une capacité de la carte, liste bornée et sans boucle.
 fn capacite(id: u8) -> Option<usize> {
-    if cfg(RID, 4) & 1 << 20 == 0 {
+    capacite_de(RID, id)
+}
+fn capacite_de(rid: u16, id: u8) -> Option<usize> {
+    if cfg(rid, 4) & 1 << 20 == 0 {
         return None;
     }
-    let mut p = cfg(RID, 0x34) as usize & 0xfc;
+    let mut p = cfg(rid, 0x34) as usize & 0xfc;
     for _ in 0..48 {
         if p < 0x40 {
             return None;
         }
-        let c = cfg(RID, p);
+        let c = cfg(rid, p);
         if c as u8 == id {
             return Some(p);
         }
@@ -327,6 +332,18 @@ impl Carte for Session<'_> {
     fn interruption(&self) -> bool {
         AVEC_IRQ
     }
+    fn veut_lien(&self) -> bool {
+        AVEC_LIEN
+    }
+    fn lien(&mut self, l: Lien) {
+        noter(match l.debit() {
+            Some((d, plein)) => alloc::format!("LIEN ETABLI {d} Mb/s duplex {}", if plein { "integral" } else { "alterne" }),
+            None => "LIEN ABSENT".into(),
+        });
+        noter(alloc::format!("PHY 0:{:04x} 1:{:04x} 4:{:04x} 5:{:04x} 9:{:04x} 10:{:04x} | STATUS {:08x} | carte et PHY {}",
+            l.commande, l.etat, l.annonce, l.pair, l.annonce_giga, l.pair_giga, l.status,
+            if l.coherent() { "d'accord" } else { "EN DESACCORD" }));
+    }
     fn etape(&mut self, _nom: &'static str) {
         #[cfg(all(feature = "prise-i219", feature = "live-video-6a"))]
         crate::live_video::etape_dma(alloc::format!("I219 : {_nom}").as_bytes(), 0);
@@ -398,6 +415,22 @@ fn voisins() -> u64 {
         }
     });
     h
+}
+
+/// Fonctions qui partagent l'appareil de la carte : seules cibles possibles
+/// d'un accès direct avant VT-d. Sans capacité PCIe, aucune ne peut déclarer
+/// ACS. Lectures seulement.
+#[cfg(feature = "lien-i219")]
+fn noter_pairs() {
+    let mut l = alloc::string::String::from("Appareil 1f, CMD et PCIe :");
+    for f in 0..8u16 {
+        let rid = RID & !7 | f;
+        if cfg(rid, 0) as u16 != 0xffff {
+            let pcie = match capacite_de(rid, 0x10) { Some(_) => "oui", None => "non" };
+            l += &alloc::format!(" .{f} {:04x} {pcie}", cfg(rid, 4) as u16);
+        }
+    }
+    noter(l);
 }
 
 /// Lignes du relevé, gardées pour l'écran final.
@@ -491,6 +524,8 @@ pub(crate) fn demarrer() {
         assert!(garde_dma::intacte(), "garde DMA ou IRQ perdue pendant le relevé");
         return;
     }
+    #[cfg(feature = "lien-i219")]
+    noter_pairs();
     let r = if garde_dma::interruptions_fermees() { admettre() } else { Err(Arret::Garde) };
     let intacts = voisins() == avant;
     let fermee = (0..PAGES).all(|n| !memory::projetee(Fenetre::va(n)));

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Prise et restitution de l'I219 sans aucune trame (lot L5).
 //!
-//! Écritures possibles, et aucune autre : SWFLAG, une lecture PHY par MDIC, le
+//! Écritures possibles, et aucune autre : SWFLAG, des lectures PHY par MDIC, le
 //! masque d'interruptions, une cause d'interruption logicielle et le seul bit
 //! d'arrêt des accès maîtres de CTRL. Le firmware laisse la carte capable
 //! d'accès maîtres : ils sont arrêtés et leur vidange est prouvée avant tout
@@ -58,6 +58,11 @@ pub trait Carte {
     fn interruption(&self) -> bool {
         true
     }
+    /// Vrai : l'état du lien est lu pendant la prise et remis à `lien`.
+    fn veut_lien(&self) -> bool {
+        false
+    }
+    fn lien(&mut self, _lu: Lien) {}
     /// Annonce l'étape avant de l'exécuter : si la machine se fige, elle reste lisible.
     fn etape(&mut self, _nom: &'static str) {}
     fn lire(&mut self, o: usize) -> Result<u32, Faute>;
@@ -80,6 +85,33 @@ pub enum Issue {
     Refusee(Faute),
     /// La restitution n'a pas pu être prouvée.
     Perdue(Faute, Faute),
+}
+
+/// État du lien, lu sans rien changer : STATUS côté MAC, registres standard
+/// 0, 1, 4, 5, 9 et 10 côté PHY. Aucun sélecteur de page n'est écrit : les
+/// registres 0 à 15 n'en dépendent pas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lien {
+    pub status: u32,
+    pub commande: u16,
+    pub etat: u16,
+    pub annonce: u16,
+    pub pair: u16,
+    pub annonce_giga: u16,
+    pub pair_giga: u16,
+}
+impl Lien {
+    pub fn etabli(&self) -> bool {
+        self.status & 2 != 0
+    }
+    /// Débit en Mb/s et duplex intégral, si le lien est établi.
+    pub fn debit(&self) -> Option<(u32, bool)> {
+        self.etabli().then(|| (match self.status >> 6 & 3 { 0 => 10, 1 => 100, _ => 1000 }, self.status & 1 != 0))
+    }
+    /// Le MAC et le PHY disent la même chose.
+    pub fn coherent(&self) -> bool {
+        self.etabli() == (self.etat & 4 != 0)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,6 +225,18 @@ fn usage(c: &mut impl Carte, avant: Repos) -> Result<u32, Faute> {
     if id & !15 != PHY_ID {
         return Err(Faute::Phy);
     }
+    if c.veut_lien() {
+        c.etape("lecture du lien");
+        let mut r = [0u16; 7];
+        // Le registre 1 garde la dernière coupure : seule la seconde lecture compte.
+        for (v, n) in r.iter_mut().zip([0, 1, 1, 4, 5, 9, 10]) {
+            *v = phy(c, avant, n)? as u16;
+        }
+        let status = mot(c, STATUS)?;
+        c.lien(Lien {
+            status, commande: r[0], etat: r[2], annonce: r[3], pair: r[4], annonce_giga: r[5], pair_giga: r[6],
+        });
+    }
     if !c.interruption() {
         tenue(c, avant)?;
         return Ok(id);
@@ -270,6 +314,18 @@ pub fn cycle(c: &mut impl Carte) -> Issue {
         (Err(f), _) | (_, Err(f)) => return Issue::Refusee(f),
         _ => return Issue::Refusee(Faute::Verrou),
     };
+    // Négociation propre au PHY : attendue sans verrou et sans écriture. Son
+    // absence n'est pas une faute, elle est rapportée.
+    if c.veut_lien() {
+        c.etape("attente du lien");
+        for _ in 0..3 {
+            match c.attendre(|c| Ok(mot(c, STATUS)? & 2 != 0)) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(f) => return Issue::Refusee(f),
+            }
+        }
+    }
     c.etape("verrou");
     let r = c.ecrire(EXTCNF, avant.ext | SWFLAG).and_then(|()| usage(c, avant));
     c.etape("restitution");

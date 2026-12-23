@@ -19,6 +19,9 @@ struct Banc {
     phy: [u32; 2],
     mdic: u32,
     sans_irq: bool,
+    veut_lien: bool,
+    lien: Option<Lien>,
+    lus: [u32; 2],
 }
 fn banc() -> Banc {
     Banc {
@@ -28,6 +31,7 @@ fn banc() -> Banc {
         ]),
         ecrits: vec![], acces: 0, coupe: None, ouverte: false, ouvertures: 0, recues: 0,
         multiplicateur: 1, collant: false, maitre: (false, false), phy: [0x154, 0xa4], mdic: 1 << 28, sans_irq: false,
+        veut_lien: false, lien: None, lus: [0x7969, 0x796d],
     }
 }
 impl Banc {
@@ -47,6 +51,12 @@ impl Banc {
 impl Carte for Banc {
     fn interruption(&self) -> bool {
         !self.sans_irq
+    }
+    fn veut_lien(&self) -> bool {
+        self.veut_lien
+    }
+    fn lien(&mut self, l: Lien) {
+        self.lien = Some(l);
     }
     fn lire(&mut self, o: usize) -> Result<u32, Faute> {
         if !self.passe()? {
@@ -70,7 +80,14 @@ impl Carte for Banc {
             MDIC => {
                 assert_ne!(self.r[&EXTCNF] & SWFLAG, 0, "MDIC sans verrou");
                 assert_eq!(v >> 26, 2, "lecture seulement");
-                self.r.insert(MDIC, v | self.mdic | self.phy[(v >> 16 & 31) as usize - 2]);
+                let d = match v >> 16 & 31 {
+                    n @ 2..=3 => self.phy[n as usize - 2],
+                    0 => 0x1140,
+                    1 => { let d = self.lus[0]; self.lus[0] = self.lus[1]; d }
+                    4 => 0x0de1, 5 => 0xc1e1, 9 => 0x0200, 10 => 0x3800,
+                    n => panic!("registre PHY {n}"),
+                };
+                self.r.insert(MDIC, v | self.mdic | d);
             }
             CTRL => {
                 assert_eq!((self.r[&CTRL] ^ v) & !ARRET_MAITRE, 0, "seul l'arrêt maître peut changer");
@@ -179,6 +196,49 @@ fn prise_sans_interruption() {
         let mut b = neuf();
         f(&mut b);
         assert_eq!((cycle(&mut b), b.ouvertures), (attendu, 0));
+    }
+}
+
+/// L6c : neuf lectures PHY, aucune écriture de plus, ni MSI ni bus mastering.
+#[test]
+fn lecture_du_lien() {
+    let neuf = |status| {
+        let mut b = banc();
+        (b.sans_irq, b.veut_lien) = (true, true);
+        b.r.insert(STATUS, status);
+        b
+    };
+    for (status, lus, debit) in [
+        (0x4000_0083, [0x7969, 0x796d], Some((1000, true))), (0x4000_0043, [0x7969, 0x796d], Some((100, true))),
+        (0x4000_0002, [0x7969, 0x796d], Some((10, false))), (0x4000_0000, [0x7949, 0x7949], None),
+    ] {
+        let mut b = neuf(status);
+        b.lus = lus;
+        assert_eq!(cycle(&mut b), Issue::Rendue { phy: 0x0154_00a4 });
+        let l = b.lien.unwrap();
+        assert_eq!((l.debit(), l.coherent(), l.etat, l.pair), (debit, true, lus[1] as u16, 0xc1e1));
+        let mdic = |n: u32| (MDIC, 0x0840_0000 | n << 16);
+        assert_eq!(b.ecrits, [
+            (EXTCNF, 0x1234_0020), (CTRL, 0x1810_0244), mdic(2), mdic(3), mdic(0), mdic(1), mdic(1), mdic(4),
+            mdic(5), mdic(9), mdic(10), (IMC, u32::MAX), (CTRL, 0x1810_0240), (EXTCNF, 0x1234_0000),
+        ]);
+    }
+    // MAC et PHY en désaccord : rapporté, carte rendue.
+    let mut b = neuf(0x4000_0083);
+    b.lus = [0x7949, 0x7949];
+    assert!(matches!(cycle(&mut b), Issue::Rendue { .. }) && !b.lien.unwrap().coherent());
+    for status in [0x4000_0083, 0x4000_0000] {
+        let mut b = neuf(status);
+        cycle(&mut b);
+        for (n, dure) in (0..b.acces).flat_map(|n| [(n, false), (n, true)]) {
+            let mut b = neuf(status);
+            b.coupe = Some((n, dure));
+            let i = cycle(&mut b);
+            assert!(!matches!(i, Issue::Rendue { .. }) && b.ouvertures == 0, "accès {n}");
+            if matches!(i, Issue::Refusee(_)) {
+                assert_eq!((b.r[&EXTCNF], b.r[&CTRL]), (0x1234_0000, 0x1810_0240), "{n}");
+            }
+        }
     }
 }
 
