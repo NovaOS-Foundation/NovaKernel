@@ -26,6 +26,34 @@ static TABLES: Reserve<Tables> = Reserve::new(Tables(Vec::new()));
 /// arrêtent le noyau si un chemin l'oublie.
 static VERROU: Mutex<()> = Mutex::new(());
 
+/// Issue du démarrage, pour l'écran et le journal du diagnostic.
+#[cfg(feature = "novalogs-usb-ecriture")]
+static ISSUE: Reserve<Option<Result<(usize, usize, bool), Etape>>> = Reserve::new(None);
+
+/// Vrai si la protection posée au démarrage est encore en vigueur maintenant,
+/// relue dans chaque unité ; avec une ligne lisible dans les deux cas.
+#[cfg(feature = "novalogs-usb-ecriture")]
+pub(crate) fn constat() -> (bool, alloc::string::String) {
+    use alloc::format;
+    let issue = ISSUE.avec(|i| match i {
+        Some(Ok(v)) => Ok(*v),
+        Some(Err(e)) => Err(format!("{e:?}")),
+        None => Err("jamais posee".into()),
+    });
+    match issue {
+        Err(e) => (false, format!("Protection DMA ABSENTE | {e} | toutes les cartes restent coupees")),
+        Ok((unites, ecrans, continu)) => {
+            let _v = VERROU.lock();
+            let active = intacte();
+            let etrangers = ETAT.avec(|e| e.as_ref().map_or(0, |e| e.etrangers));
+            (active, format!(
+                "Protection DMA {} | VT-d {unites} unite(s), refus par defaut | ecran {ecrans} | des le chargeur : {} | refus d'autres cartes {etrangers}",
+                if active { "ACTIVE" } else { "PERDUE" }, if continu { "oui" } else { "non" }
+            ))
+        }
+    }
+}
+
 struct Prete {
     regs: Vec<Region>,
     attendus: Vec<Attendu>,
@@ -166,6 +194,8 @@ pub(crate) fn demarrer() {
         Ok(p) => p,
         Err(e) => {
             super::super::dma_ferme::fermer(&[], false);
+            #[cfg(feature = "novalogs-usb-ecriture")]
+            ISSUE.avec(|i| *i = Some(Err(Etape { unite: e.unite, refus: e.refus })));
             log(format_args!(
                 "GARDE DMA absente {e:?} : VT-d inutilisable, cartes PCI trouvees toutes coupees, ni disque ni USB"
             ));
@@ -200,6 +230,8 @@ pub(crate) fn demarrer() {
     };
     assert!(intacte(), "Garde DMA : traduction perdue après la pose");
     ETAT.avec(|e| *e = Some(Etat { base: p.base, table: p.table, domaines: Vec::new(), etrangers: 0 }));
+    #[cfg(feature = "novalogs-usb-ecriture")]
+    ISSUE.avec(|i| *i = Some(Ok((unites, p.ecrans.len(), continu))));
     log(format_args!(
         "GARDE DMA permanente unites={unites} politique=refus x2apic={} ecrans={} protegee_des_le_chargeur={continu} irq_jetees={jetees} adresses={:x}",
         p.x2, p.ecrans.len(), p.base

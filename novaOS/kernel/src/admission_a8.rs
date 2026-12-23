@@ -1277,7 +1277,8 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
     #[cfg(feature="photo-decodeurs")]
     if let Ok(inv)=&capture { detail_trafic(inv, |s|afficher(&mut console,s)); }
     #[cfg(feature="photo-decodeurs")]
-    let debut_photo = console.as_ref().map(|c|c.position_ligne());
+    #[cfg_attr(not(feature = "novalogs-usb-ecriture"), allow(unused_mut))]
+    let mut debut_photo = console.as_ref().map(|c|c.position_ligne());
     #[cfg(feature="photo-decodeurs")]
     {
         if let Ok(inv)=&capture { inv.traces.temps.lignes(cal[11],|s|afficher(&mut console,s)); photographie(inv, |s|afficher(&mut console,s)); }
@@ -1291,9 +1292,14 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
         }
     }
     // Écriture native sur la clé d'origine, après toutes les lignes à photographier.
-    // Un refus laisse le secours QR et l'écran inchangés.
+    // Un refus reste affiché avec sa raison, sans planche QR qui le cacherait.
     #[cfg(feature = "novalogs-usb-ecriture")]
     let enregistre = {
+        // L'écran final commence ici : court, et lisible sur une seule photo.
+        debut_photo = console.as_ref().map(|c| c.position_ligne());
+        afficher(&mut console, "--- Essai : protection DMA permanente ---");
+        let (_, ligne) = crate::hardware::garde_dma::permanente::constat();
+        afficher(&mut console, &ligne);
         let tentative = (|| {
             let brut = collecte.as_ref().ok_or("collecte desactivee")?.as_ref().map_err(|e| *e)?;
             let (o, _) = capture.as_ref().map_err(|e| *e)?.usb.as_ref().map_err(|e| *e)?;
@@ -1313,7 +1319,7 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
                 afficher(&mut console, &format!("NOVALOGS BOOT{:04} | journal ecrit et relu sur la cle | {} octets", d.numero, d.octets));
                 true
             }
-            Err(m) => { afficher(&mut console, &format!("NOVALOGS REFUS | {m} | secours QR")); false }
+            Err(m) => { afficher(&mut console, &format!("NOVALOGS REFUS | {m} | photographier cet ecran")); false }
         }
     };
     let ok = "VERDICT PASSIF OK | arret local | A8 ferme";
@@ -1321,7 +1327,7 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
         resultat = Err("journal RAM plein");
     }
     #[cfg(feature="collecte-pci")]
-    let optique = if let (false,Some(c),Some(collecte))=(enregistre,&mut console,collecte) {
+    let optique = if let (false,Some(c),Some(collecte))=(enregistre || cfg!(feature="novalogs-usb-ecriture"),&mut console,collecte) {
         crate::smp_stage!(Optical);
         match collecte.and_then(|data| c.exporter_qr(&data,qr_brut,cal[11])) {
             Ok(()) => {
@@ -1340,9 +1346,24 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
     let optique=false;
     crate::smp_stage!(Complete);
     let succes = resultat.is_ok();
-    let terminal = resultat.err().map(|m| format!("REFUS {m} | arret local"));
+    let terminal = resultat.err().map(|m| if cfg!(feature = "novalogs-usb-ecriture") {
+        format!("Autres controles, hors essai | {m}")
+    } else { format!("REFUS {m} | arret local") });
     let texte = terminal.as_deref().unwrap_or(ok);
     if optique {hal::log(format_args!("A8 {texte}"));} else {afficher(&mut console, texte);}
+    // Dernière ligne, relue dans les unités après l'écriture sur la clé.
+    #[cfg(feature = "novalogs-usb-ecriture")]
+    let succes = {
+        let _ = succes;
+        let (active, ligne) = crate::hardware::garde_dma::permanente::constat();
+        afficher(&mut console, &ligne);
+        afficher(&mut console, match (active, enregistre) {
+            (true, true) => "ESSAI REUSSI : protection DMA active, journal ecrit et relu sur la cle",
+            (true, false) => "ESSAI PARTIEL : protection DMA active, journal non ecrit",
+            (false, _) => "ESSAI NON REUSSI : protection DMA absente ou perdue",
+        });
+        active && enregistre
+    };
     if let Some(c)=&mut console {
         if optique {
             #[cfg(feature="collecte-pci")]
