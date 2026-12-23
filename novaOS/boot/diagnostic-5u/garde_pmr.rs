@@ -17,6 +17,7 @@ pub const GSTS: usize = 0x1c;
 pub const RTADDR: usize = 0x20;
 pub const CCMD: usize = 0x28;
 pub const FSTS: usize = 0x34;
+pub const FECTL: usize = 0x38;
 pub const PMEN: usize = 0x64;
 pub const PLMBASE: usize = 0x68;
 pub const PLMLIMIT: usize = 0x6c;
@@ -51,6 +52,8 @@ pub enum Refus {
     /// Relecture différente de l'écriture ou état modifié par un tiers.
     Relecture,
     Memoire,
+    /// L'unité a noté un accès refusé, tout le reste étant prouvé.
+    Acces,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

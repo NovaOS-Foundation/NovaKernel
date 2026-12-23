@@ -38,6 +38,11 @@ struct Envois {
     muette: bool,
     refus: bool,
     colle: Option<usize>,
+    /// Essai du refus : attendu, puis noté par l'unité.
+    interdit: bool,
+    note: bool,
+    /// Trame partie seulement après l'arrêt demandé.
+    tardive: bool,
 }
 fn banc() -> Banc {
     Banc {
@@ -92,12 +97,21 @@ impl Carte for Banc {
         self.envoi.bus = true;
         Ok(())
     }
+    fn veut_refus(&self) -> bool {
+        self.envoi.interdit
+    }
+    fn refuse(&mut self) -> bool {
+        self.envoi.note
+    }
     fn traitee(&mut self) -> bool {
         self.envoi.faite
     }
     fn retirer(&mut self) -> Result<(), Faute> {
         let refus = self.envoi.refus && (self.envoi.accorde || self.envoi.retraits != 0);
         self.envoi.retraits += 1;
+        if core::mem::take(&mut self.envoi.tardive) && self.envoi.accorde {
+            self.r.insert(TPT, 1);
+        }
         (self.envoi.accorde, self.envoi.bus) = (false, false);
         if refus { Err(Faute::Memoire) } else { Ok(()) }
     }
@@ -425,5 +439,45 @@ fn une_seule_trame() {
         assert!(!matches!(i, Issue::Rendue { .. }), "accès {n}");
         assert!(!b.envoi.accorde && !b.envoi.bus && b.envoi.trames <= 1, "accès {n}");
         if matches!(i, Issue::Refusee(_)) { assert!(intacte(&b, &avant), "accès {n}"); }
+    }
+}
+
+/// Adresse interdite : la carte finit toujours fermée, jamais « rendue ».
+#[test]
+fn acces_interdit() {
+    let neuf = |refus: bool, muette: bool| {
+        let mut b = banc();
+        (b.sans_irq, b.veut_lien, b.envoi.voulu, b.envoi.interdit) = (true, true, true, true);
+        (b.envoi.note, b.envoi.refus, b.envoi.muette) = (refus, refus, muette);
+        b.r.insert(STATUS, 0x4000_0083);
+        b
+    };
+    for (refus, muette, issue, trames) in [
+        (true, true, Issue::Perdue(Faute::Memoire, Faute::Memoire), 0),
+        // La carte émet malgré tout une trame de remplissage.
+        (true, false, Issue::Perdue(Faute::Memoire, Faute::Memoire), 1),
+        (false, true, Issue::Perdue(Faute::Envoi, Faute::Envoi), 0),
+        (false, false, Issue::Perdue(Faute::Envoi, Faute::Envoi), 1),
+    ] {
+        let mut b = neuf(refus, muette);
+        assert_eq!(cycle(&mut b), issue);
+        assert_eq!((b.envoi.vues, b.envoi.accorde, b.envoi.bus, b.r[&TCTL] & 2), (Some(trames), false, false, 0));
+        // L'anneau n'est pas réécrit : son adresse ne désigne plus rien.
+        assert_eq!(b.r[&TDBAH], 0x20);
+    }
+    // Partie après la dernière lecture du compteur : elle est quand même vue,
+    // même si l'arrêt de l'émission échoue.
+    for (muette, colle, vues) in [(true, None, 1), (false, Some(TCTL), 2)] {
+        let mut b = neuf(true, muette);
+        (b.envoi.tardive, b.envoi.colle) = (true, colle);
+        assert!(matches!(cycle(&mut b), Issue::Perdue(..)));
+        assert_eq!(b.envoi.vues, Some(vues));
+    }
+    let total = { let mut b = neuf(true, true); cycle(&mut b); b.acces };
+    for (n, dure) in (0..total).flat_map(|n| [(n, false), (n, true)]) {
+        let mut b = neuf(true, true);
+        b.coupe = Some((n, dure));
+        assert!(!matches!(cycle(&mut b), Issue::Rendue { .. }), "accès {n}");
+        assert!(!b.envoi.accorde && !b.envoi.bus, "accès {n}");
     }
 }

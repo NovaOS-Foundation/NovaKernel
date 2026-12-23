@@ -17,8 +17,10 @@ use core::{cell::UnsafeCell, sync::atomic::{AtomicBool, Ordering}};
 #[cfg(feature = "admission-i219")]
 use novaos_vtd_multi::irq_carte::{self, Memoire};
 use novaos_vtd_multi::garde_pmr::{
-    self as regles, Attendu, Cadres, Etape, Plage, Refus, Registres, UNITES_MAX,
+    self as regles, Attendu, Cadres, Etape, Plage, Registres, UNITES_MAX,
 };
+
+pub(crate) use novaos_vtd_multi::garde_pmr::Refus;
 
 /// Emplacements réservés de la fenêtre E/S du noyau (un par unité).
 const SLOT: usize = 3072;
@@ -421,9 +423,16 @@ pub(crate) struct Acces {
     pages: Tables,
     /// Adresse de l'anneau vue par la carte.
     pub anneau: u64,
+    /// Adresse de la trame dans le descripteur, accordée ou non.
+    pub lecture: u64,
 }
 #[cfg(feature = "trame-i219")]
 impl Acces {
+    /// Refus notés par l'unité depuis l'accord. Lecture seule.
+    #[cfg(feature = "refus-i219")]
+    pub fn refus(&self) -> (Option<irq_carte::Refuse>, usize) {
+        INSTALLEES.avec(|v| irq_carte::lire_refus(&mut Unites(core::slice::from_ref(&v[self.unite].regs)), 0, self.rid, self.lecture))
+    }
     /// La carte a écrit « traité » dans le descripteur.
     pub fn traitee(&self) -> bool {
         self.pages.0[0].mem.r64(8) >> 32 & 1 != 0
@@ -449,10 +458,19 @@ pub(crate) fn accorder(rid: u16, trame: &[u8; 60], occupes: &[Plage]) -> Result<
         if !irq_carte::en_vigueur(&mut r, 0, x) || irq_carte::refus_note(&mut r, 0, rid) {
             return Err(Refus::Protection);
         }
+        // L'unité peut ne noter qu'un refus à la fois : celui d'une autre carte
+        // cacherait celui qui est attendu.
+        #[cfg(feature = "refus-i219")]
+        if !irq_carte::journal_vierge(&mut r, 0) {
+            return Err(Refus::Acces);
+        }
         let cap = r.lire64(0, regles::CAP);
         let base = regles::adresse_vide(cap, occupes).ok_or(Refus::Reservation)?;
         // Pages séparées par des adresses absentes : un débordement est refusé.
         let (anneau, lecture) = (base + 0x5000, base + 0x7000);
+        // Essai du refus : l'anneau seul est accordé. L'adresse de la trame
+        // reste dans l'étendue vide, sans aucune page derrière elle.
+        let accords = if cfg!(feature = "refus-i219") { 1 } else { 2 };
         for (n, m) in trame.chunks(8).enumerate() {
             let mut o = [0; 8];
             o[..m.len()].copy_from_slice(m);
@@ -467,7 +485,7 @@ pub(crate) fn accorder(rid: u16, trame: &[u8; 60], occupes: &[Plage]) -> Result<
             regles::Accord { adresse: lecture, page: t, ecriture: false },
         ];
         let contexte = TABLES_DMA.avec(|d| {
-            let c = regles::accorder(d, i.racine, cap, rid, &voulu, occupes);
+            let c = regles::accorder(d, i.racine, cap, rid, &voulu[..accords], occupes);
             d.vider();
             c
         })?;
@@ -481,8 +499,8 @@ pub(crate) fn accorder(rid: u16, trame: &[u8; 60], occupes: &[Plage]) -> Result<
             });
             return Err(e);
         }
-        log(format_args!("I219 deux pages accordees {anneau:x} {lecture:x}"));
-        Ok(Acces { unite, rid, contexte, pages, anneau })
+        log(format_args!("I219 pages accordees {accords} anneau {anneau:x} trame {lecture:x}"));
+        Ok(Acces { unite, rid, contexte, pages, anneau, lecture })
     })
 }
 
@@ -499,7 +517,7 @@ pub(crate) fn retirer(a: Acces) -> Result<(), Refus> {
         let x = i.irq.as_mut().ok_or(Refus::Protection)?;
         let mut r = Unites(core::slice::from_ref(&i.regs));
         TABLES_IRQ.avec(|q| irq_carte::vider_traductions(&mut r, q, 0, x))?;
-        if irq_carte::refus_note(&mut r, 0, a.rid) { Err(Refus::Protection) } else { Ok(()) }
+        if irq_carte::refus_note(&mut r, 0, a.rid) { Err(Refus::Acces) } else { Ok(()) }
     })
 }
 

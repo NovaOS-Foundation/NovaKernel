@@ -105,6 +105,15 @@ pub trait Carte {
     fn retirer(&mut self) -> Result<(), Faute> {
         Ok(())
     }
+    /// Vrai : le descripteur désigne une adresse interdite. Le refus de VT-d
+    /// est le résultat attendu, la carte n'est jamais déclarée rendue.
+    fn veut_refus(&self) -> bool {
+        false
+    }
+    /// VT-d a noté un accès refusé à la carte.
+    fn refuse(&mut self) -> bool {
+        false
+    }
     fn envoyee(&mut self, _trames: u32) {}
     /// Registre qui n'a pas gardé la valeur écrite.
     fn ecart(&mut self, _registre: usize, _voulu: u32, _lu: u32) {}
@@ -318,6 +327,28 @@ fn envoyer(c: &mut impl Carte, avant: Repos, emission: &mut Option<[u32; 9]>) ->
     }
     c.ecrire(TDT, 1)?;
     let mut trames = 0;
+    if c.veut_refus() {
+        let vu = c.attendre(|c| {
+            trames += mot(c, TPT)?;
+            Ok(c.refuse())
+        });
+        // Une trame peut suivre le refus de peu, avec des données de remplacement.
+        let suite = c.attendre(|c| {
+            trames += mot(c, TPT)?;
+            Ok(false)
+        });
+        c.envoyee(trames);
+        // Tout est tenté avant de rapporter : une trame tardive doit se voir.
+        let arret = arreter_emission(c, releve[0]);
+        let vide = vidanger(c, avant);
+        let retrait = c.retirer();
+        let tardives = mot(c, TPT);
+        if let Ok(n @ 1..) = tardives {
+            c.envoyee(trames + n);
+        }
+        vu.and(suite).and(arret).and(vide).and(retrait).and(tardives)?;
+        return Err(Faute::Envoi);
+    }
     let faite = c.attendre(|c| {
         trames += mot(c, TPT)?;
         Ok(trames != 0 && c.traitee())
@@ -423,7 +454,7 @@ fn rendre(c: &mut impl Carte, avant: Repos, emission: Option<[u32; 9]>) -> Resul
     // Émission impossible à arrêter : l'anneau n'est pas touché.
     let anneau = emission.filter(|_| arret.is_ok()).map_or(Ok(()), |e| {
         // Envoi jamais achevé : la file interne n'est pas prouvée vide.
-        if mot(c, TDH)? != mot(c, TDT)? {
+        if c.veut_refus() || mot(c, TDH)? != mot(c, TDT)? {
             return Err(Faute::Envoi);
         }
         for (o, v) in EMISSION.into_iter().zip(e) {
@@ -475,7 +506,8 @@ pub fn cycle(c: &mut impl Carte) -> Issue {
     // absence n'est pas une faute, elle est rapportée.
     if c.veut_lien() {
         c.etape("attente du lien");
-        // Plus long avant un envoi, dans la limite des 45 s laissées au démarrage.
+        // Plus long avant un envoi. L'appelant a réarmé le délai de garde du
+        // démarrage : 2^35 cycles, chaque attente en prend 2·10^9 au plus.
         for _ in 0..if c.veut_envoi() { 8 } else { 3 } {
             match c.attendre(|c| Ok(mot(c, STATUS)? & 2 != 0)) {
                 Ok(true) => break,

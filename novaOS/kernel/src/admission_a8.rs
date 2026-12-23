@@ -1279,9 +1279,9 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
         afficher(&mut console,&format!("Mode {mode} | lot COLLECTE"));
         #[cfg(feature="releve-i219")]
         {
-            afficher(&mut console,if cfg!(feature="trame-i219") {"--- Essai ACTIF : une seule trame envoyee, sans reception ---"} else if cfg!(feature="lien-i219") {"--- Essai ACTIF : etat du lien, sans envoi, IRQ ni DMA ---"} else if cfg!(feature="interruption-i219") {"--- Essai ACTIF : prise de l'I219, une interruption, sans DMA ---"} else if cfg!(feature="prise-i219") {"--- Essai ACTIF : prise de l'I219 sans IRQ ni DMA ---"} else {"--- Essai DMA et I219 ---"});
+            afficher(&mut console,if cfg!(feature="refus-i219") {"--- Essai ACTIF : un acces interdit, refus attendu ---"} else if cfg!(feature="trame-i219") {"--- Essai ACTIF : une seule trame envoyee, sans reception ---"} else if cfg!(feature="lien-i219") {"--- Essai ACTIF : etat du lien, sans envoi, IRQ ni DMA ---"} else if cfg!(feature="interruption-i219") {"--- Essai ACTIF : prise de l'I219, une interruption, sans DMA ---"} else if cfg!(feature="prise-i219") {"--- Essai ACTIF : prise de l'I219 sans IRQ ni DMA ---"} else {"--- Essai DMA et I219 ---"});
             crate::hardware::i219::releve(|s|afficher(&mut console,s));
-            afficher(&mut console,"Redemarrage automatique 5 minutes apres cet ecran");
+            afficher(&mut console,if cfg!(feature="refus-i219") {"Aucun redemarrage automatique : bouton d'alimentation 10 secondes"} else {"Redemarrage automatique 5 minutes apres cet ecran"});
             afficher(&mut console,&format!("Pilotes Ethernet identifies en Ring 3 : {} | actifs : 0",PILOTES.load(Ordering::Relaxed)));
         }
     }
@@ -1329,8 +1329,9 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
 #[inline(never)]
 #[unsafe(no_mangle)]
 pub extern "C" fn nova_a8_terminal() -> ! {
-    #[cfg(feature="releve-i219")]
+    #[cfg(all(feature="releve-i219", not(feature="refus-i219")))]
     crate::hal::timer::redemarrer_apres(300);
-    #[cfg(not(feature="releve-i219"))]
+    // La carte reste bloquée : seul un arrêt complet convient, pas un nouvel essai.
+    #[cfg(any(not(feature="releve-i219"), feature="refus-i219"))]
     hal::cpu::park_local()
 }

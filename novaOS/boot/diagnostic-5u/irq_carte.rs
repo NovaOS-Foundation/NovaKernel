@@ -5,7 +5,7 @@
 //! entrées absentes. Toute interruption par message est alors rejetée, format
 //! historique compris (CFI nul). Une seule route peut être ouverte ensuite,
 //! pour une seule fonction, avec vérification de l'émetteur par le matériel.
-use super::garde_pmr::{Cadres, Etape, CAP, GCMD, GSTS, RTADDR, Refus, Registres, FSTS, IQH, IQT, ECAP};
+use super::garde_pmr::{Cadres, Etape, CAP, GCMD, GSTS, RTADDR, Refus, Registres, FECTL, FSTS, IQH, IQT, ECAP};
 
 pub const IQA: usize = 0x90;
 pub const IRTA: usize = 0xb8;
@@ -79,6 +79,47 @@ pub fn vider_traductions(r: &mut impl Registres, m: &mut impl Memoire, u: usize,
     soumettre(r, m, u, x, 1 << 4 | 1)?;
     soumettre(r, m, u, x, 1 << 4 | 2 | drains)?;
     if en_vigueur(r, u, x) { Ok(()) } else { Err(Refus::Protection) }
+}
+
+/// Accès refusé, tel que l'unité l'a noté. L'adresse est celle de la page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refuse {
+    pub adresse: u64,
+    pub lecture: bool,
+    pub cause: u8,
+}
+
+/// Refus noté pour `rid`, celui de `voulue` de préférence, et nombre de refus
+/// notés pour cette carte. Lectures seulement, rien n'est acquitté.
+pub fn lire_refus(r: &mut impl Registres, u: usize, rid: u16, voulue: u64) -> (Option<Refuse>, usize) {
+    let (mut choisi, mut total) = (None, 0);
+    for (o, haut) in notes(r, u) {
+        if haut >> 63 != 0 && haut as u16 == rid {
+            total += 1;
+            let x = Refuse { adresse: r.lire64(u, o) & !4095, lecture: haut >> 62 & 1 != 0, cause: (haut >> 32) as u8 };
+            if choisi.is_none() || x.lecture && x.adresse == voulue {
+                choisi = Some(x);
+            }
+        }
+    }
+    (choisi, total)
+}
+
+/// Aucun refus en attente, d'aucune carte, et interruption de faute masquée :
+/// le prochain refus sera noté et n'interrompra rien.
+pub fn journal_vierge(r: &mut impl Registres, u: usize) -> bool {
+    let n = notes(r, u);
+    !n.is_empty() && n.iter().all(|x| x.1 >> 63 == 0) && r.lire32(u, FSTS) & 1 == 0 && r.lire32(u, FECTL) >> 31 != 0
+}
+
+/// Position et mot haut de chaque enregistrement ; vide hors de la page.
+fn notes(r: &mut impl Registres, u: usize) -> alloc::vec::Vec<(usize, u64)> {
+    let cap = r.lire64(u, CAP);
+    let (debut, n) = ((cap >> 24 & 0x3ff) as usize * 16, (cap >> 40 & 0xff) as usize + 1);
+    if debut + n * 16 > 4096 {
+        return alloc::vec::Vec::new();
+    }
+    (0..n).map(|i| (debut + i * 16, r.lire64(u, debut + i * 16 + 8))).collect()
 }
 
 /// Vrai si l'unité a refusé un accès de `rid`, ou en a perdu le compte.

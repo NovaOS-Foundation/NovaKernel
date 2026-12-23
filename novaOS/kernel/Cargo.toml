@@ -25,6 +25,8 @@ interruption-i219 = ["prise-i219"]
 lien-i219 = ["prise-i219"]
 # Une trame, vers deux pages accordées par VT-d, réception arrêtée (lot L7).
 trame-i219 = ["lien-i219"]
+# La même trame lue à une adresse interdite : VT-d doit la refuser.
+refus-i219 = ["trame-i219"]
 retrait-efi-ram = []
 garde-efi-vtd = ["retrait-efi-ram"]
 suite-pcie = ["voisin-pcie"]

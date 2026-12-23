@@ -41,7 +41,7 @@ fn trame(source: [u8; 6]) -> [u8; 60] {
     t[..6].fill(0xff);
     t[6..12].copy_from_slice(&source);
     t[12..14].copy_from_slice(&[0x88, 0xb5]);
-    let texte = b"NovaOS essai v7 trame unique";
+    let texte = if cfg!(feature = "refus-i219") { b"NovaOS essai v8 non lisible!" } else { b"NovaOS essai v7 trame unique" };
     t[14..14 + texte.len()].copy_from_slice(texte);
     t
 }
@@ -312,11 +312,17 @@ struct Session<'a> {
     /// Retrait non prouvé ou accès refusé : la carte est perdue.
     #[cfg(feature = "trame-i219")]
     anomalie: bool,
+    /// Le refus attendu, et lui seul, a été noté ; bus fermé et retrait prouvé.
+    #[cfg(feature = "refus-i219")]
+    bloque: bool,
+    #[cfg(feature = "refus-i219")]
+    trames: Option<u32>,
 }
 
 impl<'a> Session<'a> {
     fn neuve(fenetre: &'a Fenetre) -> Self {
-        Self { fenetre, voie: None, msi: None, #[cfg(feature = "trame-i219")] acces: None, #[cfg(feature = "trame-i219")] anomalie: false }
+        Self { fenetre, voie: None, msi: None, #[cfg(feature = "trame-i219")] acces: None, #[cfg(feature = "trame-i219")] anomalie: false,
+            #[cfg(feature = "refus-i219")] bloque: false, #[cfg(feature = "refus-i219")] trames: None }
     }
     fn bme(&self, ouvert: bool) -> bool {
         let v = self.fenetre.titre.commande() & !4 | 1 << 10 | u16::from(ouvert) << 2;
@@ -387,7 +393,11 @@ impl Carte for Session<'_> {
             noter(alloc::format!("Memoire refusee a la carte : {e:?}"));
             Faute::Memoire
         })?;
-        noter(alloc::format!("Memoire ouverte : 2 pages, vues a {:x} | rien d'autre", a.anneau));
+        noter(if cfg!(feature = "refus-i219") {
+            alloc::format!("Memoire ouverte : 1 page, vue a {:x} | trame INTERDITE a {:x}", a.anneau, a.lecture)
+        } else {
+            alloc::format!("Memoire ouverte : 2 pages, vues a {:x} | rien d'autre", a.anneau)
+        });
         let anneau = a.anneau;
         self.acces = Some(a);
         Ok(anneau)
@@ -395,6 +405,14 @@ impl Carte for Session<'_> {
     #[cfg(feature = "trame-i219")]
     fn ouvrir_bus(&mut self) -> Result<(), Faute> {
         if self.acces.is_some() && self.bme(true) { Ok(()) } else { Err(Faute::Memoire) }
+    }
+    #[cfg(feature = "refus-i219")]
+    fn veut_refus(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "refus-i219")]
+    fn refuse(&mut self) -> bool {
+        self.acces.as_ref().is_some_and(|a| a.refus().0.is_some())
     }
     #[cfg(feature = "trame-i219")]
     fn traitee(&mut self) -> bool {
@@ -407,16 +425,40 @@ impl Carte for Session<'_> {
         };
         let ferme = self.bme(false);
         let faite = a.traitee();
+        #[cfg(feature = "refus-i219")]
+        let exact = {
+            let (x, total) = a.refus();
+            let exact = x.is_some_and(|x| x.lecture && x.adresse == a.lecture && x.cause == 6);
+            noter(match x {
+                Some(x) if exact => alloc::format!(
+                    "ACCES INTERDIT BLOQUE : lecture a {:x} refusee par VT-d, cause {:02x}", x.adresse, x.cause),
+                Some(x) => alloc::format!("REFUS INATTENDU : {} a {:x}, cause {:02x}",
+                    if x.lecture { "lecture" } else { "ecriture" }, x.adresse, x.cause),
+                None => "AUCUN REFUS NOTE pour la carte : protection non prouvee".into(),
+            });
+            if total > 1 {
+                noter(alloc::format!("REFUS INATTENDUS : {total} notes pour la carte, 1 attendu"));
+            }
+            exact && total == 1
+        };
         let r = garde_dma::retirer(a);
         noter(alloc::format!("Memoire refermee : {} | bus coupe {ferme} | descripteur {}",
-            match &r { Ok(()) => "aucun refus VT-d".into(), Err(e) => alloc::format!("ANOMALIE {e:?}") },
+            match &r { Ok(()) => "aucun refus VT-d".into(), Err(garde_dma::Refus::Acces) if cfg!(feature = "refus-i219") => "refus note".into(), Err(e) => alloc::format!("ANOMALIE {e:?}") },
             if faite { "traite" } else { "NON TRAITE" }));
+        #[cfg(feature = "refus-i219")]
+        {
+            self.bloque = exact && ferme && r == Err(garde_dma::Refus::Acces);
+        }
         self.anomalie = !ferme || r.is_err();
         if self.anomalie { Err(Faute::Memoire) } else { Ok(()) }
     }
     #[cfg(feature = "trame-i219")]
     fn envoyee(&mut self, n: u32) {
-        noter(alloc::format!("TRAMES ENVOYEES {n} (1 attendue)"));
+        #[cfg(feature = "refus-i219")]
+        {
+            self.trames = Some(n);
+        }
+        noter(alloc::format!("TRAMES ENVOYEES {n} ({} attendue)", u8::from(!cfg!(feature = "refus-i219"))));
     }
     #[cfg(feature = "trame-i219")]
     fn ecart(&mut self, o: usize, voulu: u32, lu: u32) {
@@ -568,6 +610,14 @@ fn admettre() -> Resultat<Issue> {
         }
         #[cfg(not(feature = "releve-i219"))]
         let _ = avant;
+        #[cfg(feature = "refus-i219")]
+        noter(match (issue, s.bloque, s.trames) {
+            (Issue::Perdue(Faute::Memoire, Faute::Memoire), true, Some(0)) =>
+                "ESSAI REUSSI : acces interdit bloque, aucune trame partie".into(),
+            (Issue::Perdue(Faute::Memoire, Faute::Memoire), true, Some(n)) =>
+                alloc::format!("ACCES BLOQUE, mais {n} trame(s) parties : contenu a verifier sur le Mac"),
+            _ => "ESSAI NON CONCLUANT : ne pas relancer".into(),
+        });
         issue
     } else {
         Issue::Refusee(Faute::Acces)
@@ -586,6 +636,9 @@ pub(crate) fn demarrer() {
         if garde_dma::interruptions_fermees() { "refusees" } else { "NON FILTREES" }));
     #[cfg(all(feature = "prise-i219", feature = "live-video-6a"))]
     crate::live_video::etape_dma(b"I219 : prise dans 3 s", 3);
+    // Les attentes de l'envoi ont tout le délai de garde pour elles.
+    #[cfg(feature = "trame-i219")]
+    crate::smp_stage!(Bsp);
     if USAGE == Usage::Lecture {
         let c = cliche();
         noter(alloc::format!("I219 {:08x} rev {:02x} CMD {:04x} BAR0 {:08x} PMCSR {:04x?} MSI {:04x?}",
@@ -613,6 +666,7 @@ pub(crate) fn demarrer() {
         noter(match &r {
             Ok(Issue::Rendue { phy }) => alloc::format!("I219 PRISE PUIS RENDUE | PHY {phy:08x}"),
             Ok(Issue::Refusee(f)) => alloc::format!("I219 PRISE REFUSEE, carte rendue intacte : {f:?}"),
+            Ok(Issue::Perdue(f, g)) if cfg!(feature = "refus-i219") => alloc::format!("I219 FERMEE : {f:?} puis {g:?} | ETEINDRE COMPLETEMENT le PC, puis retirer la cle"),
             Ok(Issue::Perdue(f, g)) => alloc::format!("I219 PERDUE, fermee jusqu'au redemarrage : {f:?} puis {g:?}"),
             Err(a) => alloc::format!("I219 non prise : {a:x?}"),
         });
