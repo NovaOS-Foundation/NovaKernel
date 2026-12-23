@@ -272,7 +272,8 @@ pub(crate) fn sans_collecte() -> bool {
     let l = ligne_amorcage();
     l == b"smp-test sans-qr"
         || (cfg!(feature = "releve-i219")
-            && (l == b"smp-test sans-qr garde-ecran-exempte" || l == b"smp-test sans-qr garde-apres-sortie"))
+            && (l == b"smp-test sans-qr garde-ecran-exempte" || l == b"smp-test sans-qr garde-apres-sortie"
+                || l == b"smp-test sans-qr garde-cartes-coupees"))
 }
 
 #[cfg(all(target_arch = "x86_64", feature = "collecte-pci"))]

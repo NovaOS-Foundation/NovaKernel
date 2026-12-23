@@ -19,6 +19,9 @@ pub const TCTL: usize = 0x0400;
 pub const EXTCNF: usize = 0x0f00;
 pub const MANC: usize = 0x5820;
 pub const FWSM: usize = 0x5b54;
+/// FFLT_DBG. Son bit 12 maintient une horloge DMA : le pilote le pose avant la
+/// première trame (perte de paquets sur Tiger Lake). À zéro au sortir du
+/// firmware, il n'indique aucune activité.
 pub const DEBUG: usize = 0x5f04;
 const SWFLAG: u32 = 1 << 5;
 /// CTRL : la carte n'émet plus aucune requête maître, messages compris.
@@ -108,13 +111,14 @@ impl Etat {
             ext: mot(c, EXTCNF)?,
         })
     }
-    /// Mêmes critères que le port existant de la pile réseau. Les accès
+    /// Critères du port existant de la pile réseau, sauf le bit d'horloge de
+    /// DEBUG : relevé à zéro sur le Dynabook, carte au repos. Les accès
     /// maîtres sont jugés à part : la prise sait les arrêter.
     pub fn juger(&self) -> Result<(), Faute> {
         if self.fwsm & 0x0100_838e != 0 || self.manc & 0x0036_2003 != 0 {
             return Err(Faute::Gestion);
         }
-        if self.ims != 0 || (self.rctl | self.tctl) & 2 != 0 || self.debug & 0x1000 == 0 || self.ctrl & REINIT != 0 {
+        if self.ims != 0 || (self.rctl | self.tctl) & 2 != 0 || self.ctrl & REINIT != 0 {
             return Err(Faute::Agitee);
         }
         Ok(())

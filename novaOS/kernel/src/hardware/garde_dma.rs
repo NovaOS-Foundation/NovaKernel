@@ -158,7 +158,7 @@ fn preparer(rapport: &[u8; RAPPORT]) -> Result<(Vec<Region>, Vec<Attendu>, Vec<P
     }
     // Les modes affaiblis servent au seul relevé, sans aucune prise de carte.
     let mode = d64(48);
-    if mode > 2 || (mode != 0 && !cfg!(feature = "releve-i219")) {
+    if mode > 3 || (mode != 0 && !cfg!(feature = "releve-i219")) {
         return Err(general(Refus::Protection));
     }
     log(format_args!("GARDE DMA mode={mode}"));
@@ -189,7 +189,7 @@ fn preparer(rapport: &[u8; RAPPORT]) -> Result<(Vec<Region>, Vec<Attendu>, Vec<P
         regs.push(r);
         let drapeaux = d32(o + 108);
         let exempte = drapeaux & 2 != 0;
-        if exempte != (mode != 0 && drapeaux & 1 != 0) || (exempte && table.unites[unite].1) {
+        if exempte != (matches!(mode, 1 | 2) && drapeaux & 1 != 0) || (exempte && table.unites[unite].1) {
             return Err(ici(Refus::Table));
         }
         attendus.push(Attendu { masque_bas: d32(o + 52), masque_haut: d64(o + 56), racine, plafond: u64::MAX, exempte });
@@ -303,10 +303,17 @@ pub(crate) fn releve(mut ligne: impl FnMut(&str)) {
     let mut rapport = [0u8; RAPPORT];
     if boot::remise_garde(&mut rapport) {
         ligne(match rapport[48] {
-            0 => "Entree 1 : protection complete avant NovaOS",
-            1 => "Entree 2 : ecran sans protection avant NovaOS",
-            _ => "Entree 3 : ecran exempte, armement apres le firmware",
+            0 => "Essai : protection complete avant NovaOS",
+            1 => "Essai : ecran sans protection avant NovaOS",
+            2 => "Essai secours : ecran exempte, armement apres le firmware",
+            _ => "Essai correction : cartes coupees puis protegees a la sortie",
         });
+        let n = |o: usize| u16::from_le_bytes([rapport[o], rapport[o + 1]]);
+        ligne(&alloc::format!("Cartes : {} coupees, {} restees actives, {} ponts sur {}", n(56), n(58), n(60), n(62)));
+        let g = |u: usize, o: usize| u32::from_le_bytes(rapport[ENTETE + u * TAILLE_UNITE + o..][..4].try_into().unwrap());
+        for u in 0..usize::from(rapport[12]).min(UNITES_MAX) {
+            ligne(&alloc::format!("VT-d {u} : avant la sortie {:08x} PMEN {:08x}, apres {:08x} PMEN {:08x}", g(u, 40), g(u, 48), g(u, 44), g(u, 104)));
+        }
     }
     if let Ok(t) = dmar() {
         for r in &t.reservations {

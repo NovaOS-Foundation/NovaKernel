@@ -119,12 +119,28 @@ fn cycle_nominal_rend_exactement_l_etat() {
     assert_eq!((b.ouvertures, b.ouverte), (1, false));
 }
 
+/// Valeurs lues sur le Dynabook TECRA A50-J le 23/12/2026.
+#[test]
+fn etat_reel_du_dynabook_admis() {
+    let reel = [
+        (CTRL, 0x0010_0240), (STATUS, 0x4000_0000), (RCTL, 0), (TCTL, 0x3003_f0f8), (IMS, 0),
+        (FWSM, 0x6000_0040), (MANC, 0), (EXTCNF, 0x0030_0089), (DEBUG, 0xf80c_0000),
+    ];
+    let mut b = banc();
+    b.r.extend(reel);
+    assert_eq!(Etat::lire(&mut b).map(|e| (e.juger(), e.maitre())), Ok((Ok(()), true)));
+    assert_eq!(cycle(&mut b), Issue::Rendue { phy: 0x0154_00a4 });
+    for (o, v) in reel {
+        assert_eq!(b.r[&o], v, "{o:x}");
+    }
+}
+
 #[test]
 fn carte_non_admissible_jamais_ecrite() {
     for (o, v, f) in [
         (FWSM, 0x8000, Faute::Gestion), (MANC, 2, Faute::Gestion), (RCTL, 2, Faute::Agitee),
         (TCTL, 2, Faute::Agitee), (IMS, 1, Faute::Agitee), (CTRL, 1 << 26, Faute::Agitee),
-        (DEBUG, 0, Faute::Agitee), (EXTCNF, 0x20, Faute::Verrou), (STATUS, u32::MAX, Faute::Absente),
+        (DEBUG, u32::MAX, Faute::Absente), (EXTCNF, 0x20, Faute::Verrou), (STATUS, u32::MAX, Faute::Absente),
     ] {
         let mut b = banc();
         b.r.insert(o, v);
