@@ -168,7 +168,7 @@ pub extern "C" fn nova_start() -> ! {
     hardware::garde_dma::demarrer();
     // v0.25.1 : DMA hérité du firmware coupé avant AP, processus et réemploi.
     #[cfg(all(dma_ferme, not(garde_permanente)))]
-    hardware::dma_ferme::fermer(&[]);
+    hardware::dma_ferme::fermer(&[], false);
     // Les mêmes coupures, puis VT-d en refus par défaut pour toutes les cartes.
     #[cfg(garde_permanente)]
     hardware::garde_dma::permanente::demarrer();

@@ -165,16 +165,16 @@ pub(crate) fn demarrer() {
     let p = match preparer() {
         Ok(p) => p,
         Err(e) => {
-            super::super::dma_ferme::fermer(&[]);
+            super::super::dma_ferme::fermer(&[], false);
             log(format_args!(
-                "GARDE DMA absente {e:?} : VT-d inutilisable, toutes les cartes restent coupees, ni disque ni USB"
+                "GARDE DMA absente {e:?} : VT-d inutilisable, cartes PCI trouvees toutes coupees, ni disque ni USB"
             ));
             return;
         }
     };
     // Les cartes d'abord : les unités ne protègent encore rien. L'écran intégré
     // garde son balayage, que sa seule plage réservée bornera juste après.
-    super::super::dma_ferme::fermer(&p.ecrans);
+    super::super::dma_ferme::fermer(&p.ecrans, true);
     let continu = continuite();
     let unites = p.regs.len();
     // Désormais référencées par le matériel : jamais rendues.
@@ -208,6 +208,7 @@ pub(crate) fn demarrer() {
 
 /// Adresse des pages vues par les cartes, ou zéro sans garde.
 pub(crate) fn base() -> u64 {
+    let _v = VERROU.lock();
     ETAT.avec(|e| e.as_ref().map_or(0, |e| e.base))
 }
 
@@ -239,6 +240,30 @@ impl Acces<'_> {
 
 fn maitre(rid: u16) -> bool {
     pci_ports::port(rid, 4, 2, None) & 4 != 0
+}
+
+/// Rouvre les seuls ponts entre la racine et `rid`, que le chargeur a coupés.
+/// Les unités refusent déjà tout ce qui n'est pas accordé.
+fn ouvrir_chemin(rid: u16) -> Result<(), Refus> {
+    let but = u32::from(rid >> 8);
+    for pont in 0..rid & 0xff00 {
+        if pont & 7 != 0 && pci_ports::port(pont & !7, 0xc, 4, None) & 0x80_0000 == 0
+            || pci_ports::port(pont, 0, 2, None) == 0xffff
+            || pci_ports::port(pont, 0xc, 4, None) >> 16 & 0x7f != 1
+        {
+            continue;
+        }
+        let bus = pci_ports::port(pont, 0x18, 4, None);
+        if !(bus >> 8 & 0xff..=bus >> 16 & 0xff).contains(&but) || maitre(pont) {
+            continue;
+        }
+        let c = pci_ports::port(pont, 4, 2, None);
+        pci_ports::port(pont, 4, 2, Some(c | 4));
+        if !maitre(pont) {
+            return Err(Refus::Protection);
+        }
+    }
+    Ok(())
 }
 
 /// Prend le domaine de `rid`, vide et fermé. La carte doit être coupée.
@@ -311,6 +336,7 @@ impl Titre {
     }
     /// Ouvre le domaine. Le pilote n'autorise le bus mastering qu'ensuite.
     pub(crate) fn ouvrir(&mut self) -> Result<(), Refus> {
+        ouvrir_chemin(self.rid)?;
         self.sur(|mut a| {
             if !a.d.ouvert(a.t, a.racine) {
                 a.d.ouvrir(a.t, a.racine)?;

@@ -307,7 +307,6 @@ pub struct Xhci<P: Plateforme> {
     db: usize,
     ports: u8,
     ctx: usize,
-    ac64: bool,
     dcbaa: Page,
     commandes: Anneau,
     evenements: Page,
@@ -332,20 +331,14 @@ pub struct Xhci<P: Plateforme> {
 }
 
 impl<P: Plateforme> Xhci<P> {
-    fn page(p: &mut P, ac64: bool, droits: Droits) -> Resultat<Page> {
-        // Un contrôleur 32 bits n'adresse que les 4 premiers Gio.
-        for _ in 0..64 {
-            let (phys, virt) = p.page_dma(droits)?;
-            if phys & 0xfff != 0 || virt.is_null() {
-                return Err("page DMA non alignee");
-            }
-            if ac64 || phys + 4096 <= 1 << 32 {
-                let page = Page { phys, virt };
-                page.effacer();
-                return Ok(page);
-            }
+    fn page(p: &mut P, droits: Droits) -> Resultat<Page> {
+        let (phys, virt) = p.page_dma(droits)?;
+        if phys & 0xfff != 0 || virt.is_null() {
+            return Err("page DMA non alignee");
         }
-        Err("aucune page DMA sous 4 Gio pour un xHCI 32 bits")
+        let page = Page { phys, virt };
+        page.effacer();
+        Ok(page)
     }
 
     fn attendre(&self, delai_ms: u64, mut fini: impl FnMut(&Self) -> bool) -> bool {
@@ -432,7 +425,7 @@ impl<P: Plateforme> Xhci<P> {
         let hcc1 = p.lire32(0x10);
         let db = (p.lire32(0x14) & !3) as usize;
         let rt = (p.lire32(0x18) & !0x1f) as usize;
-        if caplength < 0x20 || db == 0 || rt == 0 {
+        if caplength < 0x20 || caplength % 4 != 0 || db == 0 || rt == 0 {
             return Err("geometrie xHCI incoherente");
         }
         let ports = (hcs1 >> 24) as u8;
@@ -440,7 +433,10 @@ impl<P: Plateforme> Xhci<P> {
         if ports == 0 || slots == 0 {
             return Err("xHCI sans port ou sans slot");
         }
-        let ac64 = hcc1 & 1 != 0;
+        // Les adresses accordées par VT-d sont hors de toute mémoire, donc au-delà de 4 Gio.
+        if hcc1 & 1 == 0 {
+            return Err("controleur USB limite a 32 bits non pris en charge");
+        }
         let ctx = if hcc1 & 4 != 0 { 64 } else { 32 };
         let xecp = ((hcc1 >> 16) as usize) * 4;
         let scratchpads = ((hcs2 >> 27) & 0x1f) | (((hcs2 >> 21) & 0x1f) << 5);
@@ -513,21 +509,21 @@ impl<P: Plateforme> Xhci<P> {
 
         // 3. Structures en mémoire.
         use Droits::{Deux, Ecriture, Lecture};
-        let dcbaa = Self::page(&mut p, ac64, Lecture)?;
-        let commandes = Anneau::nouveau(Self::page(&mut p, ac64, Lecture)?);
-        let evenements = Self::page(&mut p, ac64, Deux)?;
-        let erst = Self::page(&mut p, ac64, Lecture)?;
-        let entree_ctx = Self::page(&mut p, ac64, Lecture)?;
-        let sortie_ctx = Self::page(&mut p, ac64, Deux)?;
-        let recu = Self::page(&mut p, ac64, Ecriture)?;
-        let envoi = Self::page(&mut p, ac64, Lecture)?;
+        let dcbaa = Self::page(&mut p, Lecture)?;
+        let commandes = Anneau::nouveau(Self::page(&mut p, Lecture)?);
+        let evenements = Self::page(&mut p, Deux)?;
+        let erst = Self::page(&mut p, Lecture)?;
+        let entree_ctx = Self::page(&mut p, Lecture)?;
+        let sortie_ctx = Self::page(&mut p, Deux)?;
+        let recu = Self::page(&mut p, Ecriture)?;
+        let envoi = Self::page(&mut p, Lecture)?;
         if scratchpads > 0 {
             if scratchpads > 512 {
                 return Err("trop de pages scratchpad");
             }
-            let tableau = Self::page(&mut p, ac64, Lecture)?;
+            let tableau = Self::page(&mut p, Lecture)?;
             for i in 0..scratchpads as usize {
-                let s = Self::page(&mut p, ac64, Deux)?;
+                let s = Self::page(&mut p, Deux)?;
                 tableau.ecrire64(i * 2, s.phys);
             }
             dcbaa.ecrire64(0, tableau.phys);
@@ -543,7 +539,6 @@ impl<P: Plateforme> Xhci<P> {
             db,
             ports,
             ctx,
-            ac64,
             dcbaa,
             commandes,
             evenements,
@@ -594,7 +589,6 @@ impl<P: Plateforme> Xhci<P> {
         if x.op_lire(4) & ((1 << 2) | (1 << 12)) != 0 {
             return Err("erreur systeme hote xHCI (HSE/HCE)");
         }
-        let _ = x.ac64;
         Ok(x)
     }
 
@@ -736,7 +730,8 @@ impl<P: Plateforme> Xhci<P> {
     pub fn adresser(&mut self) -> Resultat<u8> {
         let vitesse = self.vitesse.ok_or("port non prepare")?;
         let e = self.commande([0, 0, 0, T_ENABLE_SLOT << 10])?;
-        if e.code != CC_SUCCES || e.slot == 0 {
+        // Un seul emplacement est activé : le contrôleur ne peut rendre que le premier.
+        if e.code != CC_SUCCES || e.slot != 1 {
             return Err("Enable Slot refuse");
         }
         self.slot = e.slot;
@@ -744,7 +739,7 @@ impl<P: Plateforme> Xhci<P> {
         self.sortie_ctx.effacer();
         let dcbaa = self.dcbaa;
         dcbaa.ecrire64(slot * 2, self.sortie_ctx.phys);
-        let ep0 = Anneau::nouveau(Self::page(&mut self.p, self.ac64, Droits::Lecture)?);
+        let ep0 = Anneau::nouveau(Self::page(&mut self.p, Droits::Lecture)?);
         let mps0 = vitesse.mps0();
         self.mps0 = mps0;
         let c = self.entree_ctx;
@@ -868,8 +863,8 @@ impl<P: Plateforme> Xhci<P> {
         if i.alternatif != 0 {
             self.controle([1, 11, i.alternatif, 0, i.numero, 0, 0, 0], false, 0)?;
         }
-        let sortie = Anneau::nouveau(Self::page(&mut self.p, self.ac64, Droits::Lecture)?);
-        let entree = Anneau::nouveau(Self::page(&mut self.p, self.ac64, Droits::Lecture)?);
+        let sortie = Anneau::nouveau(Self::page(&mut self.p, Droits::Lecture)?);
+        let entree = Anneau::nouveau(Self::page(&mut self.p, Droits::Lecture)?);
         let ds = Self::dci(i.sortie.adresse);
         let de = Self::dci(i.entree.adresse);
         if ds < 2 || de < 2 || ds == de {

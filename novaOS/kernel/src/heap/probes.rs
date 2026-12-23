@@ -64,22 +64,24 @@ impl Drop for Allocation {
 }
 
 /// Occupe les petits trous laissés par le démarrage, jusqu'à la fin d'un bloc
-/// de 8 Kio. Les blocs suivants sont alors voisins, ce que le test suppose.
+/// de 16 Kio. Les blocs suivants sont alors voisins, ce que les tests supposent.
 fn boucher() -> Vec<Allocation> {
     let mut v = Vec::with_capacity(1024);
-    while v.len() < v.capacity() {
-        let a = Allocation::new(40, 8);
-        let fin = a.ptr.addr().get() + 64;
-        v.push(a);
-        if v.len() >= 512 && fin % 8192 == 0 {
-            return v;
+    for (demande, bloc, minimum, limite) in [(8, 32, 128, 64), (40, 64, 640, 16384)] {
+        loop {
+            assert!(v.len() < v.capacity(), "tas trop fragmenté pour le test");
+            let a = Allocation::new(demande, 8);
+            let fin = a.ptr.addr().get() + bloc;
+            v.push(a);
+            if v.len() >= minimum && fin % limite == 0 {
+                break;
+            }
         }
     }
-    panic!("tas trop fragmenté pour le test");
+    v
 }
 
 fn fragmentation() {
-    let bouchons = boucher();
     for round in 0..8u8 {
         let mut slots: [Option<Allocation>; 128] =
             core::array::from_fn(|_| Some(Allocation::new(40, 8)));
@@ -112,7 +114,6 @@ fn fragmentation() {
         let merged = Allocation::new(2000, 64);
         assert_eq!(merged.ptr.addr().get(), addresses[0]);
     }
-    drop(bouchons);
     log(format_args!(
         "TAS fragmentation, fusion et reutilisation OK"
     ));
@@ -335,8 +336,10 @@ pub(crate) fn shortage() {
 pub(crate) fn test(scenario: &[u8]) {
     match scenario {
         b"heap-test" => {
+            let bouchons = boucher();
             fragmentation();
             alignments();
+            drop(bouchons);
             mixed();
             checks();
             collections();

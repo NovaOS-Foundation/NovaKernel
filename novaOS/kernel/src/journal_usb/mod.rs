@@ -41,6 +41,8 @@ struct Noyau {
     /// Domaine VT-d du seul contrôleur. Absent après une fermeture prouvée.
     titre: Option<Titre>,
     pages: alloc::vec::Vec<u64>,
+    /// Le contrôleur a annoncé un registre hors de la fenêtre projetée.
+    hors: core::cell::Cell<bool>,
 }
 
 fn maitre(rid: u16, oui: bool) -> bool {
@@ -102,15 +104,22 @@ impl Plateforme for Noyau {
         if maitre(self.rid, true) { Ok(()) } else { Err("bus mastering xHCI refuse") }
     }
     fn dma_sain(&self) -> bool {
-        self.titre.as_ref().is_some_and(Titre::saine)
+        !self.hors.get() && self.titre.as_ref().is_some_and(Titre::saine)
     }
     fn lire32(&self, o: usize) -> u32 {
-        assert!(o % 4 == 0 && o + 4 <= self.taille, "registre xHCI hors fenetre");
+        // Les décalages viennent du contrôleur : jamais une raison de paniquer.
+        if o % 4 != 0 || o + 4 > self.taille {
+            self.hors.set(true);
+            return u32::MAX;
+        }
         // Sûreté : page Device/UC projetée par `etendre`, accès aligné.
         unsafe { core::ptr::read_volatile((self.va + o) as *const u32) }
     }
     fn ecrire32(&mut self, o: usize, v: u32) {
-        assert!(o % 4 == 0 && o + 4 <= self.taille, "registre xHCI hors fenetre");
+        if o % 4 != 0 || o + 4 > self.taille {
+            self.hors.set(true);
+            return;
+        }
         unsafe { core::ptr::write_volatile((self.va + o) as *mut u32, v) }
     }
     fn ms(&self) -> u64 {
@@ -391,7 +400,7 @@ pub(crate) fn exporter(
     pci(4, 2, Some((commande & !4 | 0x2 | (1 << 10)) & 0xffff));
     let titre = permanente::prendre(rid).map_err(|_| "protection DMA absente ou refusee pour ce controleur")?;
     let hz = if tsc_hz != 0 { tsc_hz } else { crate::hal::timer::counter_hz() };
-    let mut n = Noyau { va: FENETRE as usize, taille: 0, pa: base, hz_ms: (hz / 1000).max(1), rid, titre: Some(titre), pages: alloc::vec::Vec::new() };
+    let mut n = Noyau { va: FENETRE as usize, taille: 0, pa: base, hz_ms: (hz / 1000).max(1), rid, titre: Some(titre), pages: alloc::vec::Vec::new(), hors: core::cell::Cell::new(false) };
     n.etendre(4096)?;
     let fin = etendue_registres(&mut n)?;
     n.etendre(fin)?;

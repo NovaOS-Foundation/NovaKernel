@@ -4,9 +4,10 @@
 //! mastering après la remise : un tel maître pourrait encore écrire dans des
 //! cadres que NovaOS réemploie. Au démarrage, sur le BSP seul et avant le
 //! premier processus, le noyau parcourt la hiérarchie PCI du segment 0 et coupe
-//! le bit Bus Master Enable de chaque fonction terminale. Les ponts gardent le
-//! leur : sans maître terminal derrière eux, ils ne relaient aucun DMA, et un
-//! pilote admis plus tard doit pouvoir traverser le pont.
+//! le bit Bus Master Enable de chaque fonction terminale. Il ne touche pas aux
+//! ponts : sans maître terminal derrière eux, ils ne relaient aucun DMA. Le
+//! chargeur NovaOS les a coupés ; la garde permanente rouvre le seul chemin
+//! d'une carte admise.
 //!
 //! Aucun pilote du profil ordinaire ne réactive le DMA hors d'un domaine IOMMU
 //! (garde VT-d permanente sur PC, virtio-iommu sur ArmVirt) : le transport bloc exige le
@@ -46,6 +47,8 @@ struct Bilan {
     coupees: u32,
     ponts: u32,
     echecs: u32,
+    /// Pont hôte ou ISA dont le bit est câblé : pas de moteur DMA derrière.
+    cables: u32,
 }
 
 fn parcourir(bus: u8, ecrans: &[u16], bilan: &mut Bilan, vus: &mut [u64; 4]) {
@@ -69,7 +72,7 @@ fn parcourir(bus: u8, ecrans: &[u16], bilan: &mut Bilan, vus: &mut [u64; 4]) {
             }
             bilan.fonctions += 1;
             let entete = lire(bus, dev, func, 0xc).map_or(0, |v| (v >> 16) as u8);
-            if entete & 0x7f == 0 {
+            if entete & 0x7f != 1 {
                 let commande = lire(bus, dev, func, 4).map_or(0, |v| v as u16);
                 let ecran = ecrans.contains(&(u16::from(bus) << 8 | u16::from(dev) << 3 | u16::from(func)));
                 if commande & BUS_MASTER != 0 && !ecran {
@@ -82,11 +85,19 @@ fn parcourir(bus: u8, ecrans: &[u16], bilan: &mut Bilan, vus: &mut [u64; 4]) {
                             id & 0xffff,
                             id >> 16
                         ));
+                    } else if lire(bus, dev, func, 8).is_some_and(|v| matches!(v >> 16, 0x0600 | 0x0601)) {
+                        // Les puces Intel gardent ce bit à 1 sur 00:00.0 et 00:1f.0.
+                        bilan.cables += 1;
                     } else {
                         bilan.echecs += 1;
+                        log(format_args!(
+                            "DMA non ferme {bus:02x}:{dev:02x}.{func} {:04x}:{:04x} : la carte garde le bus",
+                            id & 0xffff,
+                            id >> 16
+                        ));
                     }
                 }
-            } else if entete & 0x7f == 1 {
+            } else {
                 bilan.ponts += 1;
                 if let Some(secondaire) = lire(bus, dev, func, 0x18).map(|v| (v >> 8) as u8) {
                     if secondaire > bus {
@@ -102,17 +113,23 @@ fn parcourir(bus: u8, ecrans: &[u16], bilan: &mut Bilan, vus: &mut [u64; 4]) {
 }
 
 /// Coupe le DMA hérité, sauf celui des `ecrans` que VT-d va borner à leur plage
-/// réservée. Refuse de démarrer si une fonction garde le bus mastering.
-pub(crate) fn fermer(ecrans: &[u16]) {
+/// réservée. Une fonction qui garde le bus mastering arrête le démarrage, sauf
+/// si `protege` : VT-d est prêt et la bloquera par défaut juste après.
+pub(crate) fn fermer(ecrans: &[u16], protege: bool) {
     let mut bilan = Bilan::default();
     let mut vus = [0u64; 4];
     parcourir(0, ecrans, &mut bilan, &mut vus);
+    // Un PC peut avoir d'autres bus racines, qu'aucun pont n'annonce.
+    #[cfg(target_arch = "x86_64")]
+    for bus in 1..=255u8 {
+        parcourir(bus, ecrans, &mut bilan, &mut vus);
+    }
     log(format_args!(
-        "DMA ferme par defaut : fonctions={} maitres_coupes={} ponts={} echecs={}",
-        bilan.fonctions, bilan.coupees, bilan.ponts, bilan.echecs
+        "DMA ferme par defaut : fonctions={} maitres_coupes={} ponts={} echecs={} cables={}",
+        bilan.fonctions, bilan.coupees, bilan.ponts, bilan.echecs, bilan.cables
     ));
     assert!(
-        bilan.echecs == 0 || bilan.fonctions == 0,
+        protege || bilan.echecs == 0 || bilan.fonctions == 0,
         "DMA : un maître de bus hérité du firmware n'a pas pu être coupé. NovaOS refuse de démarrer"
     );
 }
