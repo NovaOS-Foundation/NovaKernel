@@ -33,6 +33,7 @@ struct Banc {
     cache: Vec<Option<(u64, u64)>>,
     panne: Panne,
     trou_dma: bool,
+    vides: Vec<u64>,
 }
 const ECAPS: [u64; 4] = [0x29a00f0505e, 0xf050da, 0x7e3ff0505e, 0xf050da];
 const RACINES: [u64; 4] = [0x1000, 0x2000, 0x3000, 0x4000];
@@ -43,7 +44,7 @@ impl Banc {
         let regs = (0..4).map(|u| BTreeMap::from([
             (ECAP, ECAPS[u]), (GSTS, u64::from(TE | RTP)), (RTADDR, RACINES[u]),
         ])).collect();
-        (Self { ram: ram.clone(), regs, cache: vec![None; 4], panne, trou_dma: false }, Mem(ram, 0x10_0000))
+        (Self { ram: ram.clone(), regs, cache: vec![None; 4], panne, trou_dma: false, vides: vec![] }, Mem(ram, 0x10_0000))
     }
     /// Livraison d'un message, comme le matériel : vecteur ou rejet.
     fn message(&mut self, u: usize, rid: u16, m: Message) -> Option<u8> {
@@ -106,6 +107,7 @@ impl Registres for Banc {
             match a & 15 {
                 4 => if self.panne != Panne::IecVide { self.cache[u] = None },
                 5 => self.ram.borrow_mut().get_mut(&b).unwrap()[0] = a >> 32,
+                1 | 2 => { assert_eq!(b, 0); self.vides.push(a) }
                 x => panic!("descripteur {x}"),
             }
             t = (t + 16) % 4096;
@@ -215,4 +217,42 @@ fn identifiants_etendus_x2apic() {
     let (mut b, mut m, _, mut v) = preparer(Panne::Aucune);
     ouvrir(&mut b, &mut m, 3, &mut v[3], CARTE, 0x60, 3).unwrap();
     assert_eq!((b.regs[3][&IRTA] & 4095, m.lire(v[3].table, 2)), (7, 0x300_0060_0001));
+}
+
+#[test]
+fn traductions_videes_avec_drainage() {
+    let (mut b, mut m, _, mut v) = preparer(Panne::Aucune);
+    b.regs[3].insert(CAP, 0xd2_008c_4066_0462);
+    for _ in 0..200 {
+        b.vides.clear();
+        assert_eq!(vider_traductions(&mut b, &mut m, 3, &mut v[3]), Ok(()));
+        assert_eq!(b.vides, [0x11, 0xd2]);
+    }
+    b.regs[3].insert(CAP, 0);
+    b.vides.clear();
+    vider_traductions(&mut b, &mut m, 3, &mut v[3]).unwrap();
+    assert_eq!(b.vides, [0x11, 0x12]);
+    b.panne = Panne::Descripteur;
+    assert_eq!(vider_traductions(&mut b, &mut m, 3, &mut v[3]), Err(Refus::Delai));
+}
+
+#[test]
+fn refus_de_la_carte_vus() {
+    let (mut b, _) = Banc::nouveau(Panne::Aucune);
+    // Unité 3 du Dynabook : un enregistrement à l'adresse 0x400.
+    let cap = 0x40u64 << 24;
+    b.regs[3].insert(CAP, cap);
+    assert!(!refus_note(&mut b, 3, CARTE));
+    b.regs[3].insert(0x408, 1 << 63 | 0xe8);
+    assert!(!refus_note(&mut b, 3, CARTE));
+    b.regs[3].insert(0x408, 1 << 63 | u64::from(CARTE));
+    assert!(refus_note(&mut b, 3, CARTE));
+    b.regs[3].insert(0x408, 0);
+    b.regs[3].insert(FSTS, 1);
+    assert!(refus_note(&mut b, 3, CARTE));
+    b.regs[3].insert(FSTS, 0);
+    b.regs[3].insert(CAP, 0xffu64 << 24);
+    assert!(!refus_note(&mut b, 3, CARTE));
+    b.regs[3].insert(CAP, 0xffu64 << 24 | 1 << 40);
+    assert!(refus_note(&mut b, 3, CARTE));
 }

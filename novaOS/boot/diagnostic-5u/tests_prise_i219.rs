@@ -22,16 +22,35 @@ struct Banc {
     veut_lien: bool,
     lien: Option<Lien>,
     lus: [u32; 2],
+    envoi: Envois,
+}
+#[derive(Default)]
+struct Envois {
+    voulu: bool,
+    accorde: bool,
+    bus: bool,
+    retraits: u32,
+    faite: bool,
+    trames: u32,
+    vues: Option<u32>,
+    /// Trames émises par ordre, puis pannes.
+    par_ordre: u32,
+    muette: bool,
+    refus: bool,
+    colle: Option<usize>,
 }
 fn banc() -> Banc {
     Banc {
         r: BTreeMap::from([
             (CTRL, 0x1810_0240), (STATUS, 0x8000_0600), (IMS, 0), (RCTL, 0), (TCTL, 0x3103_f0f8), (EXTCNF, 0x1234_0000),
+            (TDBAL, 0x7b12_3000), (TDBAH, 0), (TDLEN, 0x1000), (TDH, 5), (TDT, 5), (TXDCTL, 0x8000_0000), (TIPG, 0x0060_2008), (TPT, 9),
+            (RAL, 0x3322_1100), (RAH, 0x8000_5544),
             (MANC, 0), (FWSM, 0x40), (DEBUG, 0x1000), (MDIC, 0), (ICR, 0x80),
         ]),
         ecrits: vec![], acces: 0, coupe: None, ouverte: false, ouvertures: 0, recues: 0,
         multiplicateur: 1, collant: false, maitre: (false, false), phy: [0x154, 0xa4], mdic: 1 << 28, sans_irq: false,
         veut_lien: false, lien: None, lus: [0x7969, 0x796d],
+        envoi: Envois { par_ordre: 1, ..Default::default() },
     }
 }
 impl Banc {
@@ -58,6 +77,33 @@ impl Carte for Banc {
     fn lien(&mut self, l: Lien) {
         self.lien = Some(l);
     }
+    fn veut_envoi(&self) -> bool {
+        self.envoi.voulu
+    }
+    fn accorder(&mut self, source: [u8; 6]) -> Result<u64, Faute> {
+        assert_eq!(source, [0, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        assert!(!self.envoi.bus && self.r[&TCTL] & 2 == 0 && self.r[&CTRL] & ARRET_MAITRE != 0);
+        self.envoi.accorde = true;
+        Ok(0x20_0000_5000)
+    }
+    fn ouvrir_bus(&mut self) -> Result<(), Faute> {
+        assert!(self.envoi.accorde && (self.r[&TDH], self.r[&TDT]) == (0, 0));
+        assert_eq!((self.r[&TDBAL], self.r[&TDBAH], self.r[&TDLEN]), (0x5000, 0x20, 128));
+        self.envoi.bus = true;
+        Ok(())
+    }
+    fn traitee(&mut self) -> bool {
+        self.envoi.faite
+    }
+    fn retirer(&mut self) -> Result<(), Faute> {
+        let refus = self.envoi.refus && (self.envoi.accorde || self.envoi.retraits != 0);
+        self.envoi.retraits += 1;
+        (self.envoi.accorde, self.envoi.bus) = (false, false);
+        if refus { Err(Faute::Memoire) } else { Ok(()) }
+    }
+    fn envoyee(&mut self, n: u32) {
+        self.envoi.vues = Some(n);
+    }
     fn lire(&mut self, o: usize) -> Result<u32, Faute> {
         if !self.passe()? {
             return Ok(u32::MAX);
@@ -66,8 +112,8 @@ impl Carte for Banc {
         if o == STATUS && (self.r[&CTRL] & ARRET_MAITRE == 0 || self.maitre.0) {
             v |= MAITRE;
         }
-        if o == ICR {
-            self.r.insert(ICR, 0);
+        if o == ICR || o == TPT {
+            self.r.insert(o, 0);
         }
         Ok(v)
     }
@@ -99,6 +145,23 @@ impl Carte for Banc {
             IMS => { self.r.insert(IMS, self.r[&IMS] | v); self.irq(); }
             IMC => { self.r.insert(IMS, self.r[&IMS] & !v); }
             ICS => { self.r.insert(ICR, self.r[&ICR] | v); self.irq(); }
+            _ if self.envoi.voulu && EMISSION.contains(&o) => {
+                if o != TCTL {
+                    assert!(self.r[&TCTL] & 2 == 0 || o == TDT && v == 1, "anneau modifié en marche");
+                    assert!(o == TDT && v == 1 || !self.envoi.bus, "bus ouvert");
+                }
+                if self.envoi.colle != Some(o) || !self.envoi.faite {
+                    self.r.insert(o, v);
+                }
+                if o == TDT && v == 1 && self.r[&TCTL] & 2 != 0 && !self.envoi.muette {
+                    assert!(self.envoi.bus && self.r[&CTRL] & ARRET_MAITRE == 0 && self.r[&RCTL] & 2 == 0);
+                    assert_ne!(self.r[&DEBUG] & 0x1000, 0);
+                    self.envoi.faite = true;
+                    self.envoi.trames += self.envoi.par_ordre;
+                    self.r.insert(TPT, self.envoi.par_ordre);
+                    self.r.insert(TDH, 1);
+                }
+            }
             _ => panic!("écriture interdite {o:x}"),
         }
         Ok(())
@@ -307,4 +370,60 @@ fn acces_maitres_deja_arretes() {
     b.r.insert(CTRL, 0x1810_0244);
     assert!(matches!(cycle(&mut b), Issue::Rendue { .. }));
     assert_eq!(b.r[&CTRL], 0x1810_0244);
+}
+
+/// L7 : une trame, puis tous les registres reviennent à leur valeur.
+#[test]
+fn une_seule_trame() {
+    let neuf = || {
+        let mut b = banc();
+        (b.sans_irq, b.veut_lien, b.envoi.voulu) = (true, true, true);
+        b.r.insert(STATUS, 0x4000_0083);
+        b.r.insert(DEBUG, 0xf80c_0000);
+        b
+    };
+    let intacte = |b: &Banc, avant: &BTreeMap<usize, u32>| avant.iter().all(|(o, v)| b.r[o] == *v || [MDIC, ICR, TPT].contains(o));
+    let mut b = neuf();
+    let avant = b.r.clone();
+    assert_eq!(cycle(&mut b), Issue::Rendue { phy: 0x0154_00a4 });
+    assert_eq!((b.envoi.trames, b.envoi.vues, b.envoi.accorde, b.envoi.bus, b.ouvertures), (1, Some(1), false, false, 0));
+    assert!(intacte(&b, &avant));
+    assert_eq!(b.ecrits.iter().filter(|e| **e == (TDT, 1)).count(), 1);
+    assert!(b.ecrits.iter().all(|e| ![RCTL, IMS, ICS].contains(&e.0)));
+    let total = b.acces;
+    for (f, attendu, trames) in [
+        ((|b| { b.r.insert(STATUS, 0x4000_0000); b.lus = [0x7949; 2] }) as fn(&mut Banc), Issue::Refusee(Faute::SansLien), 0),
+        (|b| b.lus = [0x7949; 2], Issue::Refusee(Faute::SansLien), 0),
+        (|b| { b.r.insert(RAH, 0x5544); }, Issue::Refusee(Faute::Envoi), 0),
+        (|b| { b.r.insert(RAL, 0x3322_1101); }, Issue::Refusee(Faute::Envoi), 0),
+        (|b| b.envoi.muette = true, Issue::Perdue(Faute::Envoi, Faute::Envoi), 0),
+        (|b| { b.r.insert(TDT, 6); }, Issue::Refusee(Faute::Agitee), 0),
+        (|b| b.envoi.par_ordre = 2, Issue::Refusee(Faute::Envoi), 2),
+        (|b| b.envoi.refus = true, Issue::Perdue(Faute::Memoire, Faute::Memoire), 1),
+        (|b| b.envoi.colle = Some(TCTL), Issue::Perdue(Faute::Agitee, Faute::Agitee), 1),
+        (|b| b.envoi.colle = Some(TDBAL), Issue::Perdue(Faute::Envoi, Faute::Envoi), 1),
+        (|b| b.maitre.0 = true, Issue::Perdue(Faute::Agitee, Faute::Agitee), 0),
+    ] {
+        let mut b = neuf();
+        f(&mut b);
+        let avant = b.r.clone();
+        let i = cycle(&mut b);
+        // Une carte rendue après envoi complet garde l'état `Rendue` seulement si tout concorde.
+        if b.envoi.colle == Some(TDBAL) {
+            assert!(matches!(i, Issue::Perdue(..)));
+        } else {
+            assert_eq!(i, attendu);
+        }
+        assert_eq!(b.envoi.trames, trames);
+        assert!(!b.envoi.accorde && !b.envoi.bus, "mémoire ou bus resté ouvert");
+        if matches!(i, Issue::Refusee(_)) { assert!(intacte(&b, &avant)); }
+    }
+    for (n, dure) in (0..total).flat_map(|n| [(n, false), (n, true)]) {
+        let mut b = neuf();
+        b.coupe = Some((n, dure));
+        let i = cycle(&mut b);
+        assert!(!matches!(i, Issue::Rendue { .. }), "accès {n}");
+        assert!(!b.envoi.accorde && !b.envoi.bus && b.envoi.trames <= 1, "accès {n}");
+        if matches!(i, Issue::Refusee(_)) { assert!(intacte(&b, &avant), "accès {n}"); }
+    }
 }

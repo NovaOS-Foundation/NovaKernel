@@ -240,6 +240,9 @@ fn relayer() -> Result<usize, Etape> {
     }
     let (regs, attendus, ram, tables) = preparer(&rapport)?;
     // Désormais référencés par le matériel : jamais rendus, même sur échec.
+    #[cfg(feature = "trame-i219")]
+    TABLES_DMA.avec(|t| *t = tables);
+    #[cfg(not(feature = "trame-i219"))]
     core::mem::forget(tables);
     regles::relayer(&mut Unites(&regs), &attendus, &ram)?;
     INSTALLEES.avec(|installees| {
@@ -401,6 +404,102 @@ pub(crate) fn fermer_voie(voie: Voie) -> Result<(), Refus> {
         let x = i.irq.as_mut().ok_or(Refus::Protection)?;
         let mut r = Unites(core::slice::from_ref(&i.regs));
         TABLES_IRQ.avec(|t| irq_carte::fermer_route(&mut r, t, x, voie.route))
+    })
+}
+
+/// Racines et tables de traduction, gardées pour y accorder deux pages.
+#[cfg(feature = "trame-i219")]
+static TABLES_DMA: Reserve<Tables> = Reserve::new(Tables(Vec::new()));
+
+/// Deux pages accordées à une seule fonction. Ni copiable ni clonable. Les
+/// pages ne sont jamais rendues au noyau, même après le retrait.
+#[cfg(feature = "trame-i219")]
+pub(crate) struct Acces {
+    unite: usize,
+    rid: u16,
+    contexte: u64,
+    pages: Tables,
+    /// Adresse de l'anneau vue par la carte.
+    pub anneau: u64,
+}
+#[cfg(feature = "trame-i219")]
+impl Acces {
+    /// La carte a écrit « traité » dans le descripteur.
+    pub fn traitee(&self) -> bool {
+        self.pages.0[0].mem.r64(8) >> 32 & 1 != 0
+    }
+}
+
+/// Descripteur et trame écrits, puis accordés à `rid` : l'anneau en écriture,
+/// la trame en lecture. Rien d'autre n'est accessible à la carte.
+#[cfg(feature = "trame-i219")]
+pub(crate) fn accorder(rid: u16, trame: &[u8; 60], occupes: &[Plage]) -> Result<Acces, Refus> {
+    let table = dmar()?;
+    let unite = table.unite(rid).ok_or(Refus::Table)?;
+    let mut pages = Tables(Vec::new());
+    let (a, t) = (pages.nouveau().ok_or(Refus::Memoire)?, pages.nouveau().ok_or(Refus::Memoire)?);
+    INSTALLEES.avec(|v| {
+        let i = v.get_mut(unite).ok_or(Refus::Table)?;
+        if i.base != table.unites[unite].0 {
+            return Err(Refus::Table);
+        }
+        let x = i.irq.as_mut().ok_or(Refus::Protection)?;
+        let mut r = Unites(core::slice::from_ref(&i.regs));
+        // Un refus antérieur de la carte rendrait le contrôle final aveugle.
+        if !irq_carte::en_vigueur(&mut r, 0, x) || irq_carte::refus_note(&mut r, 0, rid) {
+            return Err(Refus::Protection);
+        }
+        let cap = r.lire64(0, regles::CAP);
+        let base = regles::adresse_vide(cap, occupes).ok_or(Refus::Reservation)?;
+        // Pages séparées par des adresses absentes : un débordement est refusé.
+        let (anneau, lecture) = (base + 0x5000, base + 0x7000);
+        for (n, m) in trame.chunks(8).enumerate() {
+            let mut o = [0; 8];
+            o[..m.len()].copy_from_slice(m);
+            pages.ecrire(t, n, u64::from_le_bytes(o));
+        }
+        // Fin de trame, somme ajoutée par la carte, état demandé.
+        pages.ecrire(a, 0, lecture);
+        pages.ecrire(a, 1, 0x0b00_0000 | trame.len() as u64);
+        pages.vider();
+        let voulu = [
+            regles::Accord { adresse: anneau, page: a, ecriture: true },
+            regles::Accord { adresse: lecture, page: t, ecriture: false },
+        ];
+        let contexte = TABLES_DMA.avec(|d| {
+            let c = regles::accorder(d, i.racine, cap, rid, &voulu, occupes);
+            d.vider();
+            c
+        })?;
+        // L'accès existe dès ici : il est rendu à l'appelant même si le vidage
+        // échoue, sinon personne ne pourrait le retirer.
+        let vide = TABLES_IRQ.avec(|q| irq_carte::vider_traductions(&mut r, q, 0, x));
+        if let Err(e) = vide {
+            TABLES_DMA.avec(|d| {
+                regles::retirer(d, contexte, rid);
+                d.vider();
+            });
+            return Err(e);
+        }
+        log(format_args!("I219 deux pages accordees {anneau:x} {lecture:x}"));
+        Ok(Acces { unite, rid, contexte, pages, anneau })
+    })
+}
+
+/// Bus de la carte déjà fermé. Retire les pages, attend la fin des accès en
+/// cours, puis vérifie qu'aucun accès n'a été refusé.
+#[cfg(feature = "trame-i219")]
+pub(crate) fn retirer(a: Acces) -> Result<(), Refus> {
+    INSTALLEES.avec(|v| {
+        TABLES_DMA.avec(|d| {
+            regles::retirer(d, a.contexte, a.rid);
+            d.vider();
+        });
+        let i = &mut v[a.unite];
+        let x = i.irq.as_mut().ok_or(Refus::Protection)?;
+        let mut r = Unites(core::slice::from_ref(&i.regs));
+        TABLES_IRQ.avec(|q| irq_carte::vider_traductions(&mut r, q, 0, x))?;
+        if irq_carte::refus_note(&mut r, 0, a.rid) { Err(Refus::Protection) } else { Ok(()) }
     })
 }
 

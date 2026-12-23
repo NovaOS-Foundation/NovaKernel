@@ -3,7 +3,8 @@
 //!
 //! Écritures possibles, et aucune autre : SWFLAG, des lectures PHY par MDIC, le
 //! masque d'interruptions, une cause d'interruption logicielle et le seul bit
-//! d'arrêt des accès maîtres de CTRL. Le firmware laisse la carte capable
+//! d'arrêt des accès maîtres de CTRL. Pour une trame, s'y ajoutent les neuf
+//! registres d'`EMISSION`, tous remis à leur valeur. Le firmware laisse la carte capable
 //! d'accès maîtres : ils sont arrêtés et leur vidange est prouvée avant tout
 //! usage, puis CTRL est remis tel quel. Réception, émission, interruptions ou
 //! gestion à distance actives restent un refus.
@@ -23,6 +24,19 @@ pub const FWSM: usize = 0x5b54;
 /// première trame (perte de paquets sur Tiger Lake). À zéro au sortir du
 /// firmware, il n'indique aucune activité.
 pub const DEBUG: usize = 0x5f04;
+pub const TIPG: usize = 0x0410;
+pub const TDBAL: usize = 0x3800;
+pub const TDBAH: usize = 0x3804;
+pub const TDLEN: usize = 0x3808;
+pub const TDH: usize = 0x3810;
+pub const TDT: usize = 0x3818;
+pub const TXDCTL: usize = 0x3828;
+/// Trames émises, remis à zéro par la lecture.
+pub const TPT: usize = 0x40d4;
+pub const RAL: usize = 0x5400;
+pub const RAH: usize = 0x5404;
+/// Registres d'émission modifiés, dans l'ordre de leur restitution.
+const EMISSION: [usize; 9] = [TCTL, TDBAL, TDBAH, TDLEN, TDH, TDT, TXDCTL, TIPG, DEBUG];
 const SWFLAG: u32 = 1 << 5;
 /// CTRL : la carte n'émet plus aucune requête maître, messages compris.
 const ARRET_MAITRE: u32 = 1 << 2;
@@ -51,6 +65,12 @@ pub enum Faute {
     Phy,
     /// Aucune interruption, ou plus d'une.
     Interruption,
+    /// Pas de câble, ou carte et PHY en désaccord : rien n'est envoyé.
+    SansLien,
+    /// Protection mémoire refusée, ou accès refusé par VT-d.
+    Memoire,
+    /// Trame non émise, ou plus d'une.
+    Envoi,
 }
 
 pub trait Carte {
@@ -63,6 +83,31 @@ pub trait Carte {
         false
     }
     fn lien(&mut self, _lu: Lien) {}
+    /// Vrai : une seule trame est envoyée pendant la prise, réception arrêtée.
+    fn veut_envoi(&self) -> bool {
+        false
+    }
+    /// Écrit l'anneau et la trame, accorde ces deux seules pages à la carte et
+    /// rend l'adresse de l'anneau. N'ouvre pas le bus mastering.
+    fn accorder(&mut self, _source: [u8; 6]) -> Result<u64, Faute> {
+        Err(Faute::Memoire)
+    }
+    fn ouvrir_bus(&mut self) -> Result<(), Faute> {
+        Err(Faute::Memoire)
+    }
+    /// La carte a marqué le descripteur comme traité.
+    fn traitee(&mut self) -> bool {
+        false
+    }
+    /// Ferme le bus mastering, puis retire les pages. Toujours tenté, sans
+    /// effet si rien n'a été accordé. Un échec est définitif : les appels
+    /// suivants le répètent. Erreur si VT-d a refusé un accès.
+    fn retirer(&mut self) -> Result<(), Faute> {
+        Ok(())
+    }
+    fn envoyee(&mut self, _trames: u32) {}
+    /// Registre qui n'a pas gardé la valeur écrite.
+    fn ecart(&mut self, _registre: usize, _voulu: u32, _lu: u32) {}
     /// Annonce l'étape avant de l'exécuter : si la machine se fige, elle reste lisible.
     fn etape(&mut self, _nom: &'static str) {}
     fn lire(&mut self, o: usize) -> Result<u32, Faute>;
@@ -214,7 +259,91 @@ fn phy(c: &mut impl Carte, avant: Repos, registre: u32) -> Result<u32, Faute> {
     Ok(lu & 0xffff)
 }
 
-fn usage(c: &mut impl Carte, avant: Repos) -> Result<u32, Faute> {
+/// Bits dont la relecture compte. Le bit 22 de TXDCTL peut rester muet ;
+/// 5F04 est un registre de diagnostic, seul son bit 12 est réglé.
+fn exige(o: usize) -> u32 {
+    match o { TXDCTL => !(1 << 22), DEBUG => 1 << 12, _ => u32::MAX }
+}
+
+/// Une trame, un descripteur, aucune réception ni interruption. L'anneau est
+/// posé avant d'ouvrir le bus ; la seule écriture qui déclenche est TDT.
+fn envoyer(c: &mut impl Carte, avant: Repos, emission: &mut Option<[u32; 9]>) -> Result<(), Faute> {
+    let (bas, haut) = (mot(c, RAL)?, mot(c, RAH)?);
+    let b = bas.to_le_bytes();
+    let h = haut.to_le_bytes();
+    let source = [b[0], b[1], b[2], b[3], h[0], h[1]];
+    if haut >> 31 == 0 || source[0] & 1 != 0 || source == [0; 6] {
+        return Err(Faute::Envoi);
+    }
+    let mut releve = [0; 9];
+    for (v, o) in releve.iter_mut().zip(EMISSION) {
+        *v = mot(c, o)?;
+    }
+    if releve[0] & 2 != 0 {
+        return Err(Faute::Agitee);
+    }
+    // Un envoi laissé en suspens par le firmware bloquerait la file.
+    if releve[4] != releve[5] {
+        c.ecart(TDH, releve[5], releve[4]);
+        return Err(Faute::Agitee);
+    }
+    tenue(c, avant)?;
+    c.etape("protection memoire");
+    let anneau = c.accorder(source)?;
+    *emission = Some(releve);
+    let espace = if releve[7] & 0x3ff == 0 { 0x0060_2008 } else { releve[7] };
+    for (o, v) in [
+        (TDBAL, anneau as u32), (TDBAH, (anneau >> 32) as u32), (TDLEN, 128), (TDH, 0), (TDT, 0),
+        (TXDCTL, releve[6] & !0x017f_3f3f | 0x0141_001f), (TIPG, espace), (DEBUG, releve[8] | 1 << 12),
+    ] {
+        c.ecrire(o, v)?;
+        let lu = mot(c, o)?;
+        if (lu ^ v) & exige(o) != 0 {
+            c.ecart(o, v, lu);
+            return Err(Faute::Envoi);
+        }
+    }
+    // Compteur soldé : seules les trames de NovaOS comptent ensuite.
+    mot(c, TPT)?;
+    c.etape("envoi d'une trame");
+    c.ouvrir_bus()?;
+    let ouvert = avant.ctrl & !ARRET_MAITRE;
+    c.ecrire(CTRL, ouvert)?;
+    if mot(c, CTRL)? != ouvert {
+        return Err(Faute::Agitee);
+    }
+    c.ecrire(TCTL, releve[0] | 2)?;
+    if mot(c, TCTL)? != releve[0] | 2 {
+        return Err(Faute::Envoi);
+    }
+    c.ecrire(TDT, 1)?;
+    let mut trames = 0;
+    let faite = c.attendre(|c| {
+        trames += mot(c, TPT)?;
+        Ok(trames != 0 && c.traitee())
+    })?;
+    // Noté avant tout arrêt possible : une trame partie doit se voir.
+    c.envoyee(trames);
+    arreter_emission(c, releve[0])?;
+    vidanger(c, avant)?;
+    c.retirer()?;
+    let tardives = mot(c, TPT)?;
+    if tardives != 0 {
+        trames += tardives;
+        c.envoyee(trames);
+    }
+    if !faite || trames != 1 || mot(c, TDH)? != 1 {
+        return Err(Faute::Envoi);
+    }
+    tenue(c, avant)
+}
+
+fn arreter_emission(c: &mut impl Carte, tctl: u32) -> Result<(), Faute> {
+    c.ecrire(TCTL, tctl)?;
+    if mot(c, TCTL)? == tctl { Ok(()) } else { Err(Faute::Agitee) }
+}
+
+fn usage(c: &mut impl Carte, avant: Repos, emission: &mut Option<[u32; 9]>) -> Result<u32, Faute> {
     if !c.attendre(|c| Ok(mot(c, EXTCNF)? & SWFLAG != 0))? {
         return Err(Faute::Verrou);
     }
@@ -233,9 +362,16 @@ fn usage(c: &mut impl Carte, avant: Repos) -> Result<u32, Faute> {
             *v = phy(c, avant, n)? as u16;
         }
         let status = mot(c, STATUS)?;
-        c.lien(Lien {
+        let lien = Lien {
             status, commande: r[0], etat: r[2], annonce: r[3], pair: r[4], annonce_giga: r[5], pair_giga: r[6],
-        });
+        };
+        c.lien(lien);
+        if c.veut_envoi() {
+            if !lien.etabli() || !lien.coherent() {
+                return Err(Faute::SansLien);
+            }
+            envoyer(c, avant, emission)?;
+        }
     }
     if !c.interruption() {
         tenue(c, avant)?;
@@ -273,14 +409,35 @@ fn usage(c: &mut impl Carte, avant: Repos) -> Result<u32, Faute> {
 
 /// Toutes les étapes sont tentées, même après une faute : la première est
 /// rapportée. Le masque et la fermeture PCI précèdent le verrou.
-fn rendre(c: &mut impl Carte, avant: Repos) -> Result<(), Faute> {
+fn rendre(c: &mut impl Carte, avant: Repos, emission: Option<[u32; 9]>) -> Result<(), Faute> {
     let masque = c.ecrire(IMC, u32::MAX);
+    let arret = emission.map_or(Ok(()), |e| arreter_emission(c, e[0]));
     // Vidange avant la coupure PCI, si la prise a commencé.
     let vide = match mot(c, EXTCNF) {
         Ok(e) if e & SWFLAG != 0 => vidanger(c, avant),
         r => r.map(|_| ()),
     };
     let pci = c.fermer_irq();
+    let memoire = c.retirer();
+    // Bus et pages fermés : l'ancien anneau du firmware ne peut plus servir.
+    // Émission impossible à arrêter : l'anneau n'est pas touché.
+    let anneau = emission.filter(|_| arret.is_ok()).map_or(Ok(()), |e| {
+        // Envoi jamais achevé : la file interne n'est pas prouvée vide.
+        if mot(c, TDH)? != mot(c, TDT)? {
+            return Err(Faute::Envoi);
+        }
+        for (o, v) in EMISSION.into_iter().zip(e) {
+            c.ecrire(o, v)?;
+        }
+        for (o, v) in EMISSION.into_iter().zip(e) {
+            let lu = mot(c, o)?;
+            if (lu ^ v) & exige(o) != 0 {
+                c.ecart(o, v, lu);
+                return Err(Faute::Envoi);
+            }
+        }
+        Ok(())
+    });
     let verrou = (|| {
         let ext = mot(c, EXTCNF)?;
         if ext | SWFLAG != avant.ext | SWFLAG {
@@ -305,7 +462,7 @@ fn rendre(c: &mut impl Carte, avant: Repos) -> Result<(), Faute> {
         }
         Ok(())
     })();
-    masque.and(vide).and(pci).and(verrou)
+    masque.and(arret).and(vide).and(pci).and(memoire).and(anneau).and(verrou)
 }
 
 pub fn cycle(c: &mut impl Carte) -> Issue {
@@ -318,18 +475,28 @@ pub fn cycle(c: &mut impl Carte) -> Issue {
     // absence n'est pas une faute, elle est rapportée.
     if c.veut_lien() {
         c.etape("attente du lien");
-        for _ in 0..3 {
+        // Plus long avant un envoi, dans la limite des 45 s laissées au démarrage.
+        for _ in 0..if c.veut_envoi() { 8 } else { 3 } {
             match c.attendre(|c| Ok(mot(c, STATUS)? & 2 != 0)) {
                 Ok(true) => break,
                 Ok(false) => {}
                 Err(f) => return Issue::Refusee(f),
             }
         }
+        // Lien stable plusieurs secondes : l'appareil d'en face est prêt.
+        for _ in 0..if c.veut_envoi() { 4 } else { 0 } {
+            match c.attendre(|c| Ok(mot(c, STATUS)? & 2 == 0)) {
+                Ok(false) => {}
+                Ok(true) => return Issue::Refusee(Faute::SansLien),
+                Err(f) => return Issue::Refusee(f),
+            }
+        }
     }
     c.etape("verrou");
-    let r = c.ecrire(EXTCNF, avant.ext | SWFLAG).and_then(|()| usage(c, avant));
+    let mut emission = None;
+    let r = c.ecrire(EXTCNF, avant.ext | SWFLAG).and_then(|()| usage(c, avant, &mut emission));
     c.etape("restitution");
-    match (r, rendre(c, avant)) {
+    match (r, rendre(c, avant, emission)) {
         (Ok(phy), Ok(())) => Issue::Rendue { phy },
         (Err(f), Ok(())) => Issue::Refusee(f),
         (Ok(_), Err(r)) => Issue::Perdue(r, r),

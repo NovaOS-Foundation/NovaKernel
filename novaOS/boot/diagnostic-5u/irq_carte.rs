@@ -5,7 +5,7 @@
 //! entrées absentes. Toute interruption par message est alors rejetée, format
 //! historique compris (CFI nul). Une seule route peut être ouverte ensuite,
 //! pour une seule fonction, avec vérification de l'émetteur par le matériel.
-use super::garde_pmr::{Cadres, Etape, GCMD, GSTS, RTADDR, Refus, Registres, FSTS, IQH, IQT, ECAP};
+use super::garde_pmr::{Cadres, Etape, CAP, GCMD, GSTS, RTADDR, Refus, Registres, FSTS, IQH, IQT, ECAP};
 
 pub const IQA: usize = 0x90;
 pub const IRTA: usize = 0xb8;
@@ -67,8 +67,36 @@ fn commander(r: &mut impl Registres, u: usize, pose: u32) -> Result<(), Refus> {
 
 /// Vidage global du cache d'interruptions, confirmé par une écriture d'état.
 fn invalider(r: &mut impl Registres, m: &mut impl Memoire, u: usize, x: &mut Unite) -> Result<(), Refus> {
+    soumettre(r, m, u, x, 4)
+}
+
+/// Vide contextes et traductions de l'unité, écritures et lectures en cours
+/// menées à leur terme quand l'unité sait le faire.
+pub fn vider_traductions(r: &mut impl Registres, m: &mut impl Memoire, u: usize, x: &mut Unite) -> Result<(), Refus> {
+    let cap = r.lire64(u, CAP);
+    let drains = (cap >> 54 & 1) << 6 | (cap >> 55 & 1) << 7;
+    // Contextes achevés d'abord, traductions ensuite.
+    soumettre(r, m, u, x, 1 << 4 | 1)?;
+    soumettre(r, m, u, x, 1 << 4 | 2 | drains)?;
+    if en_vigueur(r, u, x) { Ok(()) } else { Err(Refus::Protection) }
+}
+
+/// Vrai si l'unité a refusé un accès de `rid`, ou en a perdu le compte.
+/// Lectures seulement.
+pub fn refus_note(r: &mut impl Registres, u: usize, rid: u16) -> bool {
+    let cap = r.lire64(u, CAP);
+    let (debut, n) = ((cap >> 24 & 0x3ff) as usize * 16, (cap >> 40 & 0xff) as usize + 1);
+    // Hors de la page projetée, rien ne peut être lu : tenu pour un refus.
+    debut + n * 16 > 4096 || r.lire32(u, FSTS) & 1 != 0
+        || (0..n).any(|i| {
+            let f = r.lire64(u, debut + i * 16 + 8);
+            f >> 63 != 0 && f as u16 == rid
+        })
+}
+
+fn soumettre(r: &mut impl Registres, m: &mut impl Memoire, u: usize, x: &mut Unite, ordre: u64) -> Result<(), Refus> {
     x.sequence = x.sequence.checked_add(1).ok_or(Refus::Delai)?;
-    m.ecrire(x.file, x.queue * 2, 4);
+    m.ecrire(x.file, x.queue * 2, ordre);
     m.ecrire(x.file, x.queue * 2 + 1, 0);
     let suite = (x.queue + 1) % 256;
     // Attente : écriture d'état et barrière sur les descripteurs précédents.

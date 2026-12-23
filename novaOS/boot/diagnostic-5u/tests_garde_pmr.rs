@@ -511,3 +511,89 @@ fn reservation_affichage_seule_et_a_l_identite() {
     // Échec avant publication du contexte : la racine reste en refus total.
     assert_eq!(p.traduire(racine, 16, 0x6000_0000), None);
 }
+
+/// Traduction d'un accès en lecture ou en écriture, domaine de l'envoi.
+fn acces(p: &Pages, racine: u64, rid: u16, iova: u64, ecrit: bool) -> Option<u64> {
+    let e = p.lire(racine, usize::from(rid >> 8) * 2);
+    let c = if e & 1 != 0 { p.lire(e & !4095, usize::from(rid & 255) * 2) } else { 0 };
+    if c & 1 == 0 || iova >> 48 != 0 { return None }
+    assert_eq!(p.lire(e & !4095, usize::from(rid & 255) * 2 + 1), 0x202);
+    let mut t = c & !4095;
+    for n in (0..4).rev() {
+        let e = p.lire(t, (iova >> (12 + 9 * n)) as usize & 511);
+        if e & if ecrit { 2 } else { 1 } == 0 { return None }
+        assert_eq!(e & 128, 0);
+        t = e & !4095;
+    }
+    Some(t | iova & 4095)
+}
+
+#[test]
+fn deux_pages_accordees_puis_retirees() {
+    const CARTE: u16 = 0xfe;
+    let cap = CAPS[3].1;
+    let occupes: Vec<Plage> = RAM.into_iter().chain([
+        // Écran du Dynabook : bases hautes, tailles inconnues.
+        Plage { debut: 0x40_0000_0000, fin: fin_naturelle(0x40_0000_0000) },
+        Plage { debut: 0x60_0000_0000, fin: fin_naturelle(0x60_0000_0000) },
+    ]).collect();
+    let b = adresse_vide(cap, &occupes).unwrap();
+    assert_eq!(b, 0x20_0000_0000);
+    let voulu = [
+        Accord { adresse: b + 0x5000, page: 0x7000_1000, ecriture: true },
+        Accord { adresse: b + 0x7000, page: 0x7000_9000, ecriture: false },
+    ];
+    let mut p = Pages { p: BTreeMap::new(), reste: 60 };
+    let racine = p.nouveau().unwrap();
+    // Une autre fonction du même bus existe déjà : elle ne doit pas changer.
+    ouvrir(&mut p, racine, cap, 16, &[Plage { debut: 0x6000_0000, fin: 0x6000_2000 }], &RAM).unwrap();
+    let ctx = accorder(&mut p, racine, cap, CARTE, &voulu, &occupes).unwrap();
+    for (a, l, e) in [
+        (b + 0x5010, Some(0x7000_1010), Some(0x7000_1010)), (b + 0x7004, Some(0x7000_9004), None),
+        (b + 0x4fff, None, None), (b + 0x6000, None, None), (b + 0x8000, None, None), (b, None, None),
+        (0x7000_1000, None, None), (0x7000_9000, None, None), (0xfee0_0000, None, None), (0, None, None),
+    ] {
+        assert_eq!((acces(&p, racine, CARTE, a, false), acces(&p, racine, CARTE, a, true)), (l, e), "{a:x}");
+        for autre in [0xf8, 0xfb, 0xfc, 0xfd, 0xe8, 0x1fe] { assert_eq!(acces(&p, racine, autre, a, false), None); }
+    }
+    for r in RAM {
+        for a in (r.debut..r.fin).step_by(0x137_1000) { assert_eq!(acces(&p, racine, CARTE, a, false), None) }
+    }
+    assert_eq!(accorder(&mut p, racine, cap, CARTE, &voulu, &occupes), Err(Refus::Reservation));
+    retirer(&mut p, ctx, CARTE);
+    for a in voulu { assert_eq!(acces(&p, racine, CARTE, a.adresse, false), None) }
+    assert_eq!(p.traduire(racine, 16, 0x6000_1000), Some(0x6000_1000));
+}
+
+#[test]
+fn accords_refuses() {
+    let cap = CAPS[3].1;
+    let b = 0x20_0000_0000;
+    let bon = Accord { adresse: b, page: 0x7000_1000, ecriture: true };
+    let essai = |cap, v: &[Accord], o: &[Plage], reste| {
+        let mut p = Pages { p: BTreeMap::new(), reste };
+        let racine = p.nouveau().unwrap();
+        let r = accorder(&mut p, racine, cap, 0xfe, v, o);
+        // Tout refus laisse la carte sans aucun droit.
+        if r.is_err() { assert_eq!(acces(&p, racine, 0xfe, b, false), None) }
+        r.map(|_| ())
+    };
+    assert_eq!(essai(cap, &[bon], &RAM, 60), Ok(()));
+    for m in [
+        Accord { adresse: b + 1, ..bon }, Accord { page: 0x7000_1008, ..bon }, Accord { page: 0, ..bon },
+        Accord { adresse: 0x7000_1000, ..bon }, Accord { adresse: b + ETENDUE, ..bon }, Accord { adresse: b - 4096, ..bon },
+    ] { assert_eq!(essai(cap, &[m], &RAM, 60), Err(Refus::Reservation), "{m:x?}"); }
+    assert_eq!(essai(cap, &[bon, Accord { page: 0x7000_2000, ..bon }], &RAM, 60), Err(Refus::Reservation));
+    assert_eq!(essai(cap, &[bon, Accord { adresse: b + 4096, ..bon }], &RAM, 60), Err(Refus::Reservation));
+    assert_eq!(essai(cap & !(1 << 10), &[bon], &RAM, 60), Err(Refus::Capacite));
+    assert_eq!(essai(cap | 1 << 4, &[bon], &RAM, 60), Err(Refus::Capacite));
+    for reste in 1..6 { assert_eq!(essai(cap, &[bon], &RAM, reste), Err(Refus::Memoire)); }
+    // L'adresse prévue est occupée : une autre étendue est choisie, donc refus ici.
+    let o = [Plage { debut: b + 0x1000, fin: b + 0x2000 }];
+    assert_eq!(adresse_vide(cap, &o), Some(0x10_0000_0000));
+    assert_eq!(essai(cap, &[bon], &o, 60), Err(Refus::Reservation));
+    // Tout est occupé, ou l'unité ne traduit pas si haut.
+    assert_eq!(adresse_vide(cap, &[Plage { debut: 0, fin: 1 << 39 }]), None);
+    assert_eq!(adresse_vide(cap & !(63 << 16) | 35 << 16, &[]), Some(0x8_0000_0000));
+    assert_eq!((fin_naturelle(0x603d00_0000), fin_naturelle(1 << 63)), (0x603e00_0000, u64::MAX));
+}

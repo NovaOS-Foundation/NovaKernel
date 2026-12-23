@@ -23,6 +23,8 @@ prise-i219 = ["releve-i219"]
 interruption-i219 = ["prise-i219"]
 # La prise sans interruption, avec lecture de l'état du lien (L6c).
 lien-i219 = ["prise-i219"]
+# Une trame, vers deux pages accordées par VT-d, réception arrêtée (lot L7).
+trame-i219 = ["lien-i219"]
 retrait-efi-ram = []
 garde-efi-vtd = ["retrait-efi-ram"]
 suite-pcie = ["voisin-pcie"]

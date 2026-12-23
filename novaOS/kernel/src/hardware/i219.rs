@@ -6,12 +6,13 @@
 //! est écrite en configuration. Avec `releve-i219` seul, elle-même est seulement
 //! lue ; `prise-i219` la prend sans interruption ni DMA, `interruption-i219` avec un
 //! seul message. Aucune autre fonction, SSD compris, n'est
-//! modifiée. Aucune trame.
+//! modifiée. `trame-i219` envoie une seule trame depuis deux pages accordées
+//! par VT-d ; les autres profils n'en envoient aucune.
 use super::{block::io::{Region, wait}, garde_dma, pci_ports};
 use crate::{boot, boot_id, hal::log, memory};
 use core::sync::atomic::{AtomicU32, Ordering, fence};
 use novaos_vtd_multi::{
-    garde_pmr::Plage,
+    garde_pmr::{Plage, fin_naturelle},
     prise_i219::{Carte, Etat, Faute, Issue, Lien, cycle},
     titre_carte::{Cliche, Guichet, OCTETS, PAGES, RID, Refus, Titre, Usage},
 };
@@ -33,6 +34,17 @@ const USAGE: Usage = if cfg!(all(feature = "releve-i219", not(feature = "prise-i
 const AVEC_IRQ: bool = cfg!(any(not(feature = "prise-i219"), feature = "interruption-i219"));
 /// L6c : état du lien lu pendant la prise.
 const AVEC_LIEN: bool = cfg!(feature = "lien-i219");
+/// L7 : une trame de diffusion, type réservé aux essais locaux (88B5).
+#[cfg(feature = "trame-i219")]
+fn trame(source: [u8; 6]) -> [u8; 60] {
+    let mut t = [0; 60];
+    t[..6].fill(0xff);
+    t[6..12].copy_from_slice(&source);
+    t[12..14].copy_from_slice(&[0x88, 0xb5]);
+    let texte = b"NovaOS essai v7 trame unique";
+    t[14..14 + texte.len()].copy_from_slice(texte);
+    t
+}
 
 #[derive(Debug)]
 #[allow(dead_code)] // Champs lus par le journal.
@@ -122,7 +134,7 @@ fn fonctions(mut voir: impl FnMut(u16)) {
 /// Toute plage déjà attribuée. Une BAR voisine n'est mesurable qu'en
 /// l'écrivant, ce qui est exclu : sa base ne doit pas tomber dans la nôtre.
 /// Les fenêtres des ponts, elles, sont lues en entier.
-fn occupes(bar: Plage) -> Resultat<alloc::vec::Vec<Plage>> {
+fn occupes(bar: Plage, larges: bool) -> Resultat<alloc::vec::Vec<Plage>> {
     let mut v = alloc::vec::Vec::new();
     let plein = Arret::Projection(memory::Error::Exhausted);
     for e in boot::memory().map_err(|_| Arret::Configuration)?.entries {
@@ -152,7 +164,9 @@ fn occupes(bar: Plage) -> Resultat<alloc::vec::Vec<Plage>> {
                     base |= u64::from(cfg(rid, 0x10 + 4 * i)) << 32;
                 }
                 if base != 0 {
-                    v.push(Plage { debut: base, fin: base.saturating_add(16) });
+                    // Taille inconnue : la base seule, ou tout ce qu'elle permet.
+                    let fin = if larges { fin_naturelle(base) } else { base.saturating_add(16) };
+                    v.push(Plage { debut: base, fin });
                 }
             }
             i += 1;
@@ -214,7 +228,7 @@ impl Fenetre {
         }
         let c = cliche();
         let base = u64::from(c.bars[0]);
-        let voisins = occupes(Plage { debut: base, fin: base + OCTETS })?;
+        let voisins = occupes(Plage { debut: base, fin: base + OCTETS }, false)?;
         let titre = GUICHET.avec(|g| g.emettre(USAGE, demarrage, c, cliche(), voisins))?;
         for n in 0..PAGES {
             if let Err(e) = memory::projeter_page_titree(titre.page(n)?, Self::va(n)) {
@@ -293,9 +307,17 @@ struct Session<'a> {
     voie: Option<garde_dma::Voie>,
     /// Position de la capacité, adresse basse, haute et donnée d'origine.
     msi: Option<(usize, u32, u32, u16)>,
+    #[cfg(feature = "trame-i219")]
+    acces: Option<garde_dma::Acces>,
+    /// Retrait non prouvé ou accès refusé : la carte est perdue.
+    #[cfg(feature = "trame-i219")]
+    anomalie: bool,
 }
 
-impl Session<'_> {
+impl<'a> Session<'a> {
+    fn neuve(fenetre: &'a Fenetre) -> Self {
+        Self { fenetre, voie: None, msi: None, #[cfg(feature = "trame-i219")] acces: None, #[cfg(feature = "trame-i219")] anomalie: false }
+    }
     fn bme(&self, ouvert: bool) -> bool {
         let v = self.fenetre.titre.commande() & !4 | 1 << 10 | u16::from(ouvert) << 2;
         cfg16_ecrire(4, v);
@@ -343,6 +365,62 @@ impl Carte for Session<'_> {
         noter(alloc::format!("PHY 0:{:04x} 1:{:04x} 4:{:04x} 5:{:04x} 9:{:04x} 10:{:04x} | STATUS {:08x} | carte et PHY {}",
             l.commande, l.etat, l.annonce, l.pair, l.annonce_giga, l.pair_giga, l.status,
             if l.coherent() { "d'accord" } else { "EN DESACCORD" }));
+    }
+    #[cfg(feature = "trame-i219")]
+    fn veut_envoi(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "trame-i219")]
+    fn accorder(&mut self, source: [u8; 6]) -> Result<u64, Faute> {
+        if self.acces.is_some() || cfg16(4) & 4 != 0 {
+            return Err(Faute::Memoire);
+        }
+        // Lectures seules, pour comprendre un envoi manqué : TARC0, FEXTNVM4 et
+        // l'état de file que la carte publie en configuration.
+        noter(alloc::format!("Avant l'envoi : TARC0 {:08x} NVM4 {:08x} file {:04x}",
+            self.lire(0x3840)?, self.lire(0x24)?, cfg16(0xe4)));
+        let base = self.fenetre.titre.base();
+        let bar = Plage { debut: base, fin: base + OCTETS };
+        let mut v = occupes(bar, true).map_err(|_| Faute::Memoire)?;
+        v.push(bar);
+        let a = garde_dma::accorder(RID, &trame(source), &v).map_err(|e| {
+            noter(alloc::format!("Memoire refusee a la carte : {e:?}"));
+            Faute::Memoire
+        })?;
+        noter(alloc::format!("Memoire ouverte : 2 pages, vues a {:x} | rien d'autre", a.anneau));
+        let anneau = a.anneau;
+        self.acces = Some(a);
+        Ok(anneau)
+    }
+    #[cfg(feature = "trame-i219")]
+    fn ouvrir_bus(&mut self) -> Result<(), Faute> {
+        if self.acces.is_some() && self.bme(true) { Ok(()) } else { Err(Faute::Memoire) }
+    }
+    #[cfg(feature = "trame-i219")]
+    fn traitee(&mut self) -> bool {
+        self.acces.as_ref().is_some_and(|a| a.traitee())
+    }
+    #[cfg(feature = "trame-i219")]
+    fn retirer(&mut self) -> Result<(), Faute> {
+        let Some(a) = self.acces.take() else {
+            return if self.anomalie { Err(Faute::Memoire) } else { Ok(()) };
+        };
+        let ferme = self.bme(false);
+        let faite = a.traitee();
+        let r = garde_dma::retirer(a);
+        noter(alloc::format!("Memoire refermee : {} | bus coupe {ferme} | descripteur {}",
+            match &r { Ok(()) => "aucun refus VT-d".into(), Err(e) => alloc::format!("ANOMALIE {e:?}") },
+            if faite { "traite" } else { "NON TRAITE" }));
+        self.anomalie = !ferme || r.is_err();
+        if self.anomalie { Err(Faute::Memoire) } else { Ok(()) }
+    }
+    #[cfg(feature = "trame-i219")]
+    fn envoyee(&mut self, n: u32) {
+        noter(alloc::format!("TRAMES ENVOYEES {n} (1 attendue)"));
+    }
+    #[cfg(feature = "trame-i219")]
+    fn ecart(&mut self, o: usize, voulu: u32, lu: u32) {
+        noter(alloc::format!("Registre {o:04x} : ecrit {voulu:08x}, relu {lu:08x}"));
     }
     fn etape(&mut self, _nom: &'static str) {
         #[cfg(all(feature = "prise-i219", feature = "live-video-6a"))]
@@ -453,7 +531,7 @@ pub(crate) fn releve(mut ligne: impl FnMut(&str)) {
 fn relever() -> Resultat<Result<(), Faute>> {
     let f = Fenetre::ouvrir()?;
     let lectures = {
-        let mut s = Session { fenetre: &f, voie: None, msi: None };
+        let mut s = Session::neuve(&f);
         (Etat::lire(&mut s), Etat::lire(&mut s))
     };
     f.rendre()?;
@@ -480,7 +558,7 @@ fn admettre() -> Resultat<Issue> {
     // Usage unique : une seconde demande échoue pendant la détention.
     let seconde = Fenetre::ouvrir();
     let issue = if matches!(seconde, Err(Arret::Titre(Refus::Consomme))) {
-        let mut s = Session { fenetre: &f, voie: None, msi: None };
+        let mut s = Session::neuve(&f);
         let avant = Etat::lire(&mut s);
         let issue = cycle(&mut s);
         // Avant et après sur l'écran : la restitution doit se voir.

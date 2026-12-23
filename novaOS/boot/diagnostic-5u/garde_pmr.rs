@@ -501,6 +501,91 @@ pub fn ouvrir(
     Ok(())
 }
 
+/// Page ouverte à une seule fonction, à une adresse choisie par NovaOS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Accord {
+    pub adresse: u64,
+    pub page: u64,
+    /// Faux : lecture seule pour la carte.
+    pub ecriture: bool,
+}
+
+/// Étendue où une adresse d'accord ne désigne rien si VT-d est contourné.
+pub const ETENDUE: u64 = 1 << 30;
+const CANDIDATS: [u64; 5] = [0x20_0000_0000, 0x10_0000_0000, 0x30_0000_0000, 0x18_0000_0000, 0x08_0000_0000];
+
+/// Première étendue libre de tout : ni mémoire, ni carte, ni fenêtre. Un accès
+/// qui échapperait à la traduction n'y trouverait aucun destinataire.
+pub fn adresse_vide(cap: u64, occupes: &[Plage]) -> Option<u64> {
+    let largeur = (((cap >> 16) & 63) + 1).min(48);
+    CANDIDATS.into_iter().find(|&d| {
+        let e = Plage { debut: d, fin: d + ETENDUE };
+        e.fin <= 1 << largeur && !occupes.iter().any(|o| o.recouvre(e))
+    })
+}
+
+/// Une BAR de base `b` est alignée sur sa taille : elle finit au plus tard ici.
+/// La mesurer demanderait de l'écrire.
+pub fn fin_naturelle(b: u64) -> u64 {
+    b.saturating_add(b & b.wrapping_neg())
+}
+
+/// Donne à `rid` ces seules pages. Le contexte est écrit en dernier. Retourne
+/// son cadre, pour le retrait. L'appelant vide ensuite les caches de l'unité.
+pub fn accorder(
+    c: &mut impl Cadres, racine: u64, cap: u64, rid: u16, accords: &[Accord], occupes: &[Plage],
+) -> Result<u64, Refus> {
+    // Quatre niveaux, sans tampon d'écriture à vider à part.
+    if cap & (1 << 10 | 1 << 4) != 1 << 10 {
+        return Err(Refus::Capacite);
+    }
+    let base = adresse_vide(cap, occupes).ok_or(Refus::Reservation)?;
+    for (i, a) in accords.iter().enumerate() {
+        if (a.adresse | a.page) & 4095 != 0 || a.page == 0
+            || a.adresse < base || a.adresse >= base + ETENDUE
+            || accords[..i].iter().any(|b| b.adresse == a.adresse || b.page == a.page)
+        {
+            return Err(Refus::Reservation);
+        }
+    }
+    let bus = usize::from(rid >> 8) * 2;
+    let i = usize::from(rid & 255) * 2;
+    let e = c.lire(racine, bus);
+    if e & 1 != 0 && (c.lire(e & !4095, i) | c.lire(e & !4095, i + 1)) != 0 {
+        return Err(Refus::Reservation);
+    }
+    let sommet = c.nouveau().ok_or(Refus::Memoire)?;
+    for a in accords {
+        let mut t = sommet;
+        for niveau in (1..4).rev() {
+            let i = (a.adresse >> (12 + 9 * niveau)) as usize & 511;
+            let e = c.lire(t, i);
+            t = if e & 3 != 0 { e & !4095 } else {
+                let n = c.nouveau().ok_or(Refus::Memoire)?;
+                c.ecrire(t, i, n | 3);
+                n
+            };
+        }
+        c.ecrire(t, (a.adresse >> 12) as usize & 511, a.page | 1 | u64::from(a.ecriture) << 1);
+    }
+    let ctx = if e & 1 != 0 { e & !4095 } else {
+        let t = c.nouveau().ok_or(Refus::Memoire)?;
+        c.ecrire(racine, bus, t | 1);
+        t
+    };
+    // Domaine 2, quatre niveaux, requêtes non traduites seulement.
+    c.ecrire(ctx, i + 1, 2 << 8 | 2);
+    c.ecrire(ctx, i, sommet | 1);
+    Ok(ctx)
+}
+
+/// Retire tout à `rid` : le contexte redevient absent.
+pub fn retirer(c: &mut impl Cadres, ctx: u64, rid: u16) {
+    let i = usize::from(rid & 255) * 2;
+    c.ecrire(ctx, i, 0);
+    c.ecrire(ctx, i + 1, 0);
+}
+
 #[cfg(test)]
 #[path = "tests_garde_pmr.rs"]
 mod tests;
