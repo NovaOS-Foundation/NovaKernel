@@ -183,6 +183,19 @@ fn main() {
     } else {
         &["link-arg=--defsym=NOVA_BASE_FIXE=0x1000000"]
     };
+    // À adresse fixe, un segment DYNAMIC vide resterait dans l'en-tête. Le noyau
+    // refuse avec raison tout DYNAMIC hors d'un exécutable relogeable.
+    println!("cargo::rerun-if-changed=../user/novafs/service.ld");
+    let script_service = manifest.join("../user/novafs/service.ld").canonicalize().unwrap();
+    let script_service = if pie { script_service } else {
+        use std::fs;
+        let texte = fs::read_to_string(&script_service).unwrap();
+        let fixe = texte.replace("  dynamic PT_DYNAMIC FLAGS(6);\n", "").replace(" :rw :dynamic", " :rw");
+        assert!(!fixe.contains("PT_DYNAMIC") && !fixe.contains(":dynamic"), "script de liens à adresse fixe");
+        let chemin = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("service-fixe.ld");
+        fs::write(&chemin, fixe).unwrap();
+        chemin
+    };
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     if env::var_os("CARGO_FEATURE_NOVAFS_TRANSACTIONS_T3_PROBE").is_some() {
         println!("cargo::rerun-if-changed=../tests/novafs_t3");
@@ -336,7 +349,7 @@ fn main() {
         let linker = format!(
             "link-arg=-T{}",
             user.join(if file_client {
-                "novafs/service.ld"
+                script_service.to_str().unwrap()
             } else {
                 "demo.ld"
             })
@@ -348,7 +361,7 @@ fn main() {
         let mut rust = Command::new(env::var_os("RUSTC").unwrap());
         rust.arg(format!("--remap-path-prefix={}/.rustup=/rustup", env::var("HOME").unwrap()));
         let linker = if nvme_rw {
-            format!("link-arg=-T{}", user.join("novafs/service.ld").display())
+            format!("link-arg=-T{}", script_service.display())
         } else {
             linker
         };
@@ -481,7 +494,7 @@ fn main() {
     println!("cargo::rerun-if-changed=../../novaFS/src");
     println!("cargo::rerun-if-changed=../../novaFS/Cargo.toml");
     let service = user.join("novafs");
-    let linker = service.join("service.ld").canonicalize().unwrap();
+    let linker = script_service;
     let work = out.join("service-target");
     // Workspace et target-dir séparés pour que les dépendances invitées ne soient
     // jamais liées à l'ELF superviseur, même en compilation incrémentale.
