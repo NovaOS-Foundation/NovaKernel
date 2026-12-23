@@ -66,7 +66,7 @@ fn commander(r: &mut impl Registres, u: usize, pose: u32) -> Result<(), Refus> {
 }
 
 /// Vidage global du cache d'interruptions, confirmé par une écriture d'état.
-fn invalider(r: &mut impl Registres, m: &mut impl Memoire, u: usize, x: &mut Unite) -> Result<(), Refus> {
+pub fn invalider(r: &mut impl Registres, m: &mut impl Memoire, u: usize, x: &mut Unite) -> Result<(), Refus> {
     soumettre(r, m, u, x, 4)
 }
 
@@ -138,6 +138,65 @@ pub fn refus_note(r: &mut impl Registres, u: usize, rid: u16) -> bool {
             let f = r.lire64(u, debut + i * 16 + 8);
             f >> 63 != 0 && f as u16 == rid
         })
+}
+
+/// Refus notés par une unité depuis le dernier relevé.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Bilan {
+    /// Accès refusés à la fonction interrogée.
+    pub propres: usize,
+    /// Accès refusés à d'autres fonctions, acquittés ici.
+    pub etrangers: usize,
+    /// Dernier émetteur étranger noté.
+    pub emetteur: u16,
+    /// Un refus de plus n'a pas pu être noté : il peut venir de n'importe qui.
+    pub perdus: bool,
+}
+
+/// Relève le journal de l'unité. Les refus d'autres cartes sont acquittés pour
+/// ne pas masquer le suivant. Ceux de `rid` et le débordement ne le sont que
+/// si `solder` : la carte est alors hors d'état d'émettre et le compte est fait.
+/// `None` si le journal est illisible ou si l'unité n'est plus tenue.
+pub fn relever(r: &mut impl Registres, u: usize, x: &Unite, rid: u16, solder: bool) -> Option<Bilan> {
+    let mut b = Bilan::default();
+    // Lu avant les enregistrements : un débordement ultérieur reste posé.
+    b.perdus = r.lire32(u, FSTS) & 1 != 0;
+    let n = notes(r, u);
+    if n.is_empty() || !en_vigueur(r, u, x) {
+        return None;
+    }
+    for (o, haut) in n {
+        if haut >> 63 == 0 {
+            continue;
+        }
+        let propre = haut as u16 == rid;
+        if propre {
+            b.propres += 1;
+        } else {
+            b.etrangers += 1;
+            b.emetteur = haut as u16;
+        }
+        if !propre || solder {
+            r.ecrire32(u, o + 12, 1 << 31);
+        }
+    }
+    b.perdus |= r.lire32(u, FSTS) & 1 != 0;
+    if b.perdus && solder {
+        r.ecrire32(u, FSTS, 1);
+    }
+    Some(b)
+}
+
+/// Journal lisible et interruption de faute masquée. Un refus attend sa lecture.
+pub fn masquer_fautes(r: &mut impl Registres, u: usize) -> Result<(), Refus> {
+    if notes(r, u).is_empty() {
+        return Err(Refus::Capacite);
+    }
+    r.ecrire32(u, FECTL, 1 << 31);
+    if r.lire32(u, FECTL) >> 31 == 0 { Err(Refus::Relecture) } else { Ok(()) }
+}
+pub fn journal_lisible(r: &mut impl Registres, u: usize) -> bool {
+    !notes(r, u).is_empty()
 }
 
 fn soumettre(r: &mut impl Registres, m: &mut impl Memoire, u: usize, x: &mut Unite, ordre: u64) -> Result<(), Refus> {

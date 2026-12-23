@@ -638,20 +638,20 @@ irq_entry!(wake_entry, super::lapic::wake);
 #[cfg(feature = "admission-i219")]
 irq_entry!(carte_entry, super::lapic::carte);
 
-#[cfg(feature = "admission-i219")]
+#[cfg(garde_irq)]
 static JETEES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-#[cfg(feature = "admission-i219")]
+#[cfg(garde_irq)]
 extern "C" fn jeter() {
     JETEES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     super::lapic::acquitter_orpheline();
 }
-#[cfg(feature = "admission-i219")]
+#[cfg(garde_irq)]
 irq_entry!(jeter_entry, jeter);
 
 /// Sert une seule fois, avant l'ordonnanceur : tout message reçu avant la
 /// fermeture passe par une table provisoire qui le jette. Les portes du noyau
 /// n'en voient aucun. Un vecteur d'exception forgé est un refus.
-#[cfg(feature = "admission-i219")]
+#[cfg(garde_irq)]
 pub(crate) fn solder_interruptions() -> Option<u32> {
     let _garde = hal::interrupts::Guard::new();
     super::lapic::publier();

@@ -104,7 +104,7 @@ impl Banc {
     fn attendus(&self) -> Vec<Attendu> {
         RACINES[..self.u.len()]
             .iter()
-            .map(|&racine| Attendu { masque_bas: 0xfffff, masque_haut: 0xfffff, racine, plafond: u64::MAX, exempte: false })
+            .map(|&racine| Attendu { masque_bas: 0xfffff, masque_haut: 0xfffff, racine, plafond: u64::MAX, exempte: false, libre: false })
             .collect()
     }
     fn lancer(&mut self) -> Result<(), Etape> {
@@ -252,6 +252,41 @@ fn unite_de_l_ecran() {
         let mut b = Banc::nouveau();
         assert_eq!(relayer(&mut b, &a, &RAM), Err(Etape { unite: u, refus: Refus::Protection }));
         assert!(b.ecritures.is_empty());
+    }
+}
+
+/// Garde permanente sans chargeur modifié : PMR absentes, nulles ou laissées
+/// par le firmware. Elles ne tombent jamais avant la traduction NovaOS.
+#[test]
+fn sans_remise_du_chargeur() {
+    for sans_registre in [false, true] {
+        for pmen in [0, PMR_ACTIVES] {
+            let mut b = Banc::nouveau();
+            for u in &mut b.u {
+                u.pmen = pmen;
+                u.plm = (0xfff0_0000, 0);
+                if sans_registre { u.cap &= !(3 << 5) }
+            }
+            let mut a = b.attendus();
+            assert!(relayer(&mut b, &a, &RAM).is_err() && b.ecritures.is_empty());
+            a.iter_mut().for_each(|a| a.libre = true);
+            relayer(&mut b, &a, &RAM).unwrap();
+            assert!(b.u.iter().zip(RACINES).all(|(u, r)| u.gsts == TE | RTP && u.racine_active == r));
+            let ecrites = b.ecritures.iter().filter(|e| e.1 == PMEN).count();
+            assert_eq!(ecrites, if pmen != 0 && !sans_registre { 4 } else { 0 });
+            if pmen != 0 { assert_eq!(b.trou, None) }
+        }
+    }
+    // Une seule unité inadaptée : aucune n'est écrite.
+    for u in 0..4 {
+        for f in [|x: &mut Unite| x.cap |= 1 << 4, |x: &mut Unite| x.ver = 0x60, |x: &mut Unite| x.cap = u64::MAX] {
+            let mut b = Banc::nouveau();
+            f(&mut b.u[u]);
+            let mut a = b.attendus();
+            a.iter_mut().for_each(|a| a.libre = true);
+            assert_eq!(relayer(&mut b, &a, &RAM), Err(Etape { unite: u, refus: Refus::Capacite }));
+            assert!(b.ecritures.is_empty());
+        }
     }
 }
 

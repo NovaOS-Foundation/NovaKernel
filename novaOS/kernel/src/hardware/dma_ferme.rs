@@ -9,7 +9,7 @@
 //! pilote admis plus tard doit pouvoir traverser le pont.
 //!
 //! Aucun pilote du profil ordinaire ne réactive le DMA hors d'un domaine IOMMU
-//! (VT-d sur Q35, virtio-iommu sur ArmVirt) : le transport bloc exige le
+//! (garde VT-d permanente sur PC, virtio-iommu sur ArmVirt) : le transport bloc exige le
 //! domaine avant `Config::master(true)`.
 use crate::hal::log;
 
@@ -48,7 +48,7 @@ struct Bilan {
     echecs: u32,
 }
 
-fn parcourir(bus: u8, bilan: &mut Bilan, vus: &mut [u64; 4]) {
+fn parcourir(bus: u8, ecrans: &[u16], bilan: &mut Bilan, vus: &mut [u64; 4]) {
     // Un bus n'est visité qu'une fois, même si un pont mal configuré y renvoie.
     let (mot, bit) = (usize::from(bus) / 64, bus % 64);
     if vus[mot] & (1 << bit) != 0 {
@@ -71,7 +71,8 @@ fn parcourir(bus: u8, bilan: &mut Bilan, vus: &mut [u64; 4]) {
             let entete = lire(bus, dev, func, 0xc).map_or(0, |v| (v >> 16) as u8);
             if entete & 0x7f == 0 {
                 let commande = lire(bus, dev, func, 4).map_or(0, |v| v as u16);
-                if commande & BUS_MASTER != 0 {
+                let ecran = ecrans.contains(&(u16::from(bus) << 8 | u16::from(dev) << 3 | u16::from(func)));
+                if commande & BUS_MASTER != 0 && !ecran {
                     let coupee = ecrire_commande(bus, dev, func, commande & !BUS_MASTER).is_some()
                         && lire(bus, dev, func, 4).is_some_and(|v| v as u16 & BUS_MASTER == 0);
                     if coupee {
@@ -89,7 +90,7 @@ fn parcourir(bus: u8, bilan: &mut Bilan, vus: &mut [u64; 4]) {
                 bilan.ponts += 1;
                 if let Some(secondaire) = lire(bus, dev, func, 0x18).map(|v| (v >> 8) as u8) {
                     if secondaire > bus {
-                        parcourir(secondaire, bilan, vus);
+                        parcourir(secondaire, ecrans, bilan, vus);
                     }
                 }
             }
@@ -100,11 +101,12 @@ fn parcourir(bus: u8, bilan: &mut Bilan, vus: &mut [u64; 4]) {
     }
 }
 
-/// Coupe le DMA hérité. Refuse de démarrer si une fonction garde le bus mastering.
-pub(crate) fn fermer() {
+/// Coupe le DMA hérité, sauf celui des `ecrans` que VT-d va borner à leur plage
+/// réservée. Refuse de démarrer si une fonction garde le bus mastering.
+pub(crate) fn fermer(ecrans: &[u16]) {
     let mut bilan = Bilan::default();
     let mut vus = [0u64; 4];
-    parcourir(0, &mut bilan, &mut vus);
+    parcourir(0, ecrans, &mut bilan, &mut vus);
     log(format_args!(
         "DMA ferme par defaut : fonctions={} maitres_coupes={} ponts={} echecs={}",
         bilan.fonctions, bilan.coupees, bilan.ponts, bilan.echecs

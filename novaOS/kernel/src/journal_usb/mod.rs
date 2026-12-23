@@ -23,7 +23,8 @@ use alloc::{format, string::String};
 use core::fmt::Write as _;
 use courtier::{Origine, Plage, Refus};
 use reservation::{Etendue, SECTEUR};
-use xhci::{CC_COURT, CC_STALL, CC_SUCCES, Plateforme, Resultat, Xhci};
+use crate::hardware::garde_dma::permanente::{self, Titre};
+use xhci::{CC_COURT, CC_STALL, CC_SUCCES, Droits, Plateforme, Resultat, Xhci};
 
 /// Fenêtre virtuelle réservée au BAR du contrôleur (1 Mio maximum).
 const FENETRE: u64 = crate::memory::IO_BASE + 0x00d0_0000;
@@ -36,6 +37,38 @@ struct Noyau {
     taille: usize,
     pa: u64,
     hz_ms: u64,
+    rid: u16,
+    /// Domaine VT-d du seul contrôleur. Absent après une fermeture prouvée.
+    titre: Option<Titre>,
+    pages: alloc::vec::Vec<u64>,
+}
+
+fn maitre(rid: u16, oui: bool) -> bool {
+    let c = crate::hardware::journal_pci(rid, 4, 2, None);
+    crate::hardware::journal_pci(rid, 4, 2, Some(if oui { c | 4 } else { c & !4 }));
+    (crate::hardware::journal_pci(rid, 4, 2, None) & 4 != 0) == oui
+}
+
+impl Drop for Noyau {
+    /// Sur toute issue : bus coupé, domaine fermé, puis cadres rendus. Une
+    /// fermeture non prouvée garde les cadres épinglés et la carte condamnée.
+    fn drop(&mut self) {
+        let Some(mut titre) = self.titre.take() else { return };
+        if !maitre(self.rid, false) {
+            crate::hal::log(format_args!("USB {:04x} : bus mastering non coupe, cadres gardes", self.rid));
+            return;
+        }
+        match titre.fermer() {
+            Ok(()) => {
+                titre.rendre();
+                crate::hal::log(format_args!("USB {:04x} : domaine ferme, {} pages rendues", self.rid, self.pages.len()));
+                // Sûreté : domaine retiré, traductions vidées et confirmées. Les
+                // anneaux qui pointent ces pages finissent avec le pilote.
+                self.pages.drain(..).for_each(|pa| unsafe { crate::memory::release_dma(pa) });
+            }
+            Err(e) => crate::hal::log(format_args!("USB {:04x} : fermeture non prouvee {e:?}, cadres gardes", self.rid)),
+        }
+    }
 }
 
 impl Noyau {
@@ -54,9 +87,22 @@ impl Noyau {
 }
 
 impl Plateforme for Noyau {
-    fn page_dma(&mut self) -> Resultat<(u64, *mut u8)> {
+    fn page_dma(&mut self, droits: Droits) -> Resultat<(u64, *mut u8)> {
+        let titre = self.titre.as_mut().ok_or("protection DMA absente")?;
+        self.pages.try_reserve(1).map_err(|_| "pages DMA epuisees")?;
         let (pa, va) = crate::memory::pin_dma().map_err(|_| "pages DMA epuisees")?;
-        Ok((pa, va as *mut u8))
+        let droits = match droits { Droits::Lecture => 1, Droits::Ecriture => 2, Droits::Deux => 3 };
+        // Inscrite avant d'être posée : rendue seulement après la fermeture.
+        self.pages.push(pa);
+        let vue = titre.poser(self.pages.len() - 1, pa, droits).map_err(|_| "page refusee par la protection DMA")?;
+        Ok((vue, va as *mut u8))
+    }
+    fn ouvrir_dma(&mut self) -> Resultat<()> {
+        self.titre.as_mut().ok_or("protection DMA absente")?.ouvrir().map_err(|_| "domaine DMA refuse")?;
+        if maitre(self.rid, true) { Ok(()) } else { Err("bus mastering xHCI refuse") }
+    }
+    fn dma_sain(&self) -> bool {
+        self.titre.as_ref().is_some_and(Titre::saine)
     }
     fn lire32(&self, o: usize) -> u32 {
         assert!(o % 4 == 0 && o + 4 <= self.taille, "registre xHCI hors fenetre");
@@ -339,11 +385,13 @@ pub(crate) fn exporter(
     if base == 0 || base & 0xfff != 0 {
         return Err("BAR xHCI non attribue");
     }
-    // MSE + BME, INTx masqué : le pilote fonctionne en scrutation.
+    // Registres lisibles, INTx masqué, bus encore coupé : il n'est ouvert
+    // qu'une fois le contrôleur réinitialisé et ses pages accordées.
     let commande = pci(4, 2, None);
-    pci(4, 2, Some((commande | 0x6 | (1 << 10)) & 0xffff));
+    pci(4, 2, Some((commande & !4 | 0x2 | (1 << 10)) & 0xffff));
+    let titre = permanente::prendre(rid).map_err(|_| "protection DMA absente ou refusee pour ce controleur")?;
     let hz = if tsc_hz != 0 { tsc_hz } else { crate::hal::timer::counter_hz() };
-    let mut n = Noyau { va: FENETRE as usize, taille: 0, pa: base, hz_ms: (hz / 1000).max(1) };
+    let mut n = Noyau { va: FENETRE as usize, taille: 0, pa: base, hz_ms: (hz / 1000).max(1), rid, titre: Some(titre), pages: alloc::vec::Vec::new() };
     n.etendre(4096)?;
     let fin = etendue_registres(&mut n)?;
     n.etendre(fin)?;

@@ -3,9 +3,11 @@ pub(crate) mod context;
 mod interrupts;
 pub(crate) mod keyboard;
 mod lapic;
+#[cfg(any(feature="vtd-natif-q35", garde_irq))]
+pub(crate) use lapic::mode_irq_ethernet;
 #[cfg(any(feature="vtd-natif-q35", feature="admission-i219"))]
-pub(crate) use lapic::{mode_irq_ethernet, vecteur_local_vide};
-#[cfg(feature = "admission-i219")]
+pub(crate) use lapic::vecteur_local_vide;
+#[cfg(garde_irq)]
 pub(crate) use interrupts::solder_interruptions;
 #[cfg(feature="vtd-natif-q35")]
 pub(crate) use lapic::vecteur_vide;

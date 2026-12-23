@@ -236,7 +236,7 @@ pub(crate) fn unlisted_extent(base: u64, bytes: u64) -> bool {
     .is_ok()
 }
 
-#[cfg(all(target_arch = "x86_64", any(feature = "live-admission-a8", feature = "garde-dma-pmr")))]
+#[cfg(all(target_arch = "x86_64", any(feature = "live-admission-a8", garde_dma)))]
 pub(crate) fn copier_remise(pa: u64, out: &mut [u8]) -> bool {
     pa.checked_add(out.len() as u64).is_some()
         && copy_firmware(pa, out, |t| t == EntryType::BOOTLOADER_RECLAIMABLE)

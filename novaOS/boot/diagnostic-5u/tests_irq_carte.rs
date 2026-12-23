@@ -75,7 +75,20 @@ impl Registres for Banc {
         self.regs[u].get(&o).copied().unwrap_or(0)
     }
     fn ecrire32(&mut self, u: usize, o: usize, v: u32) {
-        assert_eq!(o, GCMD);
+        if o == FSTS {
+            assert_eq!(v, 1);
+            *self.regs[u].entry(FSTS).or_default() &= !1;
+            return;
+        }
+        if o == FECTL {
+            self.regs[u].insert(FECTL, v.into());
+            return;
+        }
+        if o != GCMD {
+            assert_eq!((o & 15, v), (12, 1 << 31));
+            *self.regs[u].entry(o - 4).or_default() &= !(1 << 63);
+            return;
+        }
         assert_eq!((v & QIE != 0) as u32 + (v & IRE != 0) as u32 * 2 & 2, (v & IRE != 0) as u32 * 2);
         let mut g = v & PERSISTANTS | RTP | self.regs[u][&GSTS] as u32 & IRTP;
         if v & IRTP != 0 && self.panne != Panne::Irtp {
@@ -298,4 +311,42 @@ fn refus_lu_sans_confusion() {
     b.regs[3].insert(CAP, 0x100u64 << 24);
     assert_eq!(lire_refus(&mut b, 3, CARTE, (voulue, true)), (None, 0));
     assert!(!journal_vierge(&mut b, 3));
+}
+
+#[test]
+fn journal_releve_sans_masquer_ni_confondre() {
+    let (mut b, _, r, v) = preparer(Panne::Aucune);
+    r.unwrap();
+    let u = 1;
+    // Deux enregistrements à 0x400.
+    b.regs[u].insert(CAP, 0x40 << 24 | 1 << 40);
+    let (moi, autre) = (0xa0, 0xfa);
+    let note = |b: &mut Banc, i: usize, rid: u16| { b.regs[u].insert(0x408 + 16 * i, 1 << 63 | u64::from(rid)); };
+    let vide = Bilan::default();
+    assert_eq!(relever(&mut b, u, &v[u], moi, false), Some(vide));
+    // Une autre carte : comptée, acquittée, sans effet sur la mienne.
+    note(&mut b, 0, autre);
+    assert_eq!(relever(&mut b, u, &v[u], moi, false), Some(Bilan { etrangers: 1, emetteur: autre, ..vide }));
+    assert_eq!(relever(&mut b, u, &v[u], moi, false), Some(vide));
+    // La mienne : persiste jusqu'au solde.
+    note(&mut b, 1, moi);
+    for _ in 0..2 {
+        assert_eq!(relever(&mut b, u, &v[u], moi, false), Some(Bilan { propres: 1, ..vide }));
+    }
+    b.regs[u].insert(FSTS, 1);
+    assert_eq!(relever(&mut b, u, &v[u], moi, false), Some(Bilan { propres: 1, perdus: true, ..vide }));
+    assert_eq!(relever(&mut b, u, &v[u], moi, true), Some(Bilan { propres: 1, perdus: true, ..vide }));
+    assert_eq!(relever(&mut b, u, &v[u], moi, false), Some(vide));
+    // File en erreur, traduction retirée ou journal hors de portée : jamais sain.
+    b.regs[u].insert(FSTS, 0x10);
+    assert_eq!(relever(&mut b, u, &v[u], moi, true), None);
+    b.regs[u].insert(FSTS, 0);
+    let g = b.regs[u][&GSTS];
+    b.regs[u].insert(GSTS, g & !u64::from(TE));
+    assert_eq!(relever(&mut b, u, &v[u], moi, true), None);
+    b.regs[u].insert(GSTS, g);
+    assert_eq!(masquer_fautes(&mut b, u), Ok(()));
+    b.regs[u].insert(CAP, 0x3ff << 24);
+    assert_eq!(relever(&mut b, u, &v[u], moi, true), None);
+    assert!(!journal_lisible(&mut b, u) && masquer_fautes(&mut b, u) == Err(Refus::Capacite));
 }

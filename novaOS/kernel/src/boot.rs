@@ -52,7 +52,7 @@ macro_rules! request {
 // Limine 10.8.5 désactive les remappeurs x86 avant le saut si cette requête
 // manque. La crate 0.5 ne déclare pas encore ce type. Le dernier mot est la
 // réponse écrite par le chargeur. Son acquittement ne prouve pas l'isolation.
-#[cfg(all(target_arch = "x86_64", any(feature = "live-logs-6c", feature = "input-6d-xhci", feature = "live-admission-a8", feature = "retrait-efi-ram", feature = "dynabook-remise", feature = "garde-dma-pmr")))]
+#[cfg(all(target_arch = "x86_64", any(feature = "live-logs-6c", feature = "input-6d-xhci", feature = "live-admission-a8", feature = "retrait-efi-ram", feature = "dynabook-remise", garde_dma)))]
 #[used]
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".limine_requests")]
@@ -391,13 +391,15 @@ pub(crate) fn maintien_demande() -> bool {
 
 /// Compte rendu du chargeur qui a armé les PMR avant ExitBootServices. Sans
 /// réponse, le chargeur ignore la garde et rien ne prouve la protection.
-#[cfg(all(target_arch = "x86_64", feature = "garde-dma-pmr"))]
+#[cfg(garde_dma)]
 pub(crate) fn remise_garde(rapport: &mut [u8]) -> bool {
     #[used]
     #[unsafe(link_section = ".limine_requests")]
     static mut REQUETE: [u64; 6] = [
         0xc7b1dd30df4c8b88, 0x0a82e883a194f07b,
-        0x7d1f0c5a9be34e62, 0xd3a86b1475f2c09e, 0, 0,
+        0x7d1f0c5a9be34e62, 0xd3a86b1475f2c09e,
+        // Révision 1 : profil ordinaire, sans repère, sans pause ni refus.
+        cfg!(garde_permanente) as u64, 0,
     ];
     let Ok(info) = memory() else { return false };
     // Sûreté : requête statique du noyau, écrite par Limine avant le saut.

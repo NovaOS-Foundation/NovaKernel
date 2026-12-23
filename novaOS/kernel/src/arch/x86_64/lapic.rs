@@ -256,7 +256,7 @@ pub fn stop_budget() -> u64 {
     (TIMEOUT_CYCLES.load(Ordering::Acquire) / 5).max(1)
 }
 
-#[cfg(any(feature="vtd-natif-q35", feature="admission-i219"))]
+#[cfg(any(feature="vtd-natif-q35", garde_irq))]
 pub(crate) fn mode_irq_ethernet() -> Option<bool> {
     if crate::smp::index()!=0 || core::arch::x86_64::__cpuid(1).edx&(1<<9)==0 {return None;}
     let base=read_msr(0x1b);
@@ -297,7 +297,7 @@ pub(super) extern "C" fn ethernet() {
 pub(crate) fn eoi_stockage_natif() { write(0xb0,0); }
 
 /// Vecteurs en attente : `None` si l'un d'eux porte un numéro d'exception.
-#[cfg(feature = "admission-i219")]
+#[cfg(garde_irq)]
 pub(super) fn en_attente() -> Option<bool> {
     (read(0x200) == 0).then(|| (1..8).any(|i| read(0x200 + i * 16) != 0))
 }

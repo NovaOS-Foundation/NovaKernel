@@ -97,6 +97,10 @@ pub struct Attendu {
     pub plafond: u64,
     /// Essai seulement : unité laissée sans PMR par le chargeur.
     pub exempte: bool,
+    /// Garde permanente sans remise du chargeur : les cartes ont été coupées
+    /// une à une, les PMR peuvent manquer ou dater du firmware. Elles ne sont
+    /// retirées qu'une fois la traduction NovaOS en vigueur.
+    pub libre: bool,
 }
 
 fn masque_admis(m: u64) -> bool {
@@ -140,12 +144,16 @@ fn couverture(
 /// mode historique (racine sans PASID) est admis. RWBF demanderait un vidage
 /// de tampon que ce relais ne fait pas.
 pub fn capacite(ver: u32, cap: u64, ecap: u64) -> bool {
+    cap & (1 << 5) != 0 && capacite_libre(ver, cap, ecap)
+}
+
+/// Même contrat, sans exiger de régions protégées.
+pub fn capacite_libre(ver: u32, cap: u64, ecap: u64) -> bool {
     (1..=5).contains(&((ver >> 4) & 15))
         && ver >> 8 == 0
         && cap != u64::MAX
         && ecap != u64::MAX
         && cap & (1 << 4) == 0
-        && cap & (1 << 5) != 0
         && registre_iotlb(ecap) + 8 <= 4096
 }
 
@@ -218,24 +226,22 @@ fn prendre(r: &mut impl Registres, u: usize, a: &Attendu) -> Result<(), Refus> {
     Ok(())
 }
 
-/// Relais complet. Les tables désignées par `Attendu::racine` doivent être
-/// écrites et vidées du cache processeur avant l'appel, puis ne plus changer.
-pub fn relayer(
-    r: &mut impl Registres,
-    unites: &[Attendu],
-    ram: &[Plage],
-) -> Result<(), Etape> {
+/// Contrôle du contrat de toutes les unités. Lectures seulement.
+pub fn examiner(r: &mut impl Registres, unites: &[Attendu], ram: &[Plage]) -> Result<(), Etape> {
     let ici = |unite| move |refus| Etape { unite, refus };
     if unites.is_empty() || unites.len() > UNITES_MAX || ram.is_empty() {
         return Err(Etape { unite: 0, refus: Refus::Table });
     }
-    // 1. Rien n'est écrit tant qu'une seule unité s'écarte du contrat.
     for (u, a) in unites.iter().enumerate() {
         if a.racine == 0 || a.racine & 4095 != 0 {
             return Err(ici(u)(Refus::Table));
         }
-        if !capacite(r.lire32(u, VER), r.lire64(u, CAP), r.lire64(u, ECAP)) {
+        let (ver, cap, ecap) = (r.lire32(u, VER), r.lire64(u, CAP), r.lire64(u, ECAP));
+        if !(if a.libre { capacite_libre(ver, cap, ecap) } else { capacite(ver, cap, ecap) }) {
             return Err(ici(u)(Refus::Capacite));
+        }
+        if a.libre {
+            continue;
         }
         if a.exempte {
             if r.lire32(u, PMEN) & PMR_ACTIVES != 0 {
@@ -248,13 +254,26 @@ pub fn relayer(
         }
         couverture(r, u, a, ram).map_err(ici(u))?;
     }
+    Ok(())
+}
+
+/// Relais complet. Les tables désignées par `Attendu::racine` doivent être
+/// écrites et vidées du cache processeur avant l'appel, puis ne plus changer.
+pub fn relayer(
+    r: &mut impl Registres,
+    unites: &[Attendu],
+    ram: &[Plage],
+) -> Result<(), Etape> {
+    let ici = |unite| move |refus| Etape { unite, refus };
+    // 1. Rien n'est écrit tant qu'une seule unité s'écarte du contrat.
+    examiner(r, unites, ram)?;
     // 2. Traduction partout, sous protection des PMR.
     for (u, a) in unites.iter().enumerate() {
         prendre(r, u, a).map_err(ici(u))?;
     }
     // 3. Dernière relecture de toutes les unités avant le premier retrait.
     for (u, a) in unites.iter().enumerate() {
-        if !a.exempte && r.lire32(u, PMEN) != PMR_ACTIVES {
+        if !a.exempte && !a.libre && r.lire32(u, PMEN) != PMR_ACTIVES {
             return Err(ici(u)(Refus::Protection));
         }
         if !en_vigueur(r, u, a.racine) {
@@ -262,7 +281,8 @@ pub fn relayer(
         }
     }
     for (u, a) in unites.iter().enumerate() {
-        if a.exempte {
+        // Sans régions protégées, le registre PMEN n'existe pas.
+        if a.exempte || a.libre && (r.lire64(u, CAP) & 3 << 5 == 0 || r.lire32(u, PMEN) & PMR_ACTIVES == 0) {
             continue;
         }
         r.ecrire32(u, PMEN, 0);

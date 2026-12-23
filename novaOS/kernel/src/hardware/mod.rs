@@ -1,5 +1,5 @@
 pub(crate) mod acpi;
-#[cfg(all(target_arch = "x86_64", feature = "garde-dma-pmr"))]
+#[cfg(garde_dma)]
 pub(crate) mod garde_dma;
 #[cfg(all(target_arch = "x86_64", feature = "admission-i219"))]
 pub(crate) mod i219;

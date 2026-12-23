@@ -14,7 +14,7 @@ use super::{
 use crate::{boot, hal::log, memory};
 use alloc::vec::Vec;
 use core::{cell::UnsafeCell, sync::atomic::{AtomicBool, Ordering}};
-#[cfg(feature = "admission-i219")]
+#[cfg(garde_irq)]
 use novaos_vtd_multi::irq_carte::{self, Memoire};
 use novaos_vtd_multi::garde_pmr::{
     self as regles, Attendu, Cadres, Etape, Plage, Registres, UNITES_MAX,
@@ -28,10 +28,13 @@ const TAILLE_UNITE: usize = 136;
 const ENTETE: usize = 96;
 const RAPPORT: usize = ENTETE + UNITES_MAX * TAILLE_UNITE;
 
+#[cfg(garde_permanente)]
+pub(crate) mod permanente;
+
 struct Installee {
     #[cfg(feature = "admission-i219")]
     base: u64,
-    #[cfg(feature = "admission-i219")]
+    #[cfg(garde_irq)]
     irq: Option<irq_carte::Unite>,
     regs: Region,
     racine: u64,
@@ -148,6 +151,45 @@ fn memoire_vive() -> Result<Vec<Plage>, Refus> {
     Ok(v)
 }
 
+fn ouvrir_ecrans(
+    table: &regles::Table, regs: &[Region], attendus: &mut [Attendu], tables: &mut Tables, ram: &[Plage],
+) -> Result<Vec<u16>, Etape> {
+    // Sans sa plage réservée, l'affichage intégré perdrait l'image. Aucune
+    // autre réservation n'est honorée : ses accès seront refusés et comptés.
+    let mut ecrans = Vec::new();
+    for (i, r) in table.reservations.iter().enumerate() {
+        if table.reservations[..i].iter().any(|p| p.rid == r.rid) {
+            continue;
+        }
+        let ici = |refus| Etape { unite: r.unite, refus };
+        let classe = pci_ports::port(r.rid, 8, 4, None) >> 24;
+        let affichage = classe == 3;
+        log(format_args!(
+            "GARDE DMA reservation rid={:x} classe={classe:x} {:x}-{:x} {}",
+            r.rid, r.plage.debut, r.plage.fin, if affichage { "ouverte" } else { "refusee" }
+        ));
+        if !affichage {
+            continue;
+        }
+        let propre = table.propre(r.rid);
+        let mut plages = Vec::new();
+        for p in table.reservations.iter().filter(|p| p.rid == r.rid) {
+            plages.try_reserve(1).map_err(|_| ici(Refus::Memoire))?;
+            plages.push(p.plage);
+            if let Some(u) = propre {
+                attendus[u].plafond = attendus[u].plafond.min(p.plage.debut);
+            }
+        }
+        regles::ouvrir(
+            tables, attendus[r.unite].racine, regs[r.unite].r64(regles::CAP), r.rid, &plages, ram,
+        )
+        .map_err(ici)?;
+        ecrans.push(r.rid);
+    }
+    Ok(ecrans)
+}
+
+#[cfg(feature = "garde-dma-pmr")]
 fn preparer(rapport: &[u8; RAPPORT]) -> Result<(Vec<Region>, Vec<Attendu>, Vec<Plage>, Tables), Etape> {
     let general = |refus| Etape { unite: UNITES_MAX, refus };
     let d32 = |o: usize| u32::from_le_bytes(rapport[o..o + 4].try_into().unwrap());
@@ -196,42 +238,14 @@ fn preparer(rapport: &[u8; RAPPORT]) -> Result<(Vec<Region>, Vec<Attendu>, Vec<P
         if exempte != (matches!(mode, 1 | 2) && drapeaux & 1 != 0) || (exempte && table.unites[unite].1) {
             return Err(ici(Refus::Table));
         }
-        attendus.push(Attendu { masque_bas: d32(o + 52), masque_haut: d64(o + 56), racine, plafond: u64::MAX, exempte });
+        attendus.push(Attendu { masque_bas: d32(o + 52), masque_haut: d64(o + 56), racine, plafond: u64::MAX, exempte, libre: false });
     }
-    // Sans sa plage réservée, l'affichage intégré perdrait l'image. Aucune
-    // autre réservation n'est honorée : ses accès seront refusés et comptés.
-    for (i, r) in table.reservations.iter().enumerate() {
-        if table.reservations[..i].iter().any(|p| p.rid == r.rid) {
-            continue;
-        }
-        let ici = |refus| Etape { unite: r.unite, refus };
-        let classe = pci_ports::port(r.rid, 8, 4, None) >> 24;
-        let affichage = classe == 3;
-        log(format_args!(
-            "GARDE DMA reservation rid={:x} classe={classe:x} {:x}-{:x} {}",
-            r.rid, r.plage.debut, r.plage.fin, if affichage { "ouverte" } else { "refusee" }
-        ));
-        if !affichage {
-            continue;
-        }
-        let propre = table.propre(r.rid);
-        let mut plages = Vec::new();
-        for p in table.reservations.iter().filter(|p| p.rid == r.rid) {
-            plages.try_reserve(1).map_err(|_| ici(Refus::Memoire))?;
-            plages.push(p.plage);
-            if let Some(u) = propre {
-                attendus[u].plafond = attendus[u].plafond.min(p.plage.debut);
-            }
-        }
-        regles::ouvrir(
-            &mut tables, attendus[r.unite].racine, regs[r.unite].r64(regles::CAP), r.rid, &plages, &ram,
-        )
-        .map_err(ici)?;
-    }
+    ouvrir_ecrans(&table, &regs, &mut attendus, &mut tables, &ram)?;
     tables.vider();
     Ok((regs, attendus, ram, tables))
 }
 
+#[cfg(feature = "garde-dma-pmr")]
 fn relayer() -> Result<usize, Etape> {
     #[cfg(feature = "admission-i219")]
     let bases = dmar().map_err(|refus| Etape { unite: UNITES_MAX, refus })?.unites;
@@ -269,9 +283,9 @@ pub(crate) fn bases() -> Vec<u64> {
 }
 
 /// Tables d'interruptions et files, épinglées jusqu'à l'arrêt.
-#[cfg(feature = "admission-i219")]
+#[cfg(garde_irq)]
 static TABLES_IRQ: Reserve<Tables> = Reserve::new(Tables(Vec::new()));
-#[cfg(feature = "admission-i219")]
+#[cfg(garde_irq)]
 impl Memoire for Tables {
     fn vider(&self) {
         Tables::vider(self);
@@ -279,7 +293,7 @@ impl Memoire for Tables {
 }
 
 /// Rejette toute interruption par message, sur toutes les unités.
-#[cfg(feature = "admission-i219")]
+#[cfg(garde_irq)]
 fn fermer_interruptions(x2: bool) -> Result<(), Etape> {
     INSTALLEES.avec(|v| {
         if v.is_empty() || v.iter().any(|i| i.irq.is_some()) {
@@ -567,7 +581,7 @@ pub(crate) fn intacte() -> bool {
         !v.is_empty()
             && v.iter().all(|i| {
                 let mut r = Unites(core::slice::from_ref(&i.regs));
-                #[cfg(feature = "admission-i219")]
+                #[cfg(garde_irq)]
                 if let Some(x) = &i.irq {
                     return irq_carte::en_vigueur(&mut r, 0, x);
                 }
@@ -579,6 +593,7 @@ pub(crate) fn intacte() -> bool {
 /// Refuse de poursuivre si la continuité ne peut pas être établie. Les PMR
 /// restent alors actives : la machine s'arrête protégée. Appelé interruptions
 /// masquées depuis l'entrée du noyau, avant l'ordonnanceur.
+#[cfg(feature = "garde-dma-pmr")]
 pub(crate) fn demarrer() {
     if !boot::maintien_demande() {
         panic!("Garde DMA : le chargeur a pu désactiver les remappeurs");

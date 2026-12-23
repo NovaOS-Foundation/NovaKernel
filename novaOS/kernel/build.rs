@@ -48,8 +48,25 @@ fn main() {
             matches!(f, "PAN_LOGICIEL" | "USER_FPU" | "THREAD_PROBE")
         })
     });
-    if ordinaire {
+    // Protection DMA permanente : VT-d en refus par défaut à chaque démarrage du
+    // PC, dans le profil ordinaire et dans celui du pilote USB natif. Les
+    // laboratoires gardent leur propre ordre de prise des unités.
+    let actif = |f: &str| env::var_os(format!("CARGO_FEATURE_{f}")).is_some();
+    let usb = actif("NOVALOGS_USB_ECRITURE");
+    assert!(!usb || !actif("GARDE_DMA_PMR"), "le pilote USB natif suit la garde permanente, pas la garde d'essai");
+    let permanente = env::var("TARGET").unwrap() == "x86_64-unknown-none" && (ordinaire || usb);
+    if ordinaire || permanente {
         println!("cargo::rustc-cfg=dma_ferme");
+    }
+    for (nom, pose) in [
+        ("garde_permanente", permanente),
+        ("garde_dma", permanente || actif("GARDE_DMA_PMR")),
+        ("garde_irq", permanente || actif("ADMISSION_I219")),
+    ] {
+        println!("cargo::rustc-check-cfg=cfg({nom})");
+        if pose {
+            println!("cargo::rustc-cfg={nom}");
+        }
     }
     println!("cargo::rustc-check-cfg=cfg(oem_auto_ram)");
     println!("cargo::rustc-check-cfg=cfg(oem_novanet_ram)");

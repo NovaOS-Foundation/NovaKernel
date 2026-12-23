@@ -13,11 +13,26 @@
 extern crate alloc;
 pub type Resultat<T> = Result<T, &'static str>;
 
+/// Accès du contrôleur à une page, vu de son côté.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Droits {
+    Lecture,
+    Ecriture,
+    Deux,
+}
+
 /// Accès matériel. Le noyau fournit une implémentation, les tests une autre.
 pub trait Plateforme {
     /// Page de 4 Kio remise à zéro, alignée, cohérente avec le DMA.
     /// Retourne l'adresse physique et l'adresse virtuelle.
-    fn page_dma(&mut self) -> Resultat<(u64, *mut u8)>;
+    /// L'adresse rendue est celle que voit le contrôleur, limitée à `droits`.
+    fn page_dma(&mut self, droits: Droits) -> Resultat<(u64, *mut u8)>;
+    /// Ouvre l'accès du contrôleur à ces pages. Appelé une fois, après sa
+    /// réinitialisation : aucune ancienne structure ne peut plus être suivie.
+    fn ouvrir_dma(&mut self) -> Resultat<()>;
+    /// Vrai si aucun accès du contrôleur n'a été refusé. Vérifié avant de
+    /// croire un événement ou un octet reçu.
+    fn dma_sain(&self) -> bool;
     fn lire32(&self, decalage: usize) -> u32;
     fn ecrire32(&mut self, decalage: usize, valeur: u32);
     /// Millisecondes écoulées depuis un instant arbitraire, monotone.
@@ -305,7 +320,9 @@ pub struct Xhci<P: Plateforme> {
     ep0: Option<Anneau>,
     bulk_sortie: Option<(u8, Anneau)>,
     bulk_entree: Option<(u8, Anneau)>,
-    tampon: Page,
+    /// Octets reçus puis octets envoyés : jamais la même page.
+    recu: Page,
+    envoi: Page,
     pub vitesse: Option<Vitesse>,
     pub port: u8,
     pub mps0: u32,
@@ -315,10 +332,10 @@ pub struct Xhci<P: Plateforme> {
 }
 
 impl<P: Plateforme> Xhci<P> {
-    fn page(p: &mut P, ac64: bool) -> Resultat<Page> {
+    fn page(p: &mut P, ac64: bool, droits: Droits) -> Resultat<Page> {
         // Un contrôleur 32 bits n'adresse que les 4 premiers Gio.
         for _ in 0..64 {
-            let (phys, virt) = p.page_dma()?;
+            let (phys, virt) = p.page_dma(droits)?;
             if phys & 0xfff != 0 || virt.is_null() {
                 return Err("page DMA non alignee");
             }
@@ -495,20 +512,22 @@ impl<P: Plateforme> Xhci<P> {
         }
 
         // 3. Structures en mémoire.
-        let dcbaa = Self::page(&mut p, ac64)?;
-        let commandes = Anneau::nouveau(Self::page(&mut p, ac64)?);
-        let evenements = Self::page(&mut p, ac64)?;
-        let erst = Self::page(&mut p, ac64)?;
-        let entree_ctx = Self::page(&mut p, ac64)?;
-        let sortie_ctx = Self::page(&mut p, ac64)?;
-        let tampon = Self::page(&mut p, ac64)?;
+        use Droits::{Deux, Ecriture, Lecture};
+        let dcbaa = Self::page(&mut p, ac64, Lecture)?;
+        let commandes = Anneau::nouveau(Self::page(&mut p, ac64, Lecture)?);
+        let evenements = Self::page(&mut p, ac64, Deux)?;
+        let erst = Self::page(&mut p, ac64, Lecture)?;
+        let entree_ctx = Self::page(&mut p, ac64, Lecture)?;
+        let sortie_ctx = Self::page(&mut p, ac64, Deux)?;
+        let recu = Self::page(&mut p, ac64, Ecriture)?;
+        let envoi = Self::page(&mut p, ac64, Lecture)?;
         if scratchpads > 0 {
             if scratchpads > 512 {
                 return Err("trop de pages scratchpad");
             }
-            let tableau = Self::page(&mut p, ac64)?;
+            let tableau = Self::page(&mut p, ac64, Lecture)?;
             for i in 0..scratchpads as usize {
-                let s = Self::page(&mut p, ac64)?;
+                let s = Self::page(&mut p, ac64, Deux)?;
                 tableau.ecrire64(i * 2, s.phys);
             }
             dcbaa.ecrire64(0, tableau.phys);
@@ -536,7 +555,8 @@ impl<P: Plateforme> Xhci<P> {
             ep0: None,
             bulk_sortie: None,
             bulk_entree: None,
-            tampon,
+            recu,
+            envoi,
             vitesse: None,
             port: 0,
             mps0: 0,
@@ -560,6 +580,9 @@ impl<P: Plateforme> Xhci<P> {
         let erdp = x.evenements.phys;
         x.ir_ecrire64(0x18, erdp);
         x.ir_ecrire64(0x10, erst.phys);
+        // Structures en place, contrôleur vierge : accès ouvert, puis bus.
+        barriere();
+        x.p.ouvrir_dma()?;
         // Acquitter les états du contrôleur puis démarrer (RS=1, INTE=0, HSEE=1).
         x.op_ecrire(4, (1 << 2) | (1 << 3) | (1 << 4) | (1 << 10));
         x.op_ecrire(0, 1 | (1 << 3));
@@ -581,6 +604,9 @@ impl<P: Plateforme> Xhci<P> {
             let d3 = self.evenements.lire(b + 3);
             if d3 & 1 == self.ev_cycle {
                 barriere();
+                if !self.p.dma_sain() {
+                    return Err("acces memoire interdit tente par le controleur USB");
+                }
                 let d0 = self.evenements.lire(b);
                 let d1 = self.evenements.lire(b + 1);
                 let d2 = self.evenements.lire(b + 2);
@@ -604,6 +630,9 @@ impl<P: Plateforme> Xhci<P> {
                 return Err("erreur systeme hote xHCI (HSE/HCE)");
             }
             if self.p.ms().wrapping_sub(debut) > delai_ms {
+                if !self.p.dma_sain() {
+                    return Err("acces memoire interdit tente par le controleur USB");
+                }
                 return Err("delai d'evenement xHCI expire");
             }
             self.p.pause();
@@ -713,7 +742,7 @@ impl<P: Plateforme> Xhci<P> {
         self.sortie_ctx.effacer();
         let dcbaa = self.dcbaa;
         dcbaa.ecrire64(slot * 2, self.sortie_ctx.phys);
-        let ep0 = Anneau::nouveau(Self::page(&mut self.p, self.ac64)?);
+        let ep0 = Anneau::nouveau(Self::page(&mut self.p, self.ac64, Droits::Lecture)?);
         let mps0 = vitesse.mps0();
         self.mps0 = mps0;
         let c = self.entree_ctx;
@@ -762,7 +791,7 @@ impl<P: Plateforme> Xhci<P> {
         if usize::from(longueur) > 4096 {
             return Err("transfert de controle trop long");
         }
-        let tampon = self.tampon;
+        let tampon = if entree { self.recu } else { self.envoi };
         let setup = u64::from_le_bytes(requete);
         let trt = if longueur == 0 { 0 } else if entree { 3 } else { 2 };
         let anneau = self.ep0.as_mut().ok_or("endpoint 0 absent")?;
@@ -798,7 +827,7 @@ impl<P: Plateforme> Xhci<P> {
     pub fn descripteur(&mut self, genre: u8, longueur: u16) -> Resultat<alloc::vec::Vec<u8>> {
         let l = longueur.to_le_bytes();
         let n = self.controle([0x80, 6, 0, genre, 0, 0, l[0], l[1]], true, longueur)?;
-        Ok(self.tampon.octets()[..n].to_vec())
+        Ok(self.recu.octets()[..n].to_vec())
     }
 
     /// Corrige le MPS du endpoint 0 d'un appareil pleine vitesse (Evaluate Context).
@@ -837,8 +866,8 @@ impl<P: Plateforme> Xhci<P> {
         if i.alternatif != 0 {
             self.controle([1, 11, i.alternatif, 0, i.numero, 0, 0, 0], false, 0)?;
         }
-        let sortie = Anneau::nouveau(Self::page(&mut self.p, self.ac64)?);
-        let entree = Anneau::nouveau(Self::page(&mut self.p, self.ac64)?);
+        let sortie = Anneau::nouveau(Self::page(&mut self.p, self.ac64, Droits::Lecture)?);
+        let entree = Anneau::nouveau(Self::page(&mut self.p, self.ac64, Droits::Lecture)?);
         let ds = Self::dci(i.sortie.adresse);
         let de = Self::dci(i.entree.adresse);
         if ds < 2 || de < 2 || ds == de {
@@ -924,7 +953,7 @@ impl<P: Plateforme> Xhci<P> {
         if n == 0 || n > 4096 {
             return Err("transfert bulk hors page");
         }
-        let tampon = self.tampon;
+        let tampon = if entree { self.recu } else { self.envoi };
         if !entree {
             tampon.octets()[..n].copy_from_slice(octets);
         }
@@ -952,7 +981,7 @@ impl<P: Plateforme> Xhci<P> {
         Ok((e.code, e.reste))
     }
 
-    /// Arrêt propre : endpoints arrêtés puis RS=0. Les pages restent épinglées.
+    /// Arrêt propre : endpoints arrêtés puis RS=0. La plate-forme reprend les pages.
     pub fn arreter(&mut self) -> Resultat<()> {
         let slot = u32::from(self.slot) << 24;
         for dci in [self.bulk_sortie.as_ref().map(|x| x.0), self.bulk_entree.as_ref().map(|x| x.0)]

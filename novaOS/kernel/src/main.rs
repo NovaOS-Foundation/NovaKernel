@@ -167,8 +167,11 @@ pub extern "C" fn nova_start() -> ! {
     #[cfg(all(target_arch = "x86_64", feature = "garde-dma-pmr"))]
     hardware::garde_dma::demarrer();
     // v0.25.1 : DMA hérité du firmware coupé avant AP, processus et réemploi.
-    #[cfg(dma_ferme)]
-    hardware::dma_ferme::fermer();
+    #[cfg(all(dma_ferme, not(garde_permanente)))]
+    hardware::dma_ferme::fermer(&[]);
+    // Les mêmes coupures, puis VT-d en refus par défaut pour toutes les cartes.
+    #[cfg(garde_permanente)]
+    hardware::garde_dma::permanente::demarrer();
     #[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
     live_video::jalon(live_video::MEMOIRE);
     #[cfg(all(target_arch = "x86_64", feature = "live-logs-6c-qemu"))]

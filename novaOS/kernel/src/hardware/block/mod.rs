@@ -25,8 +25,11 @@ pub(crate) use lease::{
     PORTAL, admit, attach, begin_session, command, died, inflight, page_command, private_frames,
     retire,
 };
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(garde_permanente)))]
 #[path = "vtd.rs"]
+mod domain;
+#[cfg(garde_permanente)]
+#[path = "domaine_garde.rs"]
 mod domain;
 #[cfg(all(target_arch = "aarch64", not(feature = "net-arm-lab")))]
 #[path = "viommu.rs"]
@@ -39,7 +42,11 @@ use ownership::Bail;
 use pci::Device;
 use queue::{Queue, Segment};
 
+#[cfg(not(garde_permanente))]
 const IOVA: u64 = 0x0800_0000;
+/// Étendue choisie par la garde au démarrage.
+#[cfg(garde_permanente)]
+static IOVA: AtomicU64 = AtomicU64::new(0);
 const SID: u16 = 6 << 3;
 const VIRTIO: u64 = (1 << 32) | (1 << 33) | (1 << 6) | (1 << 9);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,7 +108,10 @@ pub(crate) fn interrupt() -> bool {
     false
 }
 fn addr(n: usize) -> u64 {
-    IOVA + (n * PAGE) as u64
+    #[cfg(not(garde_permanente))]
+    return IOVA + (n * PAGE) as u64;
+    #[cfg(garde_permanente)]
+    return novaos_vtd_multi::domaine::adresse(IOVA.load(Ordering::Relaxed), n);
 }
 
 #[cfg(target_arch = "x86_64")]
