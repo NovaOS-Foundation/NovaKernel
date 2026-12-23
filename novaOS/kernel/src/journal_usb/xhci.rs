@@ -564,6 +564,11 @@ impl<P: Plateforme> Xhci<P> {
             scratchpads,
             prise_bios,
         };
+        // Structures en place, contrôleur vierge : accès ouvert avant les
+        // adresses, car le contrôleur peut lire la table des événements dès
+        // l'écriture de ERSTBA, avant même son démarrage.
+        barriere();
+        x.p.ouvrir_dma()?;
         // Un seul slot activé.
         let config = x.op_lire(0x38);
         x.op_ecrire(0x38, (config & !0xff) | 1);
@@ -580,9 +585,6 @@ impl<P: Plateforme> Xhci<P> {
         let erdp = x.evenements.phys;
         x.ir_ecrire64(0x18, erdp);
         x.ir_ecrire64(0x10, erst.phys);
-        // Structures en place, contrôleur vierge : accès ouvert, puis bus.
-        barriere();
-        x.p.ouvrir_dma()?;
         // Acquitter les états du contrôleur puis démarrer (RS=1, INTE=0, HSEE=1).
         x.op_ecrire(4, (1 << 2) | (1 << 3) | (1 << 4) | (1 << 10));
         x.op_ecrire(0, 1 | (1 << 3));
