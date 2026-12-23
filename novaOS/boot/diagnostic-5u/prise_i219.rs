@@ -54,6 +54,12 @@ pub enum Faute {
 }
 
 pub trait Carte {
+    /// Faux : la carte est prise et rendue sans MSI ni bus mastering.
+    fn interruption(&self) -> bool {
+        true
+    }
+    /// Annonce l'étape avant de l'exécuter : si la machine se fige, elle reste lisible.
+    fn etape(&mut self, _nom: &'static str) {}
     fn lire(&mut self, o: usize) -> Result<u32, Faute>;
     fn ecrire(&mut self, o: usize, v: u32) -> Result<(), Faute>;
     /// Rappelle `pret` jusqu'à vrai (`Ok(true)`) ou la borne de temps.
@@ -180,10 +186,16 @@ fn usage(c: &mut impl Carte, avant: Repos) -> Result<u32, Faute> {
     if !c.attendre(|c| Ok(mot(c, EXTCNF)? & SWFLAG != 0))? {
         return Err(Faute::Verrou);
     }
+    c.etape("arret des acces");
     vidanger(c, avant)?;
+    c.etape("lecture du PHY");
     let id = phy(c, avant, 2)? << 16 | phy(c, avant, 3)?;
     if id & !15 != PHY_ID {
         return Err(Faute::Phy);
+    }
+    if !c.interruption() {
+        tenue(c, avant)?;
+        return Ok(id);
     }
     // Le message d'interruption est une requête maître. Réception et émission
     // sont arrêtées et la garde n'accorde aucune mémoire : lui seul peut sortir.
@@ -257,7 +269,9 @@ pub fn cycle(c: &mut impl Carte) -> Issue {
         (Err(f), _) | (_, Err(f)) => return Issue::Refusee(f),
         _ => return Issue::Refusee(Faute::Verrou),
     };
+    c.etape("verrou");
     let r = c.ecrire(EXTCNF, avant.ext | SWFLAG).and_then(|()| usage(c, avant));
+    c.etape("restitution");
     match (r, rendre(c, avant)) {
         (Ok(phy), Ok(())) => Issue::Rendue { phy },
         (Err(f), Ok(())) => Issue::Refusee(f),

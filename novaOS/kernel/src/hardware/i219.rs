@@ -3,7 +3,8 @@
 //!
 //! Exécuté une fois sur le BSP, avant les autres processeurs et le premier
 //! processus, sous la garde DMA en refus par défaut. Seule la fonction 00:1f.6
-//! est écrite en configuration. Avec `releve-i219`, elle-même est seulement lue. Aucune autre fonction, SSD compris, n'est
+//! est écrite en configuration. Avec `releve-i219` seul, elle-même est seulement
+//! lue ; `prise-i219` la prend sans interruption ni DMA. Aucune autre fonction, SSD compris, n'est
 //! modifiée. Aucune trame.
 use super::{block::io::{Region, wait}, garde_dma, pci_ports};
 use crate::{boot, boot_id, hal::log, memory};
@@ -25,7 +26,10 @@ pub(crate) fn signaler(en_service: bool) {
 
 static GUICHET: garde_dma::Reserve<Guichet> = garde_dma::Reserve::new(Guichet::nouveau());
 /// Seul choix du profil : lire la carte, ou la prendre.
-const USAGE: Usage = if cfg!(feature = "releve-i219") { Usage::Lecture } else { Usage::Prise };
+const USAGE: Usage = if cfg!(all(feature = "releve-i219", not(feature = "prise-i219"))) { Usage::Lecture } else { Usage::Prise };
+
+/// L6a : ni MSI, ni route, ni bus mastering.
+const AVEC_IRQ: bool = !cfg!(feature = "prise-i219");
 
 #[derive(Debug)]
 #[allow(dead_code)] // Champs lus par le journal.
@@ -319,7 +323,17 @@ impl Carte for Session<'_> {
         });
         r
     }
+    fn interruption(&self) -> bool {
+        AVEC_IRQ
+    }
+    fn etape(&mut self, _nom: &'static str) {
+        #[cfg(all(feature = "prise-i219", feature = "live-video-6a"))]
+        crate::live_video::etape_dma(alloc::format!("I219 : {_nom}").as_bytes(), 0);
+    }
     fn ouvrir_irq(&mut self) -> Result<(), Faute> {
+        if !AVEC_IRQ {
+            return Err(Faute::Interruption);
+        }
         let p = capacite(5).ok_or(Faute::Interruption)?;
         let controle = cfg16(p + 2);
         if self.voie.is_some() || controle & 1 != 0 || !crate::arch::vecteur_local_vide(VECTEUR) {
@@ -409,6 +423,10 @@ fn relever() -> Resultat<Result<(), Faute>> {
         (Etat::lire(&mut s), Etat::lire(&mut s))
     };
     f.rendre()?;
+    Ok(noter_etat(lectures))
+}
+
+fn noter_etat(lectures: (Result<Etat, Faute>, Result<Etat, Faute>)) -> Result<(), Faute> {
     let e = match lectures {
         (Ok(a), Ok(b)) => {
             if a != b {
@@ -416,11 +434,11 @@ fn relever() -> Resultat<Result<(), Faute>> {
             }
             a
         }
-        (Err(f), _) | (_, Err(f)) => return Ok(Err(f)),
+        (Err(f), _) | (_, Err(f)) => return Err(f),
     };
     noter(alloc::format!("I219 CTRL {:08x} STATUS {:08x} RCTL {:08x} TCTL {:08x} IMS {:08x}", e.ctrl, e.status, e.rctl, e.tctl, e.ims));
     noter(alloc::format!("I219 FWSM {:08x} MANC {:08x} EXTCNF {:08x} 5F04 {:08x} | maitre {}", e.fwsm, e.manc, e.ext, e.debug, e.maitre()));
-    Ok(e.juger())
+    e.juger()
 }
 
 fn admettre() -> Resultat<Issue> {
@@ -428,7 +446,17 @@ fn admettre() -> Resultat<Issue> {
     // Usage unique : une seconde demande échoue pendant la détention.
     let seconde = Fenetre::ouvrir();
     let issue = if matches!(seconde, Err(Arret::Titre(Refus::Consomme))) {
-        cycle(&mut Session { fenetre: &f, voie: None, msi: None })
+        let mut s = Session { fenetre: &f, voie: None, msi: None };
+        let avant = Etat::lire(&mut s);
+        let issue = cycle(&mut s);
+        // Avant et après sur l'écran : la restitution doit se voir.
+        #[cfg(feature = "releve-i219")]
+        {
+            let _ = noter_etat((avant, Etat::lire(&mut s)));
+        }
+        #[cfg(not(feature = "releve-i219"))]
+        let _ = avant;
+        issue
     } else {
         Issue::Refusee(Faute::Acces)
     };
@@ -444,6 +472,8 @@ pub(crate) fn demarrer() {
     noter(alloc::format!("Garde DMA {} | interruptions forgees {}",
         if garde_dma::intacte() { "active" } else { "PERDUE" },
         if garde_dma::interruptions_fermees() { "refusees" } else { "NON FILTREES" }));
+    #[cfg(all(feature = "prise-i219", feature = "live-video-6a"))]
+    crate::live_video::etape_dma(b"I219 : prise dans 3 s", 3);
     if USAGE == Usage::Lecture {
         let c = cliche();
         noter(alloc::format!("I219 {:08x} rev {:02x} CMD {:04x} BAR0 {:08x} PMCSR {:04x?} MSI {:04x?}",
@@ -464,6 +494,17 @@ pub(crate) fn demarrer() {
     let intacts = voisins() == avant;
     let fermee = (0..PAGES).all(|n| !memory::projetee(Fenetre::va(n)));
     let garde = garde_dma::intacte();
+    #[cfg(feature = "releve-i219")]
+    {
+        noter(match &r {
+            Ok(Issue::Rendue { phy }) => alloc::format!("I219 PRISE PUIS RENDUE | PHY {phy:08x}"),
+            Ok(Issue::Refusee(f)) => alloc::format!("I219 PRISE REFUSEE, carte rendue intacte : {f:?}"),
+            Ok(Issue::Perdue(f, g)) => alloc::format!("I219 PERDUE, fermee jusqu'au redemarrage : {f:?} puis {g:?}"),
+            Err(a) => alloc::format!("I219 non prise : {a:x?}"),
+        });
+        noter(alloc::format!("Commande PCI finale {:04x} | bus mastering {} | voisins inchanges {intacts} | fenetre fermee {fermee}",
+            cfg16(4), if cfg16(4) & 4 == 0 { "coupe" } else { "ACTIF" }));
+    }
     log(format_args!("I219 admission {r:x?} voisins_intacts={intacts} fenetre_fermee={fermee} garde={garde}"));
     assert!(garde, "garde DMA ou IRQ perdue pendant l'admission");
 }

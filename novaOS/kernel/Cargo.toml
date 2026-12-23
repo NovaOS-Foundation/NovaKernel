@@ -17,6 +17,8 @@ garde-dma-pmr = []
 admission-i219 = ["garde-dma-pmr"]
 # Premier démarrage : la carte est lue et affichée, jamais écrite ni prise.
 releve-i219 = ["admission-i219"]
+# Même écran, mais la carte est prise puis rendue, sans interruption ni DMA (L6a).
+prise-i219 = ["releve-i219"]
 retrait-efi-ram = []
 garde-efi-vtd = ["retrait-efi-ram"]
 suite-pcie = ["voisin-pcie"]

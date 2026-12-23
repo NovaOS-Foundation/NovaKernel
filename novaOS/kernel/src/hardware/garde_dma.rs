@@ -23,7 +23,7 @@ use novaos_vtd_multi::garde_pmr::{
 /// Emplacements réservés de la fenêtre E/S du noyau (un par unité).
 const SLOT: usize = 3072;
 const TAILLE_UNITE: usize = 136;
-const ENTETE: usize = 64;
+const ENTETE: usize = 96;
 const RAPPORT: usize = ENTETE + UNITES_MAX * TAILLE_UNITE;
 
 struct Installee {
@@ -153,12 +153,14 @@ fn preparer(rapport: &[u8; RAPPORT]) -> Result<(Vec<Region>, Vec<Attendu>, Vec<P
     let table = dmar().map_err(general)?;
     let ram = memoire_vive().map_err(general)?;
     let n = table.unites.len();
-    if &rapport[..8] != b"NVPMR001" || d32(8) as usize != RAPPORT || d32(12) as usize != n || d32(24) != 2 {
+    if &rapport[..8] != b"NVPMR002" || d32(8) as usize != RAPPORT || d32(12) as usize != n || d32(24) != 2 {
         return Err(general(Refus::Table));
     }
-    // Les modes affaiblis servent au seul relevé, sans aucune prise de carte.
+    // Les modes affaiblis (1 et 2) servent au seul relevé, sans aucune prise.
+    // Sur le PC, seul l'ordre validé (3) permet de prendre la carte.
     let mode = d64(48);
-    if mode > 3 || (mode != 0 && !cfg!(feature = "releve-i219")) {
+    let lecture = cfg!(all(feature = "releve-i219", not(feature = "prise-i219")));
+    if mode > 3 || (matches!(mode, 1 | 2) && !lecture) || (cfg!(feature = "prise-i219") && mode != 3) {
         return Err(general(Refus::Protection));
     }
     log(format_args!("GARDE DMA mode={mode}"));
@@ -310,6 +312,11 @@ pub(crate) fn releve(mut ligne: impl FnMut(&str)) {
         });
         let n = |o: usize| u16::from_le_bytes([rapport[o], rapport[o + 1]]);
         ligne(&alloc::format!("Cartes : {} coupees, {} restees actives, {} ponts sur {}", n(56), n(58), n(60), n(62)));
+        let t = |i: usize| u64::from_le_bytes(rapport[64 + 8 * i..][..8].try_into().unwrap());
+        let us = |a: usize, b: usize| t(b).wrapping_sub(t(a)) / (crate::hal::timer::counter_hz() / 1_000_000).max(1);
+        if t(3) != 0 {
+            ligne(&alloc::format!("Fenetre : sortie du firmware {} us (maximum) | coupure {} us | protection {} us", us(0, 1), us(1, 2), us(2, 3)));
+        }
         let g = |u: usize, o: usize| u32::from_le_bytes(rapport[ENTETE + u * TAILLE_UNITE + o..][..4].try_into().unwrap());
         for u in 0..usize::from(rapport[12]).min(UNITES_MAX) {
             ligne(&alloc::format!("VT-d {u} : avant la sortie {:08x} PMEN {:08x}, apres {:08x} PMEN {:08x}", g(u, 40), g(u, 48), g(u, 44), g(u, 104)));
@@ -420,7 +427,7 @@ pub(crate) fn demarrer() {
         panic!("Garde DMA : le chargeur a pu désactiver les remappeurs");
     }
     #[cfg(all(feature = "releve-i219", feature = "live-video-6a"))]
-    crate::live_video::etape_dma(b"Relais VT-d dans 3 s");
+    crate::live_video::etape_dma(b"Relais VT-d dans 3 s", 3);
     match relayer() {
         Ok(n) if intacte() => log(format_args!("GARDE DMA active unites={n} politique=refus")),
         Ok(_) => panic!("Garde DMA : traduction perdue après le relais"),
@@ -428,9 +435,9 @@ pub(crate) fn demarrer() {
         Err(Etape { unite, refus }) => panic!("Garde DMA refusée : unité {unite}, {refus:?}"),
     }
     #[cfg(all(feature = "releve-i219", feature = "live-video-6a"))]
-    crate::live_video::etape_dma(b"Relais VT-d fait");
+    crate::live_video::etape_dma(b"Relais VT-d fait", 3);
     #[cfg(feature = "admission-i219")]
     isoler_interruptions();
     #[cfg(all(feature = "releve-i219", feature = "live-video-6a"))]
-    crate::live_video::etape_dma(b"Relais VT-d et IRQ faits");
+    crate::live_video::etape_dma(b"Relais VT-d et IRQ faits", 3);
 }

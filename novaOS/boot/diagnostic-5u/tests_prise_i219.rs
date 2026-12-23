@@ -18,6 +18,7 @@ struct Banc {
     maitre: (bool, bool),
     phy: [u32; 2],
     mdic: u32,
+    sans_irq: bool,
 }
 fn banc() -> Banc {
     Banc {
@@ -26,7 +27,7 @@ fn banc() -> Banc {
             (MANC, 0), (FWSM, 0x40), (DEBUG, 0x1000), (MDIC, 0), (ICR, 0x80),
         ]),
         ecrits: vec![], acces: 0, coupe: None, ouverte: false, ouvertures: 0, recues: 0,
-        multiplicateur: 1, collant: false, maitre: (false, false), phy: [0x154, 0xa4], mdic: 1 << 28,
+        multiplicateur: 1, collant: false, maitre: (false, false), phy: [0x154, 0xa4], mdic: 1 << 28, sans_irq: false,
     }
 }
 impl Banc {
@@ -44,6 +45,9 @@ impl Banc {
     }
 }
 impl Carte for Banc {
+    fn interruption(&self) -> bool {
+        !self.sans_irq
+    }
     fn lire(&mut self, o: usize) -> Result<u32, Faute> {
         if !self.passe()? {
             return Ok(u32::MAX);
@@ -132,6 +136,49 @@ fn etat_reel_du_dynabook_admis() {
     assert_eq!(cycle(&mut b), Issue::Rendue { phy: 0x0154_00a4 });
     for (o, v) in reel {
         assert_eq!(b.r[&o], v, "{o:x}");
+    }
+}
+
+/// L6a : ni MSI, ni bus mastering, ni démasquage, même quand tout échoue.
+#[test]
+fn prise_sans_interruption() {
+    let neuf = || {
+        let mut b = banc();
+        b.sans_irq = true;
+        b
+    };
+    let mut b = neuf();
+    let avant = b.r.clone();
+    assert_eq!(cycle(&mut b), Issue::Rendue { phy: 0x0154_00a4 });
+    assert_eq!(b.ecrits, [
+        (EXTCNF, 0x1234_0020), (CTRL, 0x1810_0244), (MDIC, 0x0842_0000), (MDIC, 0x0843_0000),
+        (IMC, u32::MAX), (CTRL, 0x1810_0240), (EXTCNF, 0x1234_0000),
+    ]);
+    for (o, v) in avant {
+        assert!(b.r[&o] == v || o == MDIC || o == ICR, "{o:x}");
+    }
+    let total = b.acces;
+    for dure in [false, true] {
+        for n in 0..total {
+            let mut b = neuf();
+            b.coupe = Some((n, dure));
+            let i = cycle(&mut b);
+            assert!(!matches!(i, Issue::Rendue { .. }), "faux succès, accès {n}");
+            assert!(b.ouvertures == 0 && !b.ouverte && b.ecrits.iter().all(|e| e.0 != IMS && e.0 != ICS));
+            if matches!(i, Issue::Refusee(_)) {
+                assert_eq!((b.r[&EXTCNF], b.r[&CTRL]), (0x1234_0000, 0x1810_0240), "{n}");
+            }
+        }
+    }
+    for (f, attendu) in [
+        ((|b| b.mdic = 0) as fn(&mut Banc), Issue::Refusee(Faute::Phy)),
+        (|b| b.phy = [0x154, 0x1234], Issue::Refusee(Faute::Phy)),
+        (|b| b.maitre.0 = true, Issue::Perdue(Faute::Agitee, Faute::Agitee)),
+        (|b| b.collant = true, Issue::Perdue(Faute::Verrou, Faute::Verrou)),
+    ] {
+        let mut b = neuf();
+        f(&mut b);
+        assert_eq!((cycle(&mut b), b.ouvertures), (attendu, 0));
     }
 }
 

@@ -1279,7 +1279,7 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
         afficher(&mut console,&format!("Mode {mode} | lot COLLECTE"));
         #[cfg(feature="releve-i219")]
         {
-            afficher(&mut console,"--- Essai DMA et I219 ---");
+            afficher(&mut console,if cfg!(feature="prise-i219") {"--- Essai ACTIF : prise de l'I219 sans IRQ ni DMA ---"} else {"--- Essai DMA et I219 ---"});
             crate::hardware::i219::releve(|s|afficher(&mut console,s));
             afficher(&mut console,"Redemarrage automatique 5 minutes apres cet ecran");
             afficher(&mut console,&format!("Pilotes Ethernet identifies en Ring 3 : {} | actifs : 0",PILOTES.load(Ordering::Relaxed)));

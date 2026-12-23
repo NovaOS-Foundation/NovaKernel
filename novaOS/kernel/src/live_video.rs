@@ -275,17 +275,17 @@ pub(crate) fn cause_arret(args: core::fmt::Arguments<'_>) {
     });
 }
 
-/// Repère du relais VT-d, laissé trois secondes : si l'image se perd, la
+/// Repère d'une étape, laissé le temps demandé : si l'image se perd, la
 /// dernière ligne lue situe l'étape.
 #[cfg(feature = "releve-i219")]
-pub(crate) fn etape_dma(texte: &[u8]) {
+pub(crate) fn etape_dma(texte: &[u8], secondes: u64) {
     surface(|slot| {
         if let Some(s) = slot {
             ligne(s, 7, &[b' '; 31]);
             ligne(s, 7, texte);
         }
     });
-    crate::hal::timer::patienter(3);
+    crate::hal::timer::patienter(secondes);
 }
 
 pub fn panique() {
