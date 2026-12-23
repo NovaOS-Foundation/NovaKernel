@@ -509,9 +509,11 @@ pub fn ouvrir(
 pub struct Accord {
     pub adresse: u64,
     pub page: u64,
-    /// Faux : lecture seule pour la carte.
-    pub ecriture: bool,
+    /// `LECTURE`, `ECRITURE`, ou les deux.
+    pub droits: u64,
 }
+pub const LECTURE: u64 = 1;
+pub const ECRITURE: u64 = 2;
 
 /// Étendue où une adresse d'accord ne désigne rien si VT-d est contourné.
 pub const ETENDUE: u64 = 1 << 30;
@@ -544,7 +546,7 @@ pub fn accorder(
     }
     let base = adresse_vide(cap, occupes).ok_or(Refus::Reservation)?;
     for (i, a) in accords.iter().enumerate() {
-        if (a.adresse | a.page) & 4095 != 0 || a.page == 0
+        if (a.adresse | a.page) & 4095 != 0 || a.page == 0 || !(1..=3).contains(&a.droits)
             || a.adresse < base || a.adresse >= base + ETENDUE
             || accords[..i].iter().any(|b| b.adresse == a.adresse || b.page == a.page)
         {
@@ -569,7 +571,7 @@ pub fn accorder(
                 n
             };
         }
-        c.ecrire(t, (a.adresse >> 12) as usize & 511, a.page | 1 | u64::from(a.ecriture) << 1);
+        c.ecrire(t, (a.adresse >> 12) as usize & 511, a.page | a.droits);
     }
     let ctx = if e & 1 != 0 { e & !4095 } else {
         let t = c.nouveau().ok_or(Refus::Memoire)?;

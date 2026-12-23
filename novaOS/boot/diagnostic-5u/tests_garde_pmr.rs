@@ -540,8 +540,9 @@ fn deux_pages_accordees_puis_retirees() {
     let b = adresse_vide(cap, &occupes).unwrap();
     assert_eq!(b, 0x20_0000_0000);
     let voulu = [
-        Accord { adresse: b + 0x5000, page: 0x7000_1000, ecriture: true },
-        Accord { adresse: b + 0x7000, page: 0x7000_9000, ecriture: false },
+        Accord { adresse: b + 0x5000, page: 0x7000_1000, droits: LECTURE | ECRITURE },
+        Accord { adresse: b + 0x7000, page: 0x7000_9000, droits: LECTURE },
+        Accord { adresse: b + 0x9000, page: 0x7000_b000, droits: ECRITURE },
     ];
     let mut p = Pages { p: BTreeMap::new(), reste: 60 };
     let racine = p.nouveau().unwrap();
@@ -550,6 +551,7 @@ fn deux_pages_accordees_puis_retirees() {
     let ctx = accorder(&mut p, racine, cap, CARTE, &voulu, &occupes).unwrap();
     for (a, l, e) in [
         (b + 0x5010, Some(0x7000_1010), Some(0x7000_1010)), (b + 0x7004, Some(0x7000_9004), None),
+        (b + 0x9008, None, Some(0x7000_b008)), (b + 0xa000, None, None),
         (b + 0x4fff, None, None), (b + 0x6000, None, None), (b + 0x8000, None, None), (b, None, None),
         (0x7000_1000, None, None), (0x7000_9000, None, None), (0xfee0_0000, None, None), (0, None, None),
     ] {
@@ -561,7 +563,7 @@ fn deux_pages_accordees_puis_retirees() {
     }
     assert_eq!(accorder(&mut p, racine, cap, CARTE, &voulu, &occupes), Err(Refus::Reservation));
     retirer(&mut p, ctx, CARTE);
-    for a in voulu { assert_eq!(acces(&p, racine, CARTE, a.adresse, false), None) }
+    for a in voulu { for e in [false, true] { assert_eq!(acces(&p, racine, CARTE, a.adresse, e), None) } }
     assert_eq!(p.traduire(racine, 16, 0x6000_1000), Some(0x6000_1000));
 }
 
@@ -569,7 +571,7 @@ fn deux_pages_accordees_puis_retirees() {
 fn accords_refuses() {
     let cap = CAPS[3].1;
     let b = 0x20_0000_0000;
-    let bon = Accord { adresse: b, page: 0x7000_1000, ecriture: true };
+    let bon = Accord { adresse: b, page: 0x7000_1000, droits: LECTURE | ECRITURE };
     let essai = |cap, v: &[Accord], o: &[Plage], reste| {
         let mut p = Pages { p: BTreeMap::new(), reste };
         let racine = p.nouveau().unwrap();
@@ -580,7 +582,7 @@ fn accords_refuses() {
     };
     assert_eq!(essai(cap, &[bon], &RAM, 60), Ok(()));
     for m in [
-        Accord { adresse: b + 1, ..bon }, Accord { page: 0x7000_1008, ..bon }, Accord { page: 0, ..bon },
+        Accord { adresse: b + 1, ..bon }, Accord { page: 0x7000_1008, ..bon }, Accord { page: 0, ..bon }, Accord { droits: 0, ..bon }, Accord { droits: 7, ..bon },
         Accord { adresse: 0x7000_1000, ..bon }, Accord { adresse: b + ETENDUE, ..bon }, Accord { adresse: b - 4096, ..bon },
     ] { assert_eq!(essai(cap, &[m], &RAM, 60), Err(Refus::Reservation), "{m:x?}"); }
     assert_eq!(essai(cap, &[bon, Accord { page: 0x7000_2000, ..bon }], &RAM, 60), Err(Refus::Reservation));

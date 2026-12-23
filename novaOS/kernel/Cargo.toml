@@ -27,6 +27,10 @@ lien-i219 = ["prise-i219"]
 trame-i219 = ["lien-i219"]
 # La même trame lue à une adresse interdite : VT-d doit la refuser.
 refus-i219 = ["trame-i219"]
+# Une seule trame reçue du câble, émission arrêtée.
+reception-i219 = ["trame-i219"]
+# La même réception vers une adresse interdite : VT-d doit refuser l'écriture.
+ecriture-i219 = ["reception-i219", "refus-i219"]
 retrait-efi-ram = []
 garde-efi-vtd = ["retrait-efi-ram"]
 suite-pcie = ["voisin-pcie"]

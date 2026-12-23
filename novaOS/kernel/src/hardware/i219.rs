@@ -7,7 +7,7 @@
 //! lue ; `prise-i219` la prend sans interruption ni DMA, `interruption-i219` avec un
 //! seul message. Aucune autre fonction, SSD compris, n'est
 //! modifiée. `trame-i219` envoie une seule trame depuis deux pages accordées
-//! par VT-d ; les autres profils n'en envoient aucune.
+//! par VT-d. `reception-i219` en reçoit une seule, sans rien envoyer.
 use super::{block::io::{Region, wait}, garde_dma, pci_ports};
 use crate::{boot, boot_id, hal::log, memory};
 use core::sync::atomic::{AtomicU32, Ordering, fence};
@@ -34,6 +34,9 @@ const USAGE: Usage = if cfg!(all(feature = "releve-i219", not(feature = "prise-i
 const AVEC_IRQ: bool = cfg!(any(not(feature = "prise-i219"), feature = "interruption-i219"));
 /// L6c : état du lien lu pendant la prise.
 const AVEC_LIEN: bool = cfg!(feature = "lien-i219");
+/// Une trame reçue au lieu d'être envoyée.
+#[cfg(feature = "trame-i219")]
+const RECEPTION: bool = cfg!(feature = "reception-i219");
 /// L7 : une trame de diffusion, type réservé aux essais locaux (88B5).
 #[cfg(feature = "trame-i219")]
 fn trame(source: [u8; 6]) -> [u8; 60] {
@@ -317,12 +320,17 @@ struct Session<'a> {
     bloque: bool,
     #[cfg(feature = "refus-i219")]
     trames: Option<u32>,
+    #[cfg(feature = "reception-i219")]
+    pages: Option<garde_dma::Reprises>,
+    #[cfg(feature = "reception-i219")]
+    bonne: bool,
 }
 
 impl<'a> Session<'a> {
     fn neuve(fenetre: &'a Fenetre) -> Self {
         Self { fenetre, voie: None, msi: None, #[cfg(feature = "trame-i219")] acces: None, #[cfg(feature = "trame-i219")] anomalie: false,
-            #[cfg(feature = "refus-i219")] bloque: false, #[cfg(feature = "refus-i219")] trames: None }
+            #[cfg(feature = "refus-i219")] bloque: false, #[cfg(feature = "refus-i219")] trames: None,
+            #[cfg(feature = "reception-i219")] pages: None, #[cfg(feature = "reception-i219")] bonne: false }
     }
     fn bme(&self, ouvert: bool) -> bool {
         let v = self.fenetre.titre.commande() & !4 | 1 << 10 | u16::from(ouvert) << 2;
@@ -374,27 +382,90 @@ impl Carte for Session<'_> {
     }
     #[cfg(feature = "trame-i219")]
     fn veut_envoi(&self) -> bool {
+        !RECEPTION
+    }
+    #[cfg(feature = "reception-i219")]
+    fn veut_reception(&self) -> bool {
         true
+    }
+    #[cfg(feature = "reception-i219")]
+    fn comptes(&mut self, n: [u32; 4]) {
+        noter(alloc::format!("Pendant l'ecoute : trames vues {} | manquees {} | sommes fausses {} | envoyees {} (0 attendue)", n[2], n[1], n[0], n[3]));
+    }
+    /// Copie privée, faite après le retrait. Seuls des champs fixes sont
+    /// affichés, en hexadécimal : jamais le texte venu du câble.
+    #[cfg(feature = "reception-i219")]
+    fn recue(&mut self, carte: [u8; 6]) -> bool {
+        #[cfg(not(feature = "ecriture-i219"))]
+        use novaos_vtd_multi::trame_recue::juger;
+        let Some(p) = self.pages.take() else {
+            noter("Tampon non lu : retrait non prouve".into());
+            return false;
+        };
+        let (etat, tampon) = p.copier();
+        #[cfg(feature = "ecriture-i219")]
+        {
+            let n = tampon.iter().filter(|o| **o != novaos_vtd_multi::trame_recue::MOTIF).count();
+            noter(alloc::format!("Tampon interdit : {n} octet(s) change(s), 0 attendu"));
+            self.bloque &= n == 0;
+            let _ = (etat, carte);
+            false
+        }
+        #[cfg(not(feature = "ecriture-i219"))]
+        {
+        let r = juger(etat, &tampon, carte);
+        noter(match &r {
+            Ok(t) => alloc::format!("TRAME DU MAC RECUE : {} octets, numero {}, expediteur {:02x?}, octets en plus {}", t.longueur, t.numero, t.source, t.surplus),
+            Err(d) => alloc::format!("PAS LA TRAME ATTENDUE : {d:?} | descripteur {etat:016x} | debut {:02x?}", &tampon[..14]),
+        });
+        self.bonne = r.is_ok();
+        self.bonne
+        }
     }
     #[cfg(feature = "trame-i219")]
     fn accorder(&mut self, source: [u8; 6]) -> Result<u64, Faute> {
         if self.acces.is_some() || cfg16(4) & 4 != 0 {
             return Err(Faute::Memoire);
         }
+        // L'attente du lien est finie : l'échange a tout le délai de garde.
+        #[cfg(feature = "reception-i219")]
+        crate::smp_stage!(Bsp);
+        #[cfg(feature = "reception-i219")]
+        noter(alloc::format!("Avant l'ecoute : RXDCTL {:08x} RDTR {:08x} RFCTL {:08x} MRQC {:08x} RAH0 {:08x} file {:04x}",
+            self.lire(0x2828)?, self.lire(0x2820)?, self.lire(0x5008)?, self.lire(0x5818)?, self.lire(0x5404)?, cfg16(0xe4)));
+        // Autres adresses que la carte accepterait : la trame attendue pourrait
+        // ne pas être la première. Lecture seule, elles restent au firmware.
+        #[cfg(feature = "reception-i219")]
+        {
+            let mut autres = alloc::string::String::new();
+            for i in 1..19 {
+                let (b, h) = (self.lire(0x5400 + 8 * i)?, self.lire(0x5404 + 8 * i)?);
+                if h >> 31 != 0 {
+                    autres += &alloc::format!(" {i}:{h:08x}{b:08x}");
+                }
+            }
+            noter(alloc::format!("GCR {:08x} | autres adresses acceptees :{}", self.lire(0x5b00)?, if autres.is_empty() { " aucune" } else { &autres }));
+        }
         // Lectures seules, pour comprendre un envoi manqué : TARC0, FEXTNVM4 et
         // l'état de file que la carte publie en configuration.
+        // Files que le firmware devait vider avant tout usage : on n'y touche pas.
+        #[cfg(feature = "reception-i219")]
+        if cfg16(0xe4) & 1 << 8 != 0 {
+            return Err(Faute::Agitee);
+        }
+        #[cfg(not(feature = "reception-i219"))]
         noter(alloc::format!("Avant l'envoi : TARC0 {:08x} NVM4 {:08x} file {:04x}",
             self.lire(0x3840)?, self.lire(0x24)?, cfg16(0xe4)));
         let base = self.fenetre.titre.base();
         let bar = Plage { debut: base, fin: base + OCTETS };
         let mut v = occupes(bar, true).map_err(|_| Faute::Memoire)?;
         v.push(bar);
-        let a = garde_dma::accorder(RID, &trame(source), &v).map_err(|e| {
+        let a = garde_dma::accorder(RID, (!RECEPTION).then(|| trame(source)).as_ref(), &v).map_err(|e| {
             noter(alloc::format!("Memoire refusee a la carte : {e:?}"));
             Faute::Memoire
         })?;
         noter(if cfg!(feature = "refus-i219") {
-            alloc::format!("Memoire ouverte : 1 page, vue a {:x} | trame INTERDITE a {:x}", a.anneau, a.lecture)
+            alloc::format!("Memoire ouverte : 1 page, vue a {:x} | trame INTERDITE a {:x}", a.anneau, a.tampon)
         } else {
             alloc::format!("Memoire ouverte : 2 pages, vues a {:x} | rien d'autre", a.anneau)
         });
@@ -410,7 +481,7 @@ impl Carte for Session<'_> {
     fn veut_refus(&self) -> bool {
         true
     }
-    #[cfg(feature = "refus-i219")]
+    #[cfg(any(feature = "refus-i219", feature = "reception-i219"))]
     fn refuse(&mut self) -> bool {
         self.acces.as_ref().is_some_and(|a| a.refus().0.is_some())
     }
@@ -428,10 +499,11 @@ impl Carte for Session<'_> {
         #[cfg(feature = "refus-i219")]
         let exact = {
             let (x, total) = a.refus();
-            let exact = x.is_some_and(|x| x.lecture && x.adresse == a.lecture && x.cause == 6);
+            let exact = x.is_some_and(|x| x.lecture != RECEPTION && x.adresse == a.tampon && x.cause == if RECEPTION { 5 } else { 6 });
             noter(match x {
                 Some(x) if exact => alloc::format!(
-                    "ACCES INTERDIT BLOQUE : lecture a {:x} refusee par VT-d, cause {:02x}", x.adresse, x.cause),
+                    "ACCES INTERDIT BLOQUE : {} a {:x} refusee par VT-d, cause {:02x}",
+                    if x.lecture { "lecture" } else { "ecriture" }, x.adresse, x.cause),
                 Some(x) => alloc::format!("REFUS INATTENDU : {} a {:x}, cause {:02x}",
                     if x.lecture { "lecture" } else { "ecriture" }, x.adresse, x.cause),
                 None => "AUCUN REFUS NOTE pour la carte : protection non prouvee".into(),
@@ -441,7 +513,18 @@ impl Carte for Session<'_> {
             }
             exact && total == 1
         };
-        let r = garde_dma::retirer(a);
+        #[cfg(all(feature = "reception-i219", not(feature = "refus-i219")))]
+        if let (Some(x), n) = a.refus() {
+            noter(alloc::format!("REFUS VT-d : {} a {:x}, cause {:02x}, {n} note(s)",
+                if x.lecture { "lecture" } else { "ecriture" }, x.adresse, x.cause));
+        }
+        #[cfg(feature = "ecriture-i219")]
+        let _deborde = a.debordee();
+        let (r, _pages) = garde_dma::retirer(a);
+        #[cfg(feature = "reception-i219")]
+        {
+            self.pages = _pages;
+        }
         noter(alloc::format!("Memoire refermee : {} | bus coupe {ferme} | descripteur {}",
             match &r { Ok(()) => "aucun refus VT-d".into(), Err(garde_dma::Refus::Acces) if cfg!(feature = "refus-i219") => "refus note".into(), Err(e) => alloc::format!("ANOMALIE {e:?}") },
             if faite { "traite" } else { "NON TRAITE" }));
@@ -449,7 +532,20 @@ impl Carte for Session<'_> {
         {
             self.bloque = exact && ferme && r == Err(garde_dma::Refus::Acces);
         }
-        self.anomalie = !ferme || r.is_err();
+        #[cfg(feature = "ecriture-i219")]
+        if _deborde {
+            noter("Autres refus de VT-d non notes : place unique".into());
+        }
+        // La carte dit elle-même si une file reste à vider.
+        #[cfg(feature = "reception-i219")]
+        let reste = {
+            let v = cfg16(0xe4);
+            noter(alloc::format!("File apres l'ecoute : {v:04x}"));
+            v & 1 << 8 != 0
+        };
+        #[cfg(not(feature = "reception-i219"))]
+        let reste = false;
+        self.anomalie = !ferme || reste || r.is_err();
         if self.anomalie { Err(Faute::Memoire) } else { Ok(()) }
     }
     #[cfg(feature = "trame-i219")]
@@ -616,17 +712,25 @@ fn admettre() -> Resultat<Issue> {
             // la bonne volonté de la carte. Elle peut attendre pour toujours la
             // fin de la lecture refusée : signalé à part, elle reste perdue.
             let attente = issue == Issue::Perdue(Faute::Vidange, Faute::Vidange);
-            let attendue = attente || issue == Issue::Perdue(Faute::Memoire, Faute::Memoire);
+            let attendue = attente || issue == Issue::Perdue(Faute::Memoire, Faute::Memoire)
+                || RECEPTION && matches!(issue, Issue::Perdue(..));
             noter(match s.trames {
+                _ if RECEPTION && attendue && s.bloque => "ESSAI REUSSI : ecriture interdite bloquee".into(),
                 Some(0) if attendue && s.bloque => "ESSAI REUSSI : acces interdit bloque, aucune trame partie".into(),
                 Some(n) if attendue && s.bloque =>
                     alloc::format!("ACCES BLOQUE, mais {n} trame(s) parties : contenu a verifier sur le Mac"),
                 _ => "ESSAI NON CONCLUANT : ne pas relancer".into(),
             });
             if attente {
-                noter("Carte : attend toujours la lecture refusee, arret complet obligatoire".into());
+                noter(alloc::format!("Carte : attend toujours {} refusee, arret complet obligatoire", if RECEPTION { "l'ecriture" } else { "la lecture" }));
             }
         }
+        #[cfg(all(feature = "reception-i219", not(feature = "refus-i219")))]
+        noter(match issue {
+            Issue::Rendue { .. } if s.bonne => "ESSAI REUSSI : trame du Mac recue, carte rendue",
+            _ if s.bonne => "TRAME RECUE, mais un controle a echoue : ne pas relancer",
+            _ => "ESSAI NON CONCLUANT : ne pas relancer",
+        }.into());
         issue
     } else {
         Issue::Refusee(Faute::Acces)
@@ -675,7 +779,7 @@ pub(crate) fn demarrer() {
         noter(match &r {
             Ok(Issue::Rendue { phy }) => alloc::format!("I219 PRISE PUIS RENDUE | PHY {phy:08x}"),
             Ok(Issue::Refusee(f)) => alloc::format!("I219 PRISE REFUSEE, carte rendue intacte : {f:?}"),
-            Ok(Issue::Perdue(f, g)) if cfg!(feature = "refus-i219") => alloc::format!("I219 FERMEE : {f:?} puis {g:?} | ETEINDRE COMPLETEMENT le PC, puis retirer la cle"),
+            Ok(Issue::Perdue(f, g)) if cfg!(any(feature = "refus-i219", feature = "reception-i219")) => alloc::format!("I219 FERMEE : {f:?} puis {g:?} | ETEINDRE COMPLETEMENT le PC, puis retirer la cle"),
             Ok(Issue::Perdue(f, g)) => alloc::format!("I219 PERDUE, fermee jusqu'au redemarrage : {f:?} puis {g:?}"),
             Err(a) => alloc::format!("I219 non prise : {a:x?}"),
         });

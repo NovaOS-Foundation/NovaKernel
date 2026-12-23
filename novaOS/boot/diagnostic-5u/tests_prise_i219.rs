@@ -23,6 +23,23 @@ struct Banc {
     lien: Option<Lien>,
     lus: [u32; 2],
     envoi: Envois,
+    ecoute: Ecoute,
+}
+/// Réception : une trame par descripteur offert, puis pannes.
+#[derive(Default)]
+struct Ecoute {
+    voulue: bool,
+    sans_trame: bool,
+    mauvaise: bool,
+    refus: bool,
+    colle: Option<usize>,
+    offerte: bool,
+    recues: u32,
+    lue: bool,
+    comptes: Option<[u32; 4]>,
+    /// Trame arrivée après le dernier sondage.
+    tardive: bool,
+    emet: bool,
 }
 #[derive(Default)]
 struct Envois {
@@ -52,12 +69,14 @@ fn banc() -> Banc {
             (CTRL, 0x1810_0240), (STATUS, 0x8000_0600), (IMS, 0), (RCTL, 0), (TCTL, 0x3103_f0f8), (EXTCNF, 0x1234_0000),
             (TDBAL, 0x7b12_3000), (TDBAH, 0), (TDLEN, 0x1000), (TDH, 5), (TDT, 5), (TXDCTL, 0x8000_0000), (TIPG, 0x0060_2008), (TPT, 9),
             (RAL, 0x3322_1100), (RAH, 0x8000_5544),
+            (RDBAL, 0), (RDBAH, 0), (RDLEN, 0), (RDH, 0), (RDT, 0), (RFCTL, 0x8000), (MRQC, 0),
+            (0x4000, 0), (0x4010, 3), (0x40d0, 9),
             (MANC, 0), (FWSM, 0x40), (DEBUG, 0x1000), (MDIC, 0), (ICR, 0x80),
         ]),
         ecrits: vec![], acces: 0, coupe: None, ouverte: false, ouvertures: 0, recues: 0,
         multiplicateur: 1, collant: false, maitre: (false, false), phy: [0x154, 0xa4], mdic: 1 << 28, sans_irq: false,
         veut_lien: false, lien: None, lus: [0x7969, 0x796d],
-        envoi: Envois { par_ordre: 1, ..Default::default() },
+        envoi: Envois { par_ordre: 1, ..Default::default() }, ecoute: Ecoute::default(),
     }
 }
 impl Banc {
@@ -87,6 +106,18 @@ impl Carte for Banc {
     fn veut_envoi(&self) -> bool {
         self.envoi.voulu
     }
+    fn veut_reception(&self) -> bool {
+        self.ecoute.voulue
+    }
+    fn recue(&mut self, carte: [u8; 6]) -> bool {
+        assert_eq!(carte, [0, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        assert!(!self.envoi.accorde && !self.envoi.bus, "tampon lu avant le retrait");
+        self.ecoute.lue = true;
+        self.ecoute.recues == 1 && !self.ecoute.mauvaise
+    }
+    fn comptes(&mut self, n: [u32; 4]) {
+        self.ecoute.comptes = Some(n);
+    }
     fn accorder(&mut self, source: [u8; 6]) -> Result<u64, Faute> {
         assert_eq!(source, [0, 0x11, 0x22, 0x33, 0x44, 0x55]);
         assert!(!self.envoi.bus && self.r[&TCTL] & 2 == 0 && self.r[&CTRL] & ARRET_MAITRE != 0);
@@ -94,8 +125,9 @@ impl Carte for Banc {
         Ok(0x20_0000_5000)
     }
     fn ouvrir_bus(&mut self) -> Result<(), Faute> {
-        assert!(self.envoi.accorde && (self.r[&TDH], self.r[&TDT]) == (0, 0));
-        assert_eq!((self.r[&TDBAL], self.r[&TDBAH], self.r[&TDLEN]), (0x5000, 0x20, 128));
+        let f = if self.ecoute.voulue { RECEPTION } else { EMISSION };
+        assert!(self.envoi.accorde && (self.r[&f[4]], self.r[&f[5]]) == (0, 0));
+        assert_eq!((self.r[&f[1]], self.r[&f[2]], self.r[&f[3]]), (0x5000, 0x20, 128));
         self.envoi.bus = true;
         Ok(())
     }
@@ -124,11 +156,11 @@ impl Carte for Banc {
         if !self.passe()? {
             return Ok(u32::MAX);
         }
-        let mut v = self.r[&o];
+        let mut v = self.r.get(&o).copied().unwrap_or(0);
         if o == STATUS && (self.r[&CTRL] & ARRET_MAITRE == 0 || self.maitre.0) {
             v |= MAITRE;
         }
-        if o == ICR || o == TPT {
+        if o == ICR || o == TPT || COMPTEURS.contains(&o) {
             self.r.insert(o, 0);
         }
         Ok(v)
@@ -161,6 +193,33 @@ impl Carte for Banc {
             IMS => { self.r.insert(IMS, self.r[&IMS] | v); self.irq(); }
             IMC => { self.r.insert(IMS, self.r[&IMS] & !v); }
             ICS => { self.r.insert(ICR, self.r[&ICR] | v); self.irq(); }
+            _ if self.ecoute.voulue && (MTA..MTA + 128).contains(&o) => {
+                assert!(self.r[&RCTL] & 2 == 0 && !self.envoi.bus, "filtre changé en écoute");
+                self.r.insert(o, v);
+            }
+            _ if self.ecoute.voulue && RECEPTION.contains(&o) => {
+                if o != RCTL {
+                    assert!(self.r[&RCTL] & 2 == 0 || o == RDT && v == 1, "anneau modifié en écoute");
+                    assert!(o == RDT && v == 1 || !self.envoi.bus, "bus ouvert");
+                }
+                if self.ecoute.colle != Some(o) || !self.ecoute.offerte {
+                    self.r.insert(o, v);
+                }
+                if o == RDT && v == 1 && self.r[&RCTL] & 2 != 0 {
+                    assert!(self.envoi.bus && self.r[&CTRL] & ARRET_MAITRE == 0 && self.r[&TCTL] & 2 == 0);
+                    assert_eq!((self.r[&RCTL], self.r[&RFCTL], self.r[&MRQC]), (RECOIT, 0, 0));
+                    assert!((0..32).all(|i| self.r.get(&(MTA + 4 * i)).copied().unwrap_or(0) == 0));
+                    self.ecoute.offerte = true;
+                    if self.envoi.interdit { self.envoi.note = !self.ecoute.sans_trame; }
+                    if !self.ecoute.sans_trame {
+                        self.ecoute.recues += 1;
+                        self.envoi.faite = !self.ecoute.tardive;
+                        self.r.insert(TPT, u32::from(self.ecoute.emet));
+                        self.r.insert(RDH, 1);
+                    }
+                    self.maitre.0 |= self.envoi.pendante;
+                }
+            }
             _ if self.envoi.voulu && EMISSION.contains(&o) => {
                 if o != TCTL {
                     assert!(self.r[&TCTL] & 2 == 0 || o == TDT && v == 1, "anneau modifié en marche");
@@ -490,5 +549,89 @@ fn acces_interdit() {
         b.coupe = Some((n, dure));
         assert!(!matches!(cycle(&mut b), Issue::Rendue { .. }), "accès {n}");
         assert!(!b.envoi.accorde && !b.envoi.bus, "accès {n}");
+    }
+}
+
+fn ecoutant() -> Banc {
+    let mut b = banc();
+    (b.sans_irq, b.veut_lien, b.ecoute.voulue) = (true, true, true);
+    b.r.insert(STATUS, 0x4000_0083);
+    b.r.insert(DEBUG, 0xf80c_0000);
+    b
+}
+fn rendue_telle_quelle(b: &Banc, avant: &BTreeMap<usize, u32>) -> bool {
+    avant.iter().all(|(o, v)| b.r[o] == *v || [MDIC, ICR].contains(o) || COMPTEURS.contains(o))
+}
+
+/// Une seule trame reçue, aucun envoi, puis tous les registres reviennent.
+#[test]
+fn une_seule_trame_recue() {
+    for filtre in [None, Some(0x8000_0001), Some(u32::MAX)] {
+        let mut b = ecoutant();
+        if let Some(v) = filtre {
+            (0..32).for_each(|i| { b.r.insert(MTA + 4 * i, v); });
+        }
+        let avant = b.r.clone();
+        assert_eq!(cycle(&mut b), Issue::Rendue { phy: 0x0154_00a4 });
+        assert_eq!((b.ecoute.recues, b.ecoute.lue, b.envoi.accorde, b.envoi.bus, b.ouvertures), (1, true, false, false, 0));
+        assert!(rendue_telle_quelle(&b, &avant));
+        // Compteurs du firmware soldés avant l'écoute.
+        assert_eq!(b.ecoute.comptes, Some([0; 4]));
+        assert_eq!(b.ecrits.iter().filter(|e| **e == (RDT, 1)).count(), 1);
+        assert!(b.ecrits.iter().all(|e| ![TCTL, TDT, IMS, ICS].contains(&e.0)));
+        // Filtre déjà vide : il n'est pas touché.
+        assert_eq!(b.ecrits.iter().any(|e| (MTA..MTA + 128).contains(&e.0)), filtre.is_some());
+    }
+    for (f, attendu) in [
+        ((|b| { b.r.insert(STATUS, 0x4000_0000); b.lus = [0x7949; 2] }) as fn(&mut Banc), Issue::Refusee(Faute::SansLien)),
+        (|b| { b.r.insert(RAH, 0x5544); }, Issue::Refusee(Faute::Reception)),
+        // Descripteurs du firmware encore en suspens.
+        (|b| { b.r.insert(RDT, 7); }, Issue::Refusee(Faute::Agitee)),
+        (|b| { b.r.insert(RCTL, 2); }, Issue::Refusee(Faute::Agitee)),
+        // Mauvaise trame : refusée, carte rendue intacte.
+        (|b| b.ecoute.mauvaise = true, Issue::Refusee(Faute::Reception)),
+        (|b| b.ecoute.tardive = true, Issue::Rendue { phy: 0x0154_00a4 }),
+        (|b| b.ecoute.emet = true, Issue::Refusee(Faute::Envoi)),
+        // Descripteur jamais consommé : la file n'est pas prouvée vide.
+        (|b| b.ecoute.sans_trame = true, Issue::Perdue(Faute::Reception, Faute::Reception)),
+        // Règle stricte : au moindre refus, carte fermée jusqu'à l'arrêt.
+        (|b| b.envoi.refus = true, Issue::Perdue(Faute::Memoire, Faute::Memoire)),
+        (|b| b.envoi.pendante = true, Issue::Perdue(Faute::Vidange, Faute::Vidange)),
+        (|b| b.ecoute.colle = Some(RCTL), Issue::Perdue(Faute::Agitee, Faute::Agitee)),
+        (|b| b.ecoute.colle = Some(RDBAL), Issue::Perdue(Faute::Reception, Faute::Reception)),
+    ] {
+        let mut b = ecoutant();
+        f(&mut b);
+        let avant = b.r.clone();
+        let i = cycle(&mut b);
+        if b.ecoute.colle == Some(RDBAL) { assert!(matches!(i, Issue::Perdue(_, Faute::Reception)), "{i:?}") } else { assert_eq!(i, attendu) }
+        assert!(!b.envoi.accorde && !b.envoi.bus && b.ecoute.recues <= 1);
+        if matches!(i, Issue::Refusee(_)) { assert!(rendue_telle_quelle(&b, &avant)); }
+    }
+    let (total, avant) = { let mut b = ecoutant(); let a = b.r.clone(); cycle(&mut b); (b.acces, a) };
+    for (n, dure) in (0..total).flat_map(|n| [(n, false), (n, true)]) {
+        let mut b = ecoutant();
+        b.coupe = Some((n, dure));
+        let i = cycle(&mut b);
+        assert!(!matches!(i, Issue::Rendue { .. }), "accès {n}");
+        assert!(!b.envoi.accorde && !b.envoi.bus && b.ecoute.recues <= 1, "accès {n}");
+        if matches!(i, Issue::Refusee(_)) { assert!(rendue_telle_quelle(&b, &avant), "accès {n}"); }
+    }
+}
+
+/// Écriture interdite : refusée ou non, la carte n'est jamais déclarée rendue.
+#[test]
+fn ecriture_interdite() {
+    for (refus, trame, issue) in [
+        (true, true, Issue::Perdue(Faute::Memoire, Faute::Memoire)),
+        (false, true, Issue::Perdue(Faute::Reception, Faute::Reception)),
+        (false, false, Issue::Perdue(Faute::Reception, Faute::Reception)),
+    ] {
+        let mut b = ecoutant();
+        (b.envoi.interdit, b.envoi.refus, b.ecoute.sans_trame) = (true, refus, !trame);
+        assert_eq!(cycle(&mut b), issue);
+        assert!(!b.envoi.accorde && !b.envoi.bus && b.r[&RCTL] == 0);
+        // L'anneau n'est pas réécrit : son adresse ne désigne plus rien.
+        assert_eq!(b.r[&RDBAH], 0x20);
     }
 }

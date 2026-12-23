@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! Prise et restitution de l'I219 sans aucune trame (lot L5).
+//! Prise et restitution de l'I219 : sans trame (lot L5), avec une trame émise
+//! (L7), ou avec une trame reçue (`trame_recue` juge son contenu).
 //!
 //! Écritures possibles, et aucune autre : SWFLAG, des lectures PHY par MDIC, le
 //! masque d'interruptions, une cause d'interruption logicielle et le seul bit
@@ -33,11 +34,38 @@ pub const TDT: usize = 0x3818;
 pub const TXDCTL: usize = 0x3828;
 /// Trames émises, remis à zéro par la lecture.
 pub const TPT: usize = 0x40d4;
+/// Réception : file 0, descripteurs anciens, filtres et compteurs.
+pub const RDBAL: usize = 0x2800;
+pub const RDBAH: usize = 0x2804;
+pub const RDLEN: usize = 0x2808;
+pub const RDH: usize = 0x2810;
+pub const RDT: usize = 0x2818;
+pub const RFCTL: usize = 0x5008;
+pub const MRQC: usize = 0x5818;
+/// Trente-deux mots du filtre de multidiffusion.
+pub const MTA: usize = 0x5200;
+/// Erreurs de somme, trames manquées faute de descripteur, trames vues, trames
+/// envoyées. Tous remis à zéro par la lecture.
+pub const COMPTEURS: [usize; 4] = [0x4000, 0x4010, 0x40d0, TPT];
 pub const RAL: usize = 0x5400;
 pub const RAH: usize = 0x5404;
 /// Registres d'émission modifiés, dans l'ordre de leur restitution.
 const EMISSION: [usize; 9] = [TCTL, TDBAL, TDBAH, TDLEN, TDH, TDT, TXDCTL, TIPG, DEBUG];
+/// Registres de réception modifiés, même disposition : commande en tête, puis
+/// tête et queue aux rangs 4 et 5.
+const RECEPTION: [usize; 9] = [RCTL, RDBAL, RDBAH, RDLEN, RDH, RDT, RFCTL, MRQC, DEBUG];
+/// Réception permise, somme de contrôle retirée. Ni diffusion, ni
+/// multidiffusion, ni écoute générale, ni trame longue ; tampon de 2048 octets.
+const RECOIT: u32 = 1 << 1 | 1 << 26;
 const SWFLAG: u32 = 1 << 5;
+
+/// Valeurs à remettre après usage d'une file.
+struct Reprise {
+    registres: &'static [usize; 9],
+    valeurs: [u32; 9],
+    /// Filtre du firmware, s'il a fallu l'effacer.
+    filtre: Option<[u32; 32]>,
+}
 /// CTRL : la carte n'émet plus aucune requête maître, messages compris.
 const ARRET_MAITRE: u32 = 1 << 2;
 /// STATUS : requêtes maîtres permises ou encore en cours.
@@ -74,6 +102,8 @@ pub enum Faute {
     Memoire,
     /// Trame non émise, ou plus d'une.
     Envoi,
+    /// Aucune trame reçue, ou pas celle qui est attendue.
+    Reception,
 }
 
 pub trait Carte {
@@ -117,6 +147,17 @@ pub trait Carte {
     fn refuse(&mut self) -> bool {
         false
     }
+    /// Vrai : une seule trame est attendue du câble, émission arrêtée.
+    fn veut_reception(&self) -> bool {
+        false
+    }
+    /// Pages déjà retirées. Vrai si la trame, tenue pour hostile, est celle
+    /// qui est attendue pour cette adresse.
+    fn recue(&mut self, _carte: [u8; 6]) -> bool {
+        false
+    }
+    /// Valeurs de `COMPTEURS` pendant l'écoute.
+    fn comptes(&mut self, _n: [u32; 4]) {}
     fn envoyee(&mut self, _trames: u32) {}
     /// Registre qui n'a pas gardé la valeur écrite.
     fn ecart(&mut self, _registre: usize, _voulu: u32, _lu: u32) {}
@@ -280,43 +321,128 @@ fn exige(o: usize) -> u32 {
     match o { TXDCTL => !(1 << 22), DEBUG => 1 << 12, _ => u32::MAX }
 }
 
-/// Une trame, un descripteur, aucune réception ni interruption. L'anneau est
-/// posé avant d'ouvrir le bus ; la seule écriture qui déclenche est TDT.
-fn envoyer(c: &mut impl Carte, avant: Repos, emission: &mut Option<[u32; 9]>) -> Result<(), Faute> {
-    let (bas, haut) = (mot(c, RAL)?, mot(c, RAH)?);
-    let b = bas.to_le_bytes();
+/// Écrit et relit ; un registre qui ne garde pas sa valeur est signalé.
+fn poser(c: &mut impl Carte, o: usize, v: u32, f: Faute) -> Result<(), Faute> {
+    c.ecrire(o, v)?;
+    let lu = mot(c, o)?;
+    if (lu ^ v) & exige(o) != 0 {
+        c.ecart(o, v, lu);
+        return Err(f);
+    }
+    Ok(())
+}
+
+/// Adresse matérielle chargée et valide, sinon rien.
+fn adresse(c: &mut impl Carte) -> Result<Option<[u8; 6]>, Faute> {
+    let (b, haut) = (mot(c, RAL)?.to_le_bytes(), mot(c, RAH)?);
     let h = haut.to_le_bytes();
-    let source = [b[0], b[1], b[2], b[3], h[0], h[1]];
-    if haut >> 31 == 0 || source[0] & 1 != 0 || source == [0; 6] {
-        return Err(Faute::Envoi);
+    let a = [b[0], b[1], b[2], b[3], h[0], h[1]];
+    Ok((haut >> 31 != 0 && a[0] & 1 == 0 && a != [0; 6]).then_some(a))
+}
+
+/// Registres de la file, arrêtée et vide. Des descripteurs laissés en suspens
+/// par le firmware bloqueraient la file ou viseraient son ancienne mémoire.
+fn relever(c: &mut impl Carte, registres: &[usize; 9]) -> Result<[u32; 9], Faute> {
+    let mut r = [0; 9];
+    for (v, o) in r.iter_mut().zip(registres) {
+        *v = mot(c, *o)?;
     }
-    let mut releve = [0; 9];
-    for (v, o) in releve.iter_mut().zip(EMISSION) {
-        *v = mot(c, o)?;
-    }
-    if releve[0] & 2 != 0 {
+    if r[0] & 2 != 0 {
         return Err(Faute::Agitee);
     }
-    // Un envoi laissé en suspens par le firmware bloquerait la file.
-    if releve[4] != releve[5] {
-        c.ecart(TDH, releve[5], releve[4]);
+    if r[4] != r[5] {
+        c.ecart(registres[4], r[5], r[4]);
         return Err(Faute::Agitee);
+    }
+    Ok(r)
+}
+
+/// Une trame au plus : un seul descripteur est offert, la carte n'a nulle part
+/// où écrire la suivante. Rien n'est lu avant le retrait des pages.
+fn recevoir(c: &mut impl Carte, avant: Repos, reprise: &mut Option<Reprise>) -> Result<(), Faute> {
+    let carte = adresse(c)?.ok_or(Faute::Reception)?;
+    let releve = relever(c, &RECEPTION)?;
+    let mut filtre = [0; 32];
+    for (i, v) in filtre.iter_mut().enumerate() {
+        // Un filtre plein vaut tous les bits : ce n'est pas une carte absente.
+        *v = c.lire(MTA + 4 * i)?;
     }
     tenue(c, avant)?;
     c.etape("protection memoire");
+    let anneau = c.accorder(carte)?;
+    let garni = filtre != [0; 32];
+    *reprise = Some(Reprise { registres: &RECEPTION, valeurs: releve, filtre: garni.then_some(filtre) });
+    if garni {
+        for i in 0..32 {
+            poser(c, MTA + 4 * i, 0, Faute::Reception)?;
+        }
+    }
+    for (o, v) in [
+        (RDBAL, anneau as u32), (RDBAH, (anneau >> 32) as u32), (RDLEN, 128), (RDH, 0), (RDT, 0),
+        // Descripteurs anciens, une seule file.
+        (RFCTL, releve[6] & !(1 << 15)), (MRQC, 0), (DEBUG, releve[8] | 1 << 12),
+    ] {
+        poser(c, o, v, Faute::Reception)?;
+    }
+    for o in COMPTEURS {
+        mot(c, o)?;
+    }
+    c.etape("attente d'une trame du Mac");
+    c.ouvrir_bus()?;
+    let ouvert = avant.ctrl & !ARRET_MAITRE;
+    c.ecrire(CTRL, ouvert)?;
+    if mot(c, CTRL)? != ouvert {
+        return Err(Faute::Agitee);
+    }
+    poser(c, RCTL, RECOIT, Faute::Reception)?;
+    poser(c, RDT, 1, Faute::Reception)?;
+    let mut vu = Ok(false);
+    for _ in 0..8 {
+        // Au moindre refus de VT-d, l'écoute cesse.
+        vu = c.attendre(|c| Ok(c.refuse() || c.traitee()));
+        if vu != Ok(false) {
+            break;
+        }
+    }
+    // Tout est arrêté et retiré avant de rapporter quoi que ce soit.
+    let arret = arreter(c, RCTL, releve[0]);
+    let vide = vidanger(c, avant);
+    let retrait = c.retirer();
+    let mut n = [0; 4];
+    for (v, o) in n.iter_mut().zip(COMPTEURS) {
+        *v = c.lire(o).unwrap_or(u32::MAX);
+    }
+    c.comptes(n);
+    let bonne = c.recue(carte);
+    vu?;
+    arret.and(vide).and(retrait)?;
+    // La carte devait se taire.
+    if n[3] != 0 {
+        return Err(Faute::Envoi);
+    }
+    // Le contenu et la tête de file font foi : la trame peut arriver juste
+    // après le dernier sondage.
+    if c.veut_refus() || !bonne || mot(c, RDH)? != 1 {
+        return Err(Faute::Reception);
+    }
+    tenue(c, avant)
+}
+
+/// Une trame, un descripteur, aucune réception ni interruption. L'anneau est
+/// posé avant d'ouvrir le bus ; la seule écriture qui déclenche est TDT.
+fn envoyer(c: &mut impl Carte, avant: Repos, reprise: &mut Option<Reprise>) -> Result<(), Faute> {
+    let source = adresse(c)?.ok_or(Faute::Envoi)?;
+    let releve = relever(c, &EMISSION)?;
+    tenue(c, avant)?;
+    c.etape("protection memoire");
     let anneau = c.accorder(source)?;
-    *emission = Some(releve);
+    *reprise = Some(Reprise { registres: &EMISSION, valeurs: releve, filtre: None });
     let espace = if releve[7] & 0x3ff == 0 { 0x0060_2008 } else { releve[7] };
     for (o, v) in [
         (TDBAL, anneau as u32), (TDBAH, (anneau >> 32) as u32), (TDLEN, 128), (TDH, 0), (TDT, 0),
         (TXDCTL, releve[6] & !0x017f_3f3f | 0x0141_001f), (TIPG, espace), (DEBUG, releve[8] | 1 << 12),
     ] {
-        c.ecrire(o, v)?;
-        let lu = mot(c, o)?;
-        if (lu ^ v) & exige(o) != 0 {
-            c.ecart(o, v, lu);
-            return Err(Faute::Envoi);
-        }
+        poser(c, o, v, Faute::Envoi)?;
     }
     // Compteur soldé : seules les trames de NovaOS comptent ensuite.
     mot(c, TPT)?;
@@ -345,7 +471,7 @@ fn envoyer(c: &mut impl Carte, avant: Repos, emission: &mut Option<[u32; 9]>) ->
         });
         c.envoyee(trames);
         // Tout est tenté avant de rapporter : une trame tardive doit se voir.
-        let arret = arreter_emission(c, releve[0]);
+        let arret = arreter(c, TCTL, releve[0]);
         let vide = vidanger(c, avant);
         let retrait = c.retirer();
         let tardives = mot(c, TPT);
@@ -361,7 +487,7 @@ fn envoyer(c: &mut impl Carte, avant: Repos, emission: &mut Option<[u32; 9]>) ->
     })?;
     // Noté avant tout arrêt possible : une trame partie doit se voir.
     c.envoyee(trames);
-    arreter_emission(c, releve[0])?;
+    arreter(c, TCTL, releve[0])?;
     vidanger(c, avant)?;
     c.retirer()?;
     let tardives = mot(c, TPT)?;
@@ -375,12 +501,12 @@ fn envoyer(c: &mut impl Carte, avant: Repos, emission: &mut Option<[u32; 9]>) ->
     tenue(c, avant)
 }
 
-fn arreter_emission(c: &mut impl Carte, tctl: u32) -> Result<(), Faute> {
-    c.ecrire(TCTL, tctl)?;
-    if mot(c, TCTL)? == tctl { Ok(()) } else { Err(Faute::Agitee) }
+fn arreter(c: &mut impl Carte, commande: usize, repos: u32) -> Result<(), Faute> {
+    c.ecrire(commande, repos)?;
+    if mot(c, commande)? == repos { Ok(()) } else { Err(Faute::Agitee) }
 }
 
-fn usage(c: &mut impl Carte, avant: Repos, emission: &mut Option<[u32; 9]>) -> Result<u32, Faute> {
+fn usage(c: &mut impl Carte, avant: Repos, reprise: &mut Option<Reprise>) -> Result<u32, Faute> {
     if !c.attendre(|c| Ok(mot(c, EXTCNF)? & SWFLAG != 0))? {
         return Err(Faute::Verrou);
     }
@@ -403,11 +529,11 @@ fn usage(c: &mut impl Carte, avant: Repos, emission: &mut Option<[u32; 9]>) -> R
             status, commande: r[0], etat: r[2], annonce: r[3], pair: r[4], annonce_giga: r[5], pair_giga: r[6],
         };
         c.lien(lien);
-        if c.veut_envoi() {
+        if c.veut_envoi() || c.veut_reception() {
             if !lien.etabli() || !lien.coherent() {
                 return Err(Faute::SansLien);
             }
-            envoyer(c, avant, emission)?;
+            if c.veut_reception() { recevoir(c, avant, reprise)? } else { envoyer(c, avant, reprise)? }
         }
     }
     if !c.interruption() {
@@ -446,9 +572,9 @@ fn usage(c: &mut impl Carte, avant: Repos, emission: &mut Option<[u32; 9]>) -> R
 
 /// Toutes les étapes sont tentées, même après une faute : la première est
 /// rapportée. Le masque et la fermeture PCI précèdent le verrou.
-fn rendre(c: &mut impl Carte, avant: Repos, emission: Option<[u32; 9]>) -> Result<(), Faute> {
+fn rendre(c: &mut impl Carte, avant: Repos, reprise: Option<Reprise>) -> Result<(), Faute> {
     let masque = c.ecrire(IMC, u32::MAX);
-    let arret = emission.map_or(Ok(()), |e| arreter_emission(c, e[0]));
+    let arret = reprise.as_ref().map_or(Ok(()), |e| arreter(c, e.registres[0], e.valeurs[0]));
     // Vidange avant la coupure PCI, si la prise a commencé.
     let vide = match mot(c, EXTCNF) {
         Ok(e) if e & SWFLAG != 0 => vidanger(c, avant),
@@ -457,20 +583,29 @@ fn rendre(c: &mut impl Carte, avant: Repos, emission: Option<[u32; 9]>) -> Resul
     let pci = c.fermer_irq();
     let memoire = c.retirer();
     // Bus et pages fermés : l'ancien anneau du firmware ne peut plus servir.
-    // Émission impossible à arrêter : l'anneau n'est pas touché.
-    let anneau = emission.filter(|_| arret.is_ok()).map_or(Ok(()), |e| {
-        // Envoi jamais achevé : la file interne n'est pas prouvée vide.
-        if c.veut_refus() || mot(c, TDH)? != mot(c, TDT)? {
-            return Err(Faute::Envoi);
+    // File impossible à arrêter : l'anneau n'est pas touché.
+    let anneau = reprise.filter(|_| arret.is_ok()).map_or(Ok(()), |e| {
+        let faute = if c.veut_reception() { Faute::Reception } else { Faute::Envoi };
+        // Descripteur jamais achevé : la file interne n'est pas prouvée vide.
+        if c.veut_refus() || mot(c, e.registres[4])? != mot(c, e.registres[5])? {
+            return Err(faute);
         }
-        for (o, v) in EMISSION.into_iter().zip(e) {
+        for (i, v) in e.filtre.iter().flatten().enumerate() {
+            c.ecrire(MTA + 4 * i, *v)?;
+            let lu = c.lire(MTA + 4 * i)?;
+            if lu != *v {
+                c.ecart(MTA + 4 * i, *v, lu);
+                return Err(faute);
+            }
+        }
+        for (&o, v) in e.registres.iter().zip(e.valeurs) {
             c.ecrire(o, v)?;
         }
-        for (o, v) in EMISSION.into_iter().zip(e) {
+        for (&o, v) in e.registres.iter().zip(e.valeurs) {
             let lu = mot(c, o)?;
             if (lu ^ v) & exige(o) != 0 {
                 c.ecart(o, v, lu);
-                return Err(Faute::Envoi);
+                return Err(faute);
             }
         }
         Ok(())
@@ -514,7 +649,8 @@ pub fn cycle(c: &mut impl Carte) -> Issue {
         c.etape("attente du lien");
         // Plus long avant un envoi. L'appelant a réarmé le délai de garde du
         // démarrage : 2^35 cycles, chaque attente en prend 2·10^9 au plus.
-        for _ in 0..if c.veut_envoi() { 8 } else { 3 } {
+        let long = c.veut_envoi() || c.veut_reception();
+        for _ in 0..if long { 8 } else { 3 } {
             match c.attendre(|c| Ok(mot(c, STATUS)? & 2 != 0)) {
                 Ok(true) => break,
                 Ok(false) => {}
@@ -522,7 +658,7 @@ pub fn cycle(c: &mut impl Carte) -> Issue {
             }
         }
         // Lien stable plusieurs secondes : l'appareil d'en face est prêt.
-        for _ in 0..if c.veut_envoi() { 4 } else { 0 } {
+        for _ in 0..if long { 4 } else { 0 } {
             match c.attendre(|c| Ok(mot(c, STATUS)? & 2 == 0)) {
                 Ok(false) => {}
                 Ok(true) => return Issue::Refusee(Faute::SansLien),
@@ -531,10 +667,10 @@ pub fn cycle(c: &mut impl Carte) -> Issue {
         }
     }
     c.etape("verrou");
-    let mut emission = None;
-    let r = c.ecrire(EXTCNF, avant.ext | SWFLAG).and_then(|()| usage(c, avant, &mut emission));
+    let mut reprise = None;
+    let r = c.ecrire(EXTCNF, avant.ext | SWFLAG).and_then(|()| usage(c, avant, &mut reprise));
     c.etape("restitution");
-    match (r, rendre(c, avant, emission)) {
+    match (r, rendre(c, avant, reprise)) {
         (Ok(phy), Ok(())) => Issue::Rendue { phy },
         (Err(f), Ok(())) => Issue::Refusee(f),
         (Ok(_), Err(r)) => Issue::Perdue(r, r),

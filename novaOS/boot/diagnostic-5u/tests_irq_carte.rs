@@ -268,7 +268,7 @@ fn refus_lu_sans_confusion() {
     b.regs[3].insert(CAP, 0x40u64 << 24 | 1 << 40);
     b.regs[3].insert(FECTL, 1 << 31);
     b.regs[3].insert(FSTS, 0);
-    assert_eq!(lire_refus(&mut b, 3, CARTE, voulue), (None, 0));
+    assert_eq!(lire_refus(&mut b, 3, CARTE, (voulue, true)), (None, 0));
     assert!(journal_vierge(&mut b, 3));
     // Interruption de faute permise, débordement, puis refus d'un voisin.
     b.regs[3].insert(FECTL, 0);
@@ -279,23 +279,23 @@ fn refus_lu_sans_confusion() {
     b.regs[3].insert(FSTS, 0);
     pose(&mut b, 0, 0x5000_1000, 1 << 63 | 5 << 32 | 0xe8);
     assert!(!journal_vierge(&mut b, 3));
-    assert_eq!(lire_refus(&mut b, 3, CARTE, voulue), (None, 0));
+    assert_eq!(lire_refus(&mut b, 3, CARTE, (voulue, true)), (None, 0));
     let c = u64::from(CARTE);
     pose(&mut b, 1, voulue, 3 << 62 | 6 << 32 | c);
     let attendu = Refuse { adresse: voulue, lecture: true, cause: 6 };
-    assert_eq!(lire_refus(&mut b, 3, CARTE, voulue), (Some(attendu), 1));
+    assert_eq!(lire_refus(&mut b, 3, CARTE, (voulue, true)), (Some(attendu), 1));
     // Un autre refus de la même carte, noté avant : compté, sans cacher l'attendu.
     pose(&mut b, 0, 0, 1 << 63 | 5 << 32 | c);
-    assert_eq!(lire_refus(&mut b, 3, CARTE, voulue), (Some(attendu), 2));
+    assert_eq!(lire_refus(&mut b, 3, CARTE, (voulue, true)), (Some(attendu), 2));
     // Une écriture à la même adresse n'est pas la lecture attendue.
     pose(&mut b, 1, voulue, 1 << 63 | 5 << 32 | c);
-    assert_eq!(lire_refus(&mut b, 3, CARTE, voulue), (Some(Refuse { adresse: 0, lecture: false, cause: 5 }), 2));
+    assert_eq!(lire_refus(&mut b, 3, CARTE, (voulue, true)), (Some(Refuse { adresse: 0, lecture: false, cause: 5 }), 2));
     // Enregistrements libérés : leur contenu ancien ne compte pas.
     pose(&mut b, 0, voulue, 1 << 62 | 6 << 32 | c);
     pose(&mut b, 1, voulue, 1 << 62 | 6 << 32 | c);
-    assert_eq!(lire_refus(&mut b, 3, CARTE, voulue), (None, 0));
+    assert_eq!(lire_refus(&mut b, 3, CARTE, (voulue, true)), (None, 0));
     assert!(journal_vierge(&mut b, 3));
     b.regs[3].insert(CAP, 0x100u64 << 24);
-    assert_eq!(lire_refus(&mut b, 3, CARTE, voulue), (None, 0));
+    assert_eq!(lire_refus(&mut b, 3, CARTE, (voulue, true)), (None, 0));
     assert!(!journal_vierge(&mut b, 3));
 }

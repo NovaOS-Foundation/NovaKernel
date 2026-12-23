@@ -424,25 +424,37 @@ pub(crate) struct Acces {
     /// Adresse de l'anneau vue par la carte.
     pub anneau: u64,
     /// Adresse de la trame dans le descripteur, accordée ou non.
-    pub lecture: u64,
+    pub tampon: u64,
 }
 #[cfg(feature = "trame-i219")]
 impl Acces {
     /// Refus notés par l'unité depuis l'accord. Lecture seule.
-    #[cfg(feature = "refus-i219")]
+    #[cfg(any(feature = "refus-i219", feature = "reception-i219"))]
     pub fn refus(&self) -> (Option<irq_carte::Refuse>, usize) {
-        INSTALLEES.avec(|v| irq_carte::lire_refus(&mut Unites(core::slice::from_ref(&v[self.unite].regs)), 0, self.rid, self.lecture))
+        INSTALLEES.avec(|v| irq_carte::lire_refus(&mut Unites(core::slice::from_ref(&v[self.unite].regs)), 0, self.rid, (self.tampon, cfg!(not(feature = "reception-i219")))))
+    }
+    /// L'unité a refusé plus d'accès qu'elle n'a pu en noter.
+    #[cfg(feature = "ecriture-i219")]
+    pub fn debordee(&self) -> bool {
+        INSTALLEES.avec(|v| irq_carte::debordee(&mut Unites(core::slice::from_ref(&v[self.unite].regs)), 0))
     }
     /// La carte a écrit « traité » dans le descripteur.
     pub fn traitee(&self) -> bool {
+        // La carte peut écrire sans prévenir les caches.
+        // Sûreté : ligne d'un cadre privé, projeté pour toujours.
+        unsafe {
+            core::arch::x86_64::_mm_clflush(self.pages.0[0].mem.base() as *const u8);
+            core::arch::x86_64::_mm_mfence();
+        }
         self.pages.0[0].mem.r64(8) >> 32 & 1 != 0
     }
 }
 
-/// Descripteur et trame écrits, puis accordés à `rid` : l'anneau en écriture,
-/// la trame en lecture. Rien d'autre n'est accessible à la carte.
+/// Descripteur et tampon écrits, puis accordés à `rid` : l'anneau en lecture
+/// et écriture ; la trame à émettre en lecture seule, le tampon de réception
+/// (`trame` absente) en écriture seule. Rien d'autre n'est accessible.
 #[cfg(feature = "trame-i219")]
-pub(crate) fn accorder(rid: u16, trame: &[u8; 60], occupes: &[Plage]) -> Result<Acces, Refus> {
+pub(crate) fn accorder(rid: u16, trame: Option<&[u8; 60]>, occupes: &[Plage]) -> Result<Acces, Refus> {
     let table = dmar()?;
     let unite = table.unite(rid).ok_or(Refus::Table)?;
     let mut pages = Tables(Vec::new());
@@ -467,22 +479,27 @@ pub(crate) fn accorder(rid: u16, trame: &[u8; 60], occupes: &[Plage]) -> Result<
         let cap = r.lire64(0, regles::CAP);
         let base = regles::adresse_vide(cap, occupes).ok_or(Refus::Reservation)?;
         // Pages séparées par des adresses absentes : un débordement est refusé.
-        let (anneau, lecture) = (base + 0x5000, base + 0x7000);
+        let (anneau, tampon) = (base + 0x5000, base + 0x7000);
         // Essai du refus : l'anneau seul est accordé. L'adresse de la trame
         // reste dans l'étendue vide, sans aucune page derrière elle.
         let accords = if cfg!(feature = "refus-i219") { 1 } else { 2 };
-        for (n, m) in trame.chunks(8).enumerate() {
-            let mut o = [0; 8];
-            o[..m.len()].copy_from_slice(m);
-            pages.ecrire(t, n, u64::from_le_bytes(o));
+        pages.ecrire(a, 0, tampon);
+        if let Some(trame) = trame {
+            for (n, m) in trame.chunks(8).enumerate() {
+                let mut o = [0; 8];
+                o[..m.len()].copy_from_slice(m);
+                pages.ecrire(t, n, u64::from_le_bytes(o));
+            }
+            // Fin de trame, somme ajoutée par la carte, état demandé.
+            pages.ecrire(a, 1, 0x0b00_0000 | trame.len() as u64);
+        } else {
+            // Motif connu : tout octet écrit par la carte se verra.
+            (0..512).for_each(|n| pages.ecrire(t, n, 0xa5a5_a5a5_a5a5_a5a5));
         }
-        // Fin de trame, somme ajoutée par la carte, état demandé.
-        pages.ecrire(a, 0, lecture);
-        pages.ecrire(a, 1, 0x0b00_0000 | trame.len() as u64);
         pages.vider();
         let voulu = [
-            regles::Accord { adresse: anneau, page: a, ecriture: true },
-            regles::Accord { adresse: lecture, page: t, ecriture: false },
+            regles::Accord { adresse: anneau, page: a, droits: regles::LECTURE | regles::ECRITURE },
+            regles::Accord { adresse: tampon, page: t, droits: if trame.is_some() { regles::LECTURE } else { regles::ECRITURE } },
         ];
         let contexte = TABLES_DMA.avec(|d| {
             let c = regles::accorder(d, i.racine, cap, rid, &voulu[..accords], occupes);
@@ -499,15 +516,38 @@ pub(crate) fn accorder(rid: u16, trame: &[u8; 60], occupes: &[Plage]) -> Result<
             });
             return Err(e);
         }
-        log(format_args!("I219 pages accordees {accords} anneau {anneau:x} trame {lecture:x}"));
-        Ok(Acces { unite, rid, contexte, pages, anneau, lecture })
+        log(format_args!("I219 pages accordees {accords} anneau {anneau:x} trame {tampon:x}"));
+        Ok(Acces { unite, rid, contexte, pages, anneau, tampon })
     })
 }
 
-/// Bus de la carte déjà fermé. Retire les pages, attend la fin des accès en
-/// cours, puis vérifie qu'aucun accès n'a été refusé.
+/// Pages reprises à la carte. Seul moyen de lire ce qu'elle a écrit.
 #[cfg(feature = "trame-i219")]
-pub(crate) fn retirer(a: Acces) -> Result<(), Refus> {
+pub(crate) struct Reprises(#[cfg_attr(not(feature = "reception-i219"), allow(dead_code))] Tables);
+#[cfg(feature = "reception-i219")]
+impl Reprises {
+    /// Copie unique de l'état du descripteur et du tampon, caches vidés.
+    pub fn copier(self) -> (u64, alloc::boxed::Box<[u8; 4096]>) {
+        self.0.vider();
+        let mut o = alloc::boxed::Box::new([0; 4096]);
+        for (n, m) in o.chunks_exact_mut(8).enumerate() {
+            m.copy_from_slice(&self.0.0[1].mem.r64(n * 8).to_le_bytes());
+        }
+        (self.0.0[0].mem.r64(8), o)
+    }
+}
+
+/// Bus de la carte déjà fermé. Retire les pages, attend la fin des accès en
+/// cours, puis vérifie qu'aucun accès n'a été refusé. Les pages ne sont
+/// remises que si le retrait est prouvé.
+#[cfg(feature = "trame-i219")]
+pub(crate) fn retirer(a: Acces) -> (Result<(), Refus>, Option<Reprises>) {
+    let r = fermer(&a);
+    let prouve = matches!(r, Ok(()) | Err(Refus::Acces));
+    (r, prouve.then_some(Reprises(a.pages)))
+}
+#[cfg(feature = "trame-i219")]
+fn fermer(a: &Acces) -> Result<(), Refus> {
     INSTALLEES.avec(|v| {
         TABLES_DMA.avec(|d| {
             regles::retirer(d, a.contexte, a.rid);

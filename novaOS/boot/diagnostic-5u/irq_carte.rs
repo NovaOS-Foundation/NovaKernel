@@ -89,20 +89,25 @@ pub struct Refuse {
     pub cause: u8,
 }
 
-/// Refus noté pour `rid`, celui de `voulue` de préférence, et nombre de refus
+/// Refus noté pour `rid`, celui de `voulue` (adresse, lecture) de préférence, et nombre de refus
 /// notés pour cette carte. Lectures seulement, rien n'est acquitté.
-pub fn lire_refus(r: &mut impl Registres, u: usize, rid: u16, voulue: u64) -> (Option<Refuse>, usize) {
+pub fn lire_refus(r: &mut impl Registres, u: usize, rid: u16, voulue: (u64, bool)) -> (Option<Refuse>, usize) {
     let (mut choisi, mut total) = (None, 0);
     for (o, haut) in notes(r, u) {
         if haut >> 63 != 0 && haut as u16 == rid {
             total += 1;
             let x = Refuse { adresse: r.lire64(u, o) & !4095, lecture: haut >> 62 & 1 != 0, cause: (haut >> 32) as u8 };
-            if choisi.is_none() || x.lecture && x.adresse == voulue {
+            if choisi.is_none() || (x.adresse, x.lecture) == voulue {
                 choisi = Some(x);
             }
         }
     }
     (choisi, total)
+}
+
+/// Vrai si un refus de plus n'a pas pu être noté, faute de place.
+pub fn debordee(r: &mut impl Registres, u: usize) -> bool {
+    r.lire32(u, FSTS) & 1 != 0
 }
 
 /// Aucun refus en attente, d'aucune carte, et interruption de faute masquée :

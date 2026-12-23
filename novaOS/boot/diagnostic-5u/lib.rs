@@ -19,6 +19,7 @@ mod garde;
 pub mod garde_pmr;
 pub mod irq_carte;
 pub mod prise_i219;
+pub mod trame_recue;
 pub mod titre_carte;
 pub mod reprise_native;
 pub mod remise_plateforme;
