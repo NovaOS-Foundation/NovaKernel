@@ -19,6 +19,8 @@ admission-i219 = ["garde-dma-pmr"]
 releve-i219 = ["admission-i219"]
 # Même écran, mais la carte est prise puis rendue, sans interruption ni DMA (L6a).
 prise-i219 = ["releve-i219"]
+# La même prise avec une seule interruption par message, sans mémoire accordée (L6b).
+interruption-i219 = ["prise-i219"]
 retrait-efi-ram = []
 garde-efi-vtd = ["retrait-efi-ram"]
 suite-pcie = ["voisin-pcie"]

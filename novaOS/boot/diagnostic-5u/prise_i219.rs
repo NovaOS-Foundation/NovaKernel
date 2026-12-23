@@ -197,6 +197,7 @@ fn usage(c: &mut impl Carte, avant: Repos) -> Result<u32, Faute> {
         tenue(c, avant)?;
         return Ok(id);
     }
+    c.etape("interruption");
     // Le message d'interruption est une requête maître. Réception et émission
     // sont arrêtées et la garde n'accorde aucune mémoire : lui seul peut sortir.
     c.ouvrir_irq()?;

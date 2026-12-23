@@ -4,7 +4,8 @@
 //! Exécuté une fois sur le BSP, avant les autres processeurs et le premier
 //! processus, sous la garde DMA en refus par défaut. Seule la fonction 00:1f.6
 //! est écrite en configuration. Avec `releve-i219` seul, elle-même est seulement
-//! lue ; `prise-i219` la prend sans interruption ni DMA. Aucune autre fonction, SSD compris, n'est
+//! lue ; `prise-i219` la prend sans interruption ni DMA, `interruption-i219` avec un
+//! seul message. Aucune autre fonction, SSD compris, n'est
 //! modifiée. Aucune trame.
 use super::{block::io::{Region, wait}, garde_dma, pci_ports};
 use crate::{boot, boot_id, hal::log, memory};
@@ -28,8 +29,8 @@ static GUICHET: garde_dma::Reserve<Guichet> = garde_dma::Reserve::new(Guichet::n
 /// Seul choix du profil : lire la carte, ou la prendre.
 const USAGE: Usage = if cfg!(all(feature = "releve-i219", not(feature = "prise-i219"))) { Usage::Lecture } else { Usage::Prise };
 
-/// L6a : ni MSI, ni route, ni bus mastering.
-const AVEC_IRQ: bool = !cfg!(feature = "prise-i219");
+/// L6a : ni MSI, ni route, ni bus mastering. L6b : un seul message.
+const AVEC_IRQ: bool = cfg!(any(not(feature = "prise-i219"), feature = "interruption-i219"));
 
 #[derive(Debug)]
 #[allow(dead_code)] // Champs lus par le journal.
@@ -502,6 +503,9 @@ pub(crate) fn demarrer() {
             Ok(Issue::Perdue(f, g)) => alloc::format!("I219 PERDUE, fermee jusqu'au redemarrage : {f:?} puis {g:?}"),
             Err(a) => alloc::format!("I219 non prise : {a:x?}"),
         });
+        if AVEC_IRQ {
+            noter(alloc::format!("Interruptions recues {} (1 attendue)", RECUES.load(Ordering::Acquire)));
+        }
         noter(alloc::format!("Commande PCI finale {:04x} | bus mastering {} | voisins inchanges {intacts} | fenetre fermee {fermee}",
             cfg16(4), if cfg16(4) & 4 == 0 { "coupe" } else { "ACTIF" }));
     }
