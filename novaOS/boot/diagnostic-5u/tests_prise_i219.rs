@@ -43,6 +43,8 @@ struct Envois {
     note: bool,
     /// Trame partie seulement après l'arrêt demandé.
     tardive: bool,
+    /// La lecture refusée reste en attente côté carte.
+    pendante: bool,
 }
 fn banc() -> Banc {
     Banc {
@@ -167,6 +169,9 @@ impl Carte for Banc {
                 if self.envoi.colle != Some(o) || !self.envoi.faite {
                     self.r.insert(o, v);
                 }
+                if o == TDT && v == 1 && self.envoi.pendante {
+                    self.maitre.0 = true;
+                }
                 if o == TDT && v == 1 && self.r[&TCTL] & 2 != 0 && !self.envoi.muette {
                     assert!(self.envoi.bus && self.r[&CTRL] & ARRET_MAITRE == 0 && self.r[&RCTL] & 2 == 0);
                     assert_ne!(self.r[&DEBUG] & 0x1000, 0);
@@ -267,7 +272,7 @@ fn prise_sans_interruption() {
     for (f, attendu) in [
         ((|b| b.mdic = 0) as fn(&mut Banc), Issue::Refusee(Faute::Phy)),
         (|b| b.phy = [0x154, 0x1234], Issue::Refusee(Faute::Phy)),
-        (|b| b.maitre.0 = true, Issue::Perdue(Faute::Agitee, Faute::Agitee)),
+        (|b| b.maitre.0 = true, Issue::Perdue(Faute::Vidange, Faute::Vidange)),
         (|b| b.collant = true, Issue::Perdue(Faute::Verrou, Faute::Verrou)),
     ] {
         let mut b = neuf();
@@ -348,7 +353,7 @@ fn defauts_pendant_l_usage_restituent() {
     assert_eq!(essai(|b| b.multiplicateur = 0), (Issue::Refusee(Faute::Interruption), 0x1234_0000, 1));
     assert_eq!(essai(|b| b.multiplicateur = 2), (Issue::Refusee(Faute::Interruption), 0x1234_0000, 1));
     // Requêtes maîtres jamais finies, puis arrêt impossible à lever.
-    assert_eq!(essai(|b| b.maitre.0 = true), (Issue::Perdue(Faute::Agitee, Faute::Agitee), 0x1234_0000, 0));
+    assert_eq!(essai(|b| b.maitre.0 = true), (Issue::Perdue(Faute::Vidange, Faute::Vidange), 0x1234_0000, 0));
     assert!(matches!(essai(|b| b.maitre.1 = true), (Issue::Perdue(..), _, 1)));
     // Verrou impossible à rendre : la carte est perdue, pas déclarée libre.
     assert_eq!(essai(|b| b.collant = true).0, Issue::Perdue(Faute::Verrou, Faute::Verrou));
@@ -416,7 +421,7 @@ fn une_seule_trame() {
         (|b| b.envoi.refus = true, Issue::Perdue(Faute::Memoire, Faute::Memoire), 1),
         (|b| b.envoi.colle = Some(TCTL), Issue::Perdue(Faute::Agitee, Faute::Agitee), 1),
         (|b| b.envoi.colle = Some(TDBAL), Issue::Perdue(Faute::Envoi, Faute::Envoi), 1),
-        (|b| b.maitre.0 = true, Issue::Perdue(Faute::Agitee, Faute::Agitee), 0),
+        (|b| b.maitre.0 = true, Issue::Perdue(Faute::Vidange, Faute::Vidange), 0),
     ] {
         let mut b = neuf();
         f(&mut b);
@@ -465,6 +470,12 @@ fn acces_interdit() {
         // L'anneau n'est pas réécrit : son adresse ne désigne plus rien.
         assert_eq!(b.r[&TDBAH], 0x20);
     }
+    // Vraie carte : la requête refusée n'est jamais soldée. Bus et pages sont
+    // fermés quand même, et la faute porte son propre nom.
+    let mut b = neuf(true, true);
+    b.envoi.pendante = true;
+    assert_eq!(cycle(&mut b), Issue::Perdue(Faute::Vidange, Faute::Vidange));
+    assert_eq!((b.envoi.vues, b.envoi.accorde, b.envoi.bus, b.r[&TCTL] & 2), (Some(0), false, false, 0));
     // Partie après la dernière lecture du compteur : elle est quand même vue,
     // même si l'arrêt de l'émission échoue.
     for (muette, colle, vues) in [(true, None, 1), (false, Some(TCTL), 2)] {

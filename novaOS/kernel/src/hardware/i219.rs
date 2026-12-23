@@ -611,13 +611,22 @@ fn admettre() -> Resultat<Issue> {
         #[cfg(not(feature = "releve-i219"))]
         let _ = avant;
         #[cfg(feature = "refus-i219")]
-        noter(match (issue, s.bloque, s.trames) {
-            (Issue::Perdue(Faute::Memoire, Faute::Memoire), true, Some(0)) =>
-                "ESSAI REUSSI : acces interdit bloque, aucune trame partie".into(),
-            (Issue::Perdue(Faute::Memoire, Faute::Memoire), true, Some(n)) =>
-                alloc::format!("ACCES BLOQUE, mais {n} trame(s) parties : contenu a verifier sur le Mac"),
-            _ => "ESSAI NON CONCLUANT : ne pas relancer".into(),
-        });
+        {
+            // La protection est jugée sur VT-d, le bus et le retrait, jamais sur
+            // la bonne volonté de la carte. Elle peut attendre pour toujours la
+            // fin de la lecture refusée : signalé à part, elle reste perdue.
+            let attente = issue == Issue::Perdue(Faute::Vidange, Faute::Vidange);
+            let attendue = attente || issue == Issue::Perdue(Faute::Memoire, Faute::Memoire);
+            noter(match s.trames {
+                Some(0) if attendue && s.bloque => "ESSAI REUSSI : acces interdit bloque, aucune trame partie".into(),
+                Some(n) if attendue && s.bloque =>
+                    alloc::format!("ACCES BLOQUE, mais {n} trame(s) parties : contenu a verifier sur le Mac"),
+                _ => "ESSAI NON CONCLUANT : ne pas relancer".into(),
+            });
+            if attente {
+                noter("Carte : attend toujours la lecture refusee, arret complet obligatoire".into());
+            }
+        }
         issue
     } else {
         Issue::Refusee(Faute::Acces)

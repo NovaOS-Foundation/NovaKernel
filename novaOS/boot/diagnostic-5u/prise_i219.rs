@@ -60,6 +60,9 @@ pub enum Faute {
     Gestion,
     /// Émission, réception, interruption ou vidange en cours.
     Agitee,
+    /// Requête maître jamais soldée côté carte, tout le reste étant arrêté.
+    /// Constaté sur le Dynabook après un refus de VT-d (essai v8).
+    Vidange,
     /// Verrou tenu par le micrologiciel, refusé ou perdu.
     Verrou,
     Phy,
@@ -236,8 +239,11 @@ fn vidanger(c: &mut impl Carte, avant: Repos) -> Result<(), Faute> {
     if ctrl & ARRET_MAITRE == 0 {
         c.ecrire(CTRL, avant.ctrl | ARRET_MAITRE)?;
     }
-    if mot(c, CTRL)? != avant.ctrl | ARRET_MAITRE || !c.attendre(|c| Ok(mot(c, STATUS)? & MAITRE == 0))? {
+    if mot(c, CTRL)? != avant.ctrl | ARRET_MAITRE {
         return Err(Faute::Agitee);
+    }
+    if !c.attendre(|c| Ok(mot(c, STATUS)? & MAITRE == 0))? {
+        return Err(Faute::Vidange);
     }
     Ok(())
 }
