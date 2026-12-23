@@ -214,6 +214,7 @@ impl Scsi<'_> {
         if c != CC_SUCCES || &csw[..4] != b"USBS" || csw[4..8] != self.tag.to_le_bytes() {
             return Err("CSW invalide");
         }
+        crate::live_smp::avance_usb();
         Ok(csw[12])
     }
 
@@ -407,6 +408,7 @@ pub(crate) fn exporter(
     tsc_hz: u64,
     mut statut: impl FnMut(&str),
 ) -> Resultat<Depot> {
+    crate::live_smp::avance_usb();
     // 0. Garde-fous sur l'origine décrite par le chargeur.
     if o.segment != 0 {
         return Err("segment PCI non nul hors profil");

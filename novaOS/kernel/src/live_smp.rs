@@ -89,6 +89,12 @@ pub(crate) fn page_optique_rendue() {
     debug_assert_eq!(NOVA6B_PROGRES[0].load(Ordering::Acquire), Stage::Optical as u64);
     DERNIER_TSC.store(hal::timer::counter(), Ordering::Release);
 }
+/// Une commande de la clé USB vient d'aboutir. Le délai global surveille ainsi un
+/// blocage, pas la durée d'une clé lente : chaque attente du pilote est bornée.
+#[cfg(feature = "novalogs-usb-ecriture")]
+pub(crate) fn avance_usb() {
+    DERNIER_TSC.store(hal::timer::counter(), Ordering::Release);
+}
 pub(crate) fn timeout() -> ! {
     draw();
     live_video::refus(5);
