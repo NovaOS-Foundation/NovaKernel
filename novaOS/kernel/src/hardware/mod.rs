@@ -65,6 +65,10 @@ pub(crate) fn voisin_parque() -> bool {
 pub(crate) fn input_pci_read(rid: u16, offset: usize) -> u32 {
     pci_ports::port(rid, offset, 4, None)
 }
+#[cfg(all(target_arch = "x86_64", feature = "novalogs-usb-ecriture"))]
+pub(crate) fn journal_pci(rid: u16, offset: usize, octets: usize, valeur: Option<u32>) -> u32 {
+    pci_ports::port(rid, offset, octets, valeur)
+}
 #[cfg(target_arch = "aarch64")]
 mod virt_dtb;
 

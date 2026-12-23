@@ -42,6 +42,8 @@ mod admission_a8 {
 #[allow(dead_code)]
 #[path = "../../tests/vtd_natif/projection_fermee.rs"]
 mod projection_fermee;
+#[cfg(all(target_arch = "x86_64", feature = "novalogs-usb-ecriture"))]
+mod journal_usb;
 mod console;
 pub mod hal;
 mod hardware;
