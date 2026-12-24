@@ -18,6 +18,7 @@ mod groupes;
 mod garde;
 pub mod domaine;
 pub mod garde_pmr;
+pub mod ioapic;
 pub mod irq_carte;
 pub mod prise_i219;
 pub mod trame_recue;

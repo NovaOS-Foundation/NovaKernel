@@ -13,6 +13,7 @@ use crate::sched::sync::Mutex;
 use novaos_vtd_multi::domaine::{Domaine, PREMIER_NUMERO};
 use regles::{Table, adresse_vide, fin_naturelle};
 
+pub(crate) mod broches;
 #[cfg(pose_ecran)]
 pub(crate) mod refus;
 
@@ -307,6 +308,7 @@ pub(crate) fn demarrer() {
     // garde son balayage, que sa seule plage réservée bornera juste après.
     etape(false, format_args!("Coupure des cartes, ecrans gardes {}", p.ecrans.len()));
     super::super::dma_ferme::fermer(&p.ecrans, true);
+    broches::fermer(&p.ram, &p.table);
     etape(false, format_args!("Relecture des unites VT-d"));
     let continu = continuite(&p.regs);
     let unites = p.regs.len();

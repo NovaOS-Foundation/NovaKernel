@@ -1343,6 +1343,9 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
         afficher(&mut console, "--- Essai : protection DMA permanente ---");
         let (_, ligne) = crate::hardware::garde_dma::permanente::constat();
         afficher(&mut console, &ligne);
+        for l in crate::hardware::garde_dma::permanente::broches::lignes() {
+            afficher(&mut console, &l);
+        }
         for l in crate::hardware::garde_dma::permanente::refus::lignes(|rid| nommer(capture.as_ref().ok(), rid)) {
             afficher(&mut console, &l);
         }
