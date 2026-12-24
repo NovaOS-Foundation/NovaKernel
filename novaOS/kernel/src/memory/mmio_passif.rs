@@ -654,7 +654,13 @@ impl Observation<'_> {
         // a déjà divergé pendant cette observation.
         if let Some(e)=self.traces.refus_pci.get() {return Err(e)}
         let _temps=self.traces.temps.pci.debut();
-        let r=self.parcourir(h);
+        // Un relevé arrêté au bus 0 n'est jamais présenté comme complet.
+        let r=self.parcourir(h).and_then(|b| {
+            if cfg!(garde_permanente) && b.fonctions!=self.fonctions.len() {
+                return Err("inventaire limite au bus 00");
+            }
+            Ok(b)
+        });
         if let Err(e)=r {self.traces.refus_pci.set(Some(e));}
         r
     }

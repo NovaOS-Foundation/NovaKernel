@@ -406,7 +406,8 @@ pub fn lire_dmar(t: &[u8]) -> Result<Table, Refus> {
 }
 
 /// Même lecture, mais une table qui énumère ses fonctions sans unité par
-/// défaut est admise. Réservé aux essais : le noyau exige l'unité par défaut.
+/// défaut est admise. L'appelant doit alors refuser toute fonction présente
+/// qu'aucune unité ne traduit.
 pub fn lire_dmar_enumeree(t: &[u8]) -> Result<Table, Refus> {
     if t.get(..4) != Some(b"DMAR")
         || t.get(4..8).is_none_or(|n| u32::from_le_bytes(n.try_into().unwrap()) as usize != t.len())

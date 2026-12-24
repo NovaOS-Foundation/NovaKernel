@@ -109,8 +109,10 @@ struct Prete {
 ///
 /// Seul le bus 0 est lu : juste après la sortie du firmware, lire derrière un
 /// port Thunderbolt fige un vrai PC. Les fenêtres d'un pont contiennent toutes
-/// les adresses de son aval. L'unité « toutes les autres fonctions », exigée à
-/// la lecture de la table, traduit les cartes que l'on ne voit pas ici.
+/// les adresses de son aval. L'unité « toutes les autres fonctions » traduit les
+/// cartes que l'on ne voit pas ici. Si la table n'en a pas, chaque carte et chaque
+/// pont du bus 0 doit être nommé, et les bus qu'aucun pont n'annonce sont lus :
+/// une carte sans unité fait refuser la table.
 /// Rend aussi le nombre de premières plages qui sont de la mémoire.
 fn occupations(table: &Table) -> Result<(Vec<Plage>, usize), Refus> {
     let mut v = Vec::new();
@@ -127,6 +129,8 @@ fn occupations(table: &Table) -> Result<(Vec<Plage>, usize), Refus> {
         ajouter(&mut v, u.0, u.0.checked_add(4096).ok_or(Refus::Table)?)?;
     }
     let lire = |rid: u16, o: usize| pci_ports::port(rid, o, 4, None);
+    let defaut = table.unites.iter().any(|u| u.1);
+    let mut aval = [false; 256];
     // Lu en entier : une fonction 1 à 7 sans fonction 0 y est possible.
     for rid in 0..256u16 {
         if rid & 7 == 0 {
@@ -136,6 +140,10 @@ fn occupations(table: &Table) -> Result<(Vec<Plage>, usize), Refus> {
             continue;
         }
         let entete = lire(rid, 0xc) >> 16 & 0x7f;
+        let traduite = if entete == 1 { table.ports.iter().any(|p| p.0 == rid) } else { table.unite(rid).is_some() };
+        if !defaut && !traduite {
+            return Err(Refus::Table);
+        }
         let n = match entete { 0 => 6, 1 => 2, _ => 0 };
         let mut i = 0;
         while i < n {
@@ -153,6 +161,9 @@ fn occupations(table: &Table) -> Result<(Vec<Plage>, usize), Refus> {
             i += 1;
         }
         if entete == 1 {
+            let b = lire(rid, 0x18);
+            let (premier, dernier) = ((b >> 8 & 0xff) as usize, (b >> 16 & 0xff) as usize);
+            aval[premier..=dernier.max(premier)].fill(true);
             let (m, p) = (lire(rid, 0x20), lire(rid, 0x24));
             let haut = |o| if p & 15 == 1 { u64::from(lire(rid, o)) << 32 } else { 0 };
             for (a, b) in [
@@ -165,6 +176,17 @@ fn occupations(table: &Table) -> Result<(Vec<Plage>, usize), Refus> {
             }
         }
     }
+    for bus in (1..256u16).filter(|&b| !defaut && !aval[usize::from(b)]) {
+        etape(true, format_args!("Lecture du bus {bus:02x}, sans pont connu"));
+        for rid in bus << 8..=bus << 8 | 0xff {
+            if rid & 7 != 0 && lire(rid & !7, 0xc) & 0x80_0000 == 0 || lire(rid, 0) as u16 == 0xffff {
+                continue;
+            }
+            if table.unite(rid).is_none() {
+                return Err(Refus::Table);
+            }
+        }
+    }
     Ok((v, memoire))
 }
 
@@ -172,7 +194,7 @@ fn occupations(table: &Table) -> Result<(Vec<Plage>, usize), Refus> {
 fn preparer() -> Result<Prete, Etape> {
     let general = |refus| Etape { unite: UNITES_MAX, refus };
     etape(false, format_args!("Lecture de la table VT-d"));
-    let table = dmar_par(regles::lire_dmar).map_err(general)?;
+    let table = dmar_par(regles::lire_dmar_enumeree).map_err(general)?;
     let ram = memoire_vive().map_err(general)?;
     etape(false, format_args!("Lecture des cartes, {} unites VT-d", table.unites.len()));
     let (occupes, memoire) = occupations(&table).map_err(general)?;
