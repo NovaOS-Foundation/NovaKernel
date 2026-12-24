@@ -2,6 +2,19 @@ use super::{interrupts, ports::Port};
 use pc_keyboard::{DecodedKey, HandleControl, KeyCode, PS2Keyboard, ScancodeSet2, layouts::Azerty};
 
 static INPUT: crate::sched::Event = crate::sched::Event::new();
+/// Un lecteur attend les frappes : le tic du premier processeur peut le réveiller.
+#[cfg(horloge_apic)]
+static LECTEUR: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Appelé à chaque tic du premier processeur. Sur un PC récent, le PIC ne livre
+/// plus rien et l'interruption du clavier n'arrive jamais : le tic la remplace.
+/// Lit seulement l'état du contrôleur, l'octet reste au lecteur.
+#[cfg(horloge_apic)]
+pub(super) fn relever() {
+    if LECTEUR.load(core::sync::atomic::Ordering::Relaxed) && Port::Controller.read() & OUTPUT_FULL != 0 {
+        INPUT.notify_one();
+    }
+}
 
 const OUTPUT_FULL: u8 = 1;
 const INPUT_FULL: u8 = 2;
@@ -80,6 +93,8 @@ impl Keyboard {
 
     pub fn init() -> Result<Self, &'static str> {
         Self::enable_port()?;
+        #[cfg(horloge_apic)]
+        LECTEUR.store(true, core::sync::atomic::Ordering::Relaxed);
         Ok(Self {
             decoder: PS2Keyboard::new(
                 ScancodeSet2::new(),

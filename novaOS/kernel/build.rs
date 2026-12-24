@@ -58,10 +58,14 @@ fn main() {
     if ordinaire || permanente {
         println!("cargo::rustc-cfg=dma_ferme");
     }
+    let x86 = env::var("TARGET").unwrap() == "x86_64-unknown-none";
     for (nom, pose) in [
         ("garde_permanente", permanente),
         ("garde_dma", permanente || actif("GARDE_DMA_PMR")),
         ("garde_irq", permanente || actif("ADMISSION_I219")),
+        // Horloge du LAPIC sur le premier processeur aussi : sur un PC récent, le
+        // PIT et le PIC ne donnent aucun tic (TECRA A50-J, mesuré).
+        ("horloge_apic", x86 && (ordinaire || actif("LIVE_APIC_6B1"))),
     ] {
         println!("cargo::rustc-check-cfg=cfg({nom})");
         if pose {

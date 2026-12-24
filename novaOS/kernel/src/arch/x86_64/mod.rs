@@ -13,7 +13,7 @@ pub(crate) use interrupts::solder_interruptions;
 pub(crate) use lapic::vecteur_vide;
 #[cfg(any(feature = "live-logs-6c-qemu", feature = "live-admission-a8"))]
 pub(crate) use lapic::releve_journal;
-#[cfg(feature = "live-apic-6b1")]
+#[cfg(horloge_apic)]
 pub(crate) use lapic::prepare as prepare_boot_timer;
 pub(crate) mod paging;
 mod speculation;
@@ -115,7 +115,7 @@ pub(crate) fn prepare_secondaries() {
     lapic::prepare();
 }
 pub(crate) use lapic::{kick, kick_one, poll_translation, sonder_orphelines, stop_budget, stop_ipi};
-#[cfg(not(feature = "live-apic-6b1"))]
+#[cfg(not(horloge_apic))]
 pub(crate) use lapic::ouvrir as ouvrir_lapic;
 
 #[cfg(feature = "user-fpu")]

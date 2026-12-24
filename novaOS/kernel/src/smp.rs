@@ -74,12 +74,12 @@ pub fn discover() {
 #[cfg_attr(feature = "live-logs-6c-qemu", inline(never))]
 pub fn launch() {
     if count() == 1 {
-        #[cfg(all(target_arch = "x86_64", feature = "live-apic-6b1"))]
+        #[cfg(horloge_apic)]
         {
             crate::smp_stage!(Apic);
             arch::prepare_boot_timer();
         }
-        #[cfg(all(target_arch = "x86_64", not(feature = "live-apic-6b1")))]
+        #[cfg(all(target_arch = "x86_64", not(horloge_apic)))]
         arch::ouvrir_lapic();
         return;
     }

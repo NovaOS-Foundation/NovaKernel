@@ -16,7 +16,7 @@ pub fn start(hz: u32) {
 }
 pub(super) extern "C" fn tick(cs: usize) {
     Port::PicCommand.write(0x20);
-    #[cfg(feature = "live-apic-6b1")]
+    #[cfg(horloge_apic)]
     if super::lapic::bsp_local() { return; }
     sched::tick(cs & 3 == 3);
 }
@@ -36,7 +36,7 @@ pub fn counter() -> u64 {
     (u64::from(hi) << 32) | u64::from(lo)
 }
 pub fn counter_hz() -> u64 {
-    #[cfg(feature = "live-apic-6b1")]
+    #[cfg(horloge_apic)]
     if let Some(hz) = super::lapic::measured_tsc() { return hz; }
     let start = crate::sched::ticks();
     while crate::sched::ticks() == start {

@@ -31,16 +31,16 @@ fn write(off: usize, value: u32) {
     unsafe { ((BASE + off) as *mut u32).write_volatile(value) }
 }
 
-#[cfg(feature = "live-apic-6b1")]
+#[cfg(horloge_apic)]
 mod calibrage;
-#[cfg(feature = "live-apic-6b1")]
+#[cfg(horloge_apic)]
 pub use calibrage::prepare;
 #[cfg(any(feature = "live-logs-6c-qemu", feature = "live-admission-a8"))]
 pub(crate) use calibrage::releve_journal;
-#[cfg(feature = "live-apic-6b1")]
+#[cfg(horloge_apic)]
 pub(super) use calibrage::{bsp_local, measured_tsc};
 
-#[cfg(not(feature = "live-apic-6b1"))]
+#[cfg(not(horloge_apic))]
 pub fn prepare() {
     let base = read_msr(0x1b);
     assert_ne!(base & (1 << 11), 0, "LAPIC inactif");
@@ -113,7 +113,7 @@ pub(super) fn publier() {
 
 /// Un seul CPU : le tick reste au PIC, mais une interruption sans titulaire
 /// passe quand même par le LAPIC et doit pouvoir être acquittée.
-#[cfg(not(feature = "live-apic-6b1"))]
+#[cfg(not(horloge_apic))]
 pub fn ouvrir() {
     let base = read_msr(0x1b);
     if base & (1 << 11) == 0 {
@@ -163,8 +163,11 @@ pub fn start() {
 }
 pub extern "C" fn tick(cs: usize) {
     write(0xb0, 0);
-    #[cfg(feature = "live-apic-6b1")]
-    if smp::index() == 0 { calibrage::interrupt(); }
+    #[cfg(horloge_apic)]
+    if smp::index() == 0 {
+        calibrage::interrupt();
+        super::keyboard::relever();
+    }
     sched::tick(cs & 3 == 3);
 }
 pub extern "C" fn ipi() {

@@ -2,7 +2,9 @@
 //! du scheduler, des IRQ du 8259 ou d'une fréquence CPU nominale.
 use super::super::{ports::Port, rtc, timer};
 use super::{PERIOD, TIMEOUT_CYCLES, X2, read, read_msr, write};
-use crate::{hal, live_video, sched, smp};
+use crate::{hal, sched, smp};
+#[cfg(feature = "live-apic-6b1")]
+use crate::live_video;
 use core::arch::x86_64::__cpuid;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -111,6 +113,7 @@ impl Report {
         for (dst, value) in NOVA6B1_CAL.iter().zip(values) {
             dst.store(value, Ordering::Release);
         }
+        #[cfg(feature = "live-apic-6b1")]
         live_video::calibration(&[
             format_args!("{} caps {:03x} div 16", mode, self.caps),
             format_args!(
@@ -144,6 +147,7 @@ impl Report {
         self.finish_wait();
         self.error = error;
         self.show();
+        #[cfg(feature = "live-apic-6b1")]
         live_video::refus(5);
         smp::shutdown(
             "calibrage APIC",
@@ -405,6 +409,7 @@ pub fn prepare() {
     PERIOD.store(count, Ordering::Release);
     TSC_HZ.store(r.tsc_hz, Ordering::Release);
     TIMEOUT_CYCLES.store(r.tsc_hz.saturating_mul(5), Ordering::Release);
+    #[cfg(feature = "live-apic-6b1")]
     crate::live_smp::arm(r.tsc_hz);
     r.step = 4;
     r.show();

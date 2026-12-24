@@ -7,7 +7,7 @@ fn register(index: u8) -> u8 {
 }
 
 /// Sonde bornée du BSP avant lancement des AP, sérialisée avec les autres accès CMOS.
-#[cfg(feature = "live-apic-6b1")]
+#[cfg(horloge_apic)]
 pub(super) fn calibration_second() -> Option<u8> {
     let _irq = crate::hal::interrupts::Guard::new();
     if register(0x0a) & 0x80 != 0 || register(0x0d) & 0x80 == 0 { return None; }
