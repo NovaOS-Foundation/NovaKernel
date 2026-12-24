@@ -30,10 +30,16 @@ pub(crate) static STOCKAGE: AtomicBool = AtomicBool::new(false);
 
 fn page(f: impl FnOnce(&mut Option<Page>)) {
     let _irq = hal::interrupts::Guard::new();
-    if OCCUPE.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-        // Sûreté : le verrou est détenu et aucun appelant ne conserve la référence.
-        f(unsafe { &mut *PAGE.0.get() });
-        OCCUPE.store(false, Ordering::Release);
+    // Un autre processeur peut dessiner : l'attendre un peu, jamais sans fin, car
+    // une panique peut avoir interrompu ce dessin.
+    for _ in 0..50_000_000 {
+        if OCCUPE.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            // Sûreté : le verrou est détenu et aucun appelant ne conserve la référence.
+            f(unsafe { &mut *PAGE.0.get() });
+            OCCUPE.store(false, Ordering::Release);
+            return;
+        }
+        core::hint::spin_loop();
     }
 }
 
@@ -151,8 +157,10 @@ pub(crate) fn cause_pose(args: fmt::Arguments<'_>) {
     if texte.octets().is_empty() {
         return;
     }
-    // Un arrêt après le bilan doit rester visible lui aussi.
-    CLOS.store(false, Ordering::Relaxed);
+    // Un arrêt après le bilan doit rester visible, sans l'ancien verdict.
+    if CLOS.swap(false, Ordering::Relaxed) {
+        page(|p| if let Some(p) = p { p.vider() });
+    }
     for morceau in texte.octets().chunks(57) {
         pose(false, format_args!("{}", core::str::from_utf8(morceau).unwrap_or("?")));
     }
@@ -169,22 +177,41 @@ fn paragraphe(p: &mut Page, mut n: usize, texte: &[u8]) -> usize {
     n
 }
 
-/// Bilan de l'essai. `clavier` porte la cause si la saisie est indisponible.
-pub(crate) fn bilan(clavier: Result<(), &str>) {
+/// Bilan dès que la saisie est ouverte. Le verdict de réussite attend une ligne
+/// tapée : l'initialisation du clavier ne prouve pas que les frappes arrivent.
+pub(crate) fn attendre_saisie() {
     // Le service de stockage répond depuis un autre fil.
     let limite = sched::ticks() + 10 * u64::from(sched::HZ);
-    while clavier.is_ok() && !STOCKAGE.load(Ordering::Acquire) && sched::ticks() < limite {
+    while !STOCKAGE.load(Ordering::Acquire) && sched::ticks() < limite {
         sched::sleep(1);
     }
+    afficher("pret", None);
+}
+
+/// Une ligne non vide vient d'être tapée puis validée.
+pub(crate) fn ligne_saisie() {
+    static FAIT: AtomicBool = AtomicBool::new(false);
+    if !FAIT.swap(true, Ordering::Relaxed) {
+        afficher("texte recu", Some(true));
+    }
+}
+
+/// La console ou le clavier manque : le noyau ordinaire s'arrête là.
+pub(crate) fn sans_saisie(cause: &str) {
+    afficher(cause, Some(false));
+}
+
+fn afficher(console: &str, saisie: Option<bool>) {
     let (active, protection) = crate::hardware::garde_dma::permanente::constat();
     let en_ligne = smp::ONLINE.load(Ordering::Acquire).count_ones() as usize;
     let (demo, stockage) = (DEMONSTRATION.load(Ordering::Acquire), STOCKAGE.load(Ordering::Acquire));
     let (apic, source, hz) = arch::resume_horloge();
-    let oui = |b: bool| if b { "oui" } else { "NON" };
-    let complet = en_ligne == smp::count() && demo && stockage && clavier.is_ok();
-    let verdict: &[u8] = match (active, complet) {
-        (true, true) => b"ESSAI REUSSI : noyau ordinaire demarre, protection DMA active",
-        (true, false) => b"ESSAI PARTIEL : protection DMA active, demarrage incomplet",
+    let etat = |b: bool| if b { "oui" } else if saisie == Some(false) { "non lance" } else { "NON" };
+    let complet = en_ligne == smp::count() && demo && stockage;
+    let verdict: &[u8] = match (active, complet, saisie) {
+        (true, true, Some(true)) => b"ESSAI REUSSI : noyau ordinaire demarre, protection DMA active",
+        (true, true, None) => b"ESSAI EN ATTENTE : tape bonjour puis Entree",
+        (true, ..) => b"ESSAI PARTIEL : protection DMA active, demarrage incomplet",
         _ => b"ESSAI NON REUSSI : protection DMA absente ou perdue",
     };
     page(|p| {
@@ -194,8 +221,8 @@ pub(crate) fn bilan(clavier: Result<(), &str>) {
         let n = paragraphe(p, n, Texte::<240>::composer(format_args!(
             "Processeurs {en_ligne}/{} | horloge {apic} {source} {} MHz", smp::count(), hz / 1_000_000)).octets());
         let n = paragraphe(p, n, Texte::<240>::composer(format_args!(
-            "Processus de demonstration : {} | service de stockage : {} | clavier : {}",
-            oui(demo), oui(stockage), clavier.err().unwrap_or("oui"))).octets());
+            "Processus de demonstration : {} | service de stockage : {}", etat(demo), etat(stockage))).octets());
+        let n = paragraphe(p, n, Texte::<240>::composer(format_args!("Console et clavier : {console}")).octets());
         paragraphe(p, n + 1, verdict);
     });
     CLOS.store(true, Ordering::Relaxed);

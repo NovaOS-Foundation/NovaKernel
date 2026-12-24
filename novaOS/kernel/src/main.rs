@@ -615,7 +615,7 @@ fn interactive(
     })();
     if let Err(reason) = terminal {
         #[cfg(feature = "etapes-ecran")]
-        etapes::bilan(Err(reason));
+        etapes::sans_saisie(reason);
         if scenario.is_empty() {
             // Le service de stockage démarre également sur la console série seule.
             log(format_args!("{reason}"));
@@ -632,7 +632,7 @@ fn interactive(
             etape_pose("Service de stockage");
             sched::process::storage::boot();
             #[cfg(feature = "etapes-ecran")]
-            etapes::bilan(Ok(()));
+            etapes::attendre_saisie();
         }
         b"proc-boot-fault" => sched::process::boot_demo(true),
         _ => {}
@@ -642,6 +642,10 @@ fn interactive(
     };
     loop {
         let _line = input::read_line(&mut next_char, &mut console)?;
+        #[cfg(feature = "etapes-ecran")]
+        if !_line.as_chars().is_empty() {
+            etapes::ligne_saisie();
+        }
     }
 }
 

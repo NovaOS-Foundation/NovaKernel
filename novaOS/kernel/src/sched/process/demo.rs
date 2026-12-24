@@ -145,7 +145,10 @@ pub(crate) fn boot_demo(inject_fault: bool) {
     if a.try_result().is_some() && b.try_result().is_some() {
         hal::log(format_args!("PROC demonstration terminee"));
         #[cfg(feature = "etapes-ecran")]
-        crate::etapes::DEMONSTRATION.store(true, core::sync::atomic::Ordering::Release);
+        crate::etapes::DEMONSTRATION.store(
+            a.try_result() == Some(Outcome::Exit(41)) && b.try_result() == Some(Outcome::Exit(82)),
+            core::sync::atomic::Ordering::Release,
+        );
     } else {
         hal::log(format_args!("PROC delai de demonstration atteint"));
     }
