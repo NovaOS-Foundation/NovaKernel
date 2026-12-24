@@ -51,6 +51,13 @@ mod heap;
 mod input;
 #[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
 mod live_video;
+#[cfg(feature = "etapes-ecran")]
+mod etapes;
+/// Affichage des étapes du démarrage, propre à chaque profil d'essai.
+#[cfg(feature = "etapes-ecran")]
+use etapes as pas_a_pas;
+#[cfg(all(pose_ecran, not(feature = "etapes-ecran")))]
+use live_video as pas_a_pas;
 #[cfg(all(target_arch = "x86_64", feature = "live-logs-6c"))]
 mod live_logs;
 #[cfg(all(target_arch = "x86_64", feature = "live-logs-6c-qemu"))]
@@ -96,6 +103,8 @@ pub extern "C" fn nova_start() -> ! {
 pub extern "C" fn nova_start() -> ! {
     #[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
     live_video::debut();
+    #[cfg(feature = "etapes-ecran")]
+    etapes::debut();
     smp::discover();
     smp_stage!(Topology);
     etape_pose("Interruptions du noyau");
@@ -198,8 +207,8 @@ pub extern "C" fn nova_start() -> ! {
 
 /// Repère à l'écran du diagnostic, avant l'opération nommée.
 fn etape_pose(_quoi: &str) {
-    #[cfg(all(garde_permanente, feature = "live-smp-6b"))]
-    live_video::pose(false, format_args!("{_quoi}"));
+    #[cfg(pose_ecran)]
+    pas_a_pas::pose(false, format_args!("{_quoi}"));
 }
 
 fn main_thread() {
@@ -259,7 +268,9 @@ fn main_thread() {
     #[cfg(all(garde_permanente, feature = "live-smp-6b"))]
     live_video::fin_pose();
     smp_stage!(Launch);
+    etape_pose("Horloge et lancement des processeurs");
     crate::smp::launch();
+    etape_pose("Attente des processeurs");
     smp_stage!(Online);
     let start = sched::ticks();
     #[cfg(all(target_arch = "x86_64", feature = "live-smp-6b"))]
@@ -294,6 +305,7 @@ fn main_thread() {
         admission_a8::executer(capture, #[cfg(feature="collecte-pci")] collecte);
     }
     smp_stage!(Handoff);
+    etape_pose("Reprise de la memoire du chargeur");
     let (args, screen) = boot::handoff();
     // Sûreté : tous les CPU exécutent leur pile privée et leurs propres tables, GDT/TSS
     // ou VBAR. Les réponses ont été copiées ; aucun lecteur Limine ne subsiste.
@@ -596,9 +608,14 @@ fn interactive(
     let terminal = (|| {
         let (screen, bottom) = framebuffer::show_banner(screen?, BANNER)?;
         log(format_args!("Affichage prêt."));
+        #[cfg(feature = "etapes-ecran")]
+        etapes::sous_la_banniere(bottom);
+        etape_pose("Clavier");
         Ok((console::Console::new(screen, bottom)?, hal::keyboard()?))
     })();
     if let Err(reason) = terminal {
+        #[cfg(feature = "etapes-ecran")]
+        etapes::bilan(Err(reason));
         if scenario.is_empty() {
             // Le service de stockage démarre également sur la console série seule.
             log(format_args!("{reason}"));
@@ -610,8 +627,12 @@ fn interactive(
     let (mut console, keyboard) = terminal?;
     match scenario {
         b"" => {
+            etape_pose("Processus de demonstration");
             sched::process::boot_demo(false);
+            etape_pose("Service de stockage");
             sched::process::storage::boot();
+            #[cfg(feature = "etapes-ecran")]
+            etapes::bilan(Ok(()));
         }
         b"proc-boot-fault" => sched::process::boot_demo(true),
         _ => {}

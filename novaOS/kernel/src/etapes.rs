@@ -1,0 +1,203 @@
+//! Essai du noyau ordinaire sur un PC sans port série (`etapes-ecran`).
+//! Chaque opération du démarrage est écrite à l'écran avant d'être lancée : si la
+//! machine se fige, la ligne au plus grand numéro la nomme. Un bilan court donne
+//! ensuite le résultat. Rien d'autre ne change dans le noyau.
+use crate::{arch, boot, hal, hardware::framebuffer::Screen, sched, smp};
+use core::{
+    cell::UnsafeCell,
+    fmt::{self, Write},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+const COLONNES: usize = 96;
+const TITRE: &[u8] = b"NovaOS - essai du noyau ordinaire, protection DMA permanente";
+
+struct Page {
+    ecran: Screen,
+    /// Lignes disponibles : toutes, puis celles au-dessus de la bannière.
+    lignes: usize,
+    numero: usize,
+}
+struct Affichage(UnsafeCell<Option<Page>>);
+// Sûreté : chaque accès à la page est exclusif, y compris en cas de panique.
+unsafe impl Sync for Affichage {}
+static PAGE: Affichage = Affichage(UnsafeCell::new(None));
+static OCCUPE: AtomicBool = AtomicBool::new(false);
+/// Bilan affiché : plus aucune étape ne doit le recouvrir.
+static CLOS: AtomicBool = AtomicBool::new(false);
+pub(crate) static DEMONSTRATION: AtomicBool = AtomicBool::new(false);
+pub(crate) static STOCKAGE: AtomicBool = AtomicBool::new(false);
+
+fn page(f: impl FnOnce(&mut Option<Page>)) {
+    let _irq = hal::interrupts::Guard::new();
+    if OCCUPE.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+        // Sûreté : le verrou est détenu et aucun appelant ne conserve la référence.
+        f(unsafe { &mut *PAGE.0.get() });
+        OCCUPE.store(false, Ordering::Release);
+    }
+}
+
+/// Texte borné, en ASCII : la police du démarrage n'est pas garantie au-delà.
+struct Texte<const N: usize>([u8; N], usize);
+impl<const N: usize> Texte<N> {
+    fn composer(args: fmt::Arguments<'_>) -> Self {
+        let mut t = Self([0; N], 0);
+        let _ = t.write_fmt(args);
+        t
+    }
+    fn octets(&self) -> &[u8] {
+        &self.0[..self.1]
+    }
+}
+impl<const N: usize> Write for Texte<N> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for c in s.chars().take(N - self.1) {
+            self.0[self.1] = match c {
+                'é' | 'è' | 'ê' => b'e',
+                'à' => b'a',
+                ' '..='~' => c as u8,
+                _ => b' ',
+            };
+            self.1 += 1;
+        }
+        Ok(())
+    }
+}
+
+impl Page {
+    fn ligne(&mut self, n: usize, texte: &[u8]) {
+        let police = self.ecran.police();
+        let (pas, fond, encre) = (police.ligne(), self.ecran.rgb(5, 12, 22), self.ecran.rgb(255, 255, 255));
+        if n >= self.lignes || (n + 1) * pas > self.ecran.height {
+            return;
+        }
+        self.ecran.fill(0, n * pas, self.ecran.width, pas, fond);
+        let place = (self.ecran.width / police.colonne()).saturating_sub(2);
+        for (i, &c) in texte.iter().take(place).enumerate() {
+            police.tracer(&mut self.ecran, (i + 1) * police.colonne(), n * pas, char::from(c), encre);
+        }
+    }
+    fn vider(&mut self) {
+        (0..self.lignes).for_each(|n| self.ligne(n, b""));
+        self.ligne(0, TITRE);
+    }
+    /// Colonnes utiles d'une ligne.
+    fn largeur(&self) -> usize {
+        (self.ecran.width / self.ecran.police().colonne()).saturating_sub(2).clamp(1, COLONNES)
+    }
+}
+
+/// Première instruction visible du noyau.
+pub(crate) fn debut() {
+    if let Some(ecran) = boot::surface_live(true) {
+        page(|p| {
+            let lignes = ecran.height / ecran.police().ligne();
+            let mut nouvelle = Page { ecran, lignes, numero: 0 };
+            nouvelle.vider();
+            *p = Some(nouvelle);
+        });
+    }
+    pose(false, format_args!("Liste des processeurs"));
+}
+
+/// La console vient de prendre l'écran et de poser sa bannière au centre : les
+/// étapes gardent la moitié haute, sans toucher ni la bannière ni la saisie.
+pub(crate) fn sous_la_banniere(bas: usize) {
+    page(|p| {
+        if let Some(p) = p {
+            p.lignes = (bas / p.ecran.police().ligne()).saturating_sub(2);
+            p.vider();
+        }
+    });
+}
+
+/// Une ligne réécrite sur place, ou une ligne numérotée qui tourne.
+pub(crate) fn pose(sur_place: bool, args: fmt::Arguments<'_>) {
+    if CLOS.load(Ordering::Relaxed) {
+        return;
+    }
+    page(|p| {
+        let Some(p) = p else { return };
+        if sur_place {
+            return p.ligne(1, Texte::<COLONNES>::composer(format_args!("-- {args}")).octets());
+        }
+        let n = p.numero;
+        p.numero += 1;
+        let tournantes = p.lignes.saturating_sub(2).max(1);
+        // Une lecture terminée ne doit pas passer pour l'étape en cours.
+        p.ligne(1, b"");
+        p.ligne(2 + n % tournantes, Texte::<COLONNES>::composer(format_args!("{:02} {args}", n + 1)).octets());
+        // La ligne vide qui suit sépare la plus récente de la plus ancienne.
+        if tournantes > 1 {
+            p.ligne(2 + (n + 1) % tournantes, b"");
+        }
+    });
+    if !sur_place {
+        pause_pose(150_000_000);
+    }
+}
+
+/// Cycles, environ 50 ms pour 150 millions : laisse le temps d'afficher la ligne.
+pub(crate) fn pause_pose(cycles: u64) {
+    let debut = hal::timer::counter();
+    while hal::timer::counter().wrapping_sub(debut) < cycles {
+        core::hint::spin_loop();
+    }
+}
+
+/// Arrêt du noyau : sa cause suit la dernière étape, et le bilan est négatif.
+pub(crate) fn cause_pose(args: fmt::Arguments<'_>) {
+    let texte = Texte::<285>::composer(args);
+    if texte.octets().is_empty() {
+        return;
+    }
+    // Un arrêt après le bilan doit rester visible lui aussi.
+    CLOS.store(false, Ordering::Relaxed);
+    for morceau in texte.octets().chunks(57) {
+        pose(false, format_args!("{}", core::str::from_utf8(morceau).unwrap_or("?")));
+    }
+    pose(false, format_args!("ESSAI NON REUSSI : arret du noyau"));
+    CLOS.store(true, Ordering::Relaxed);
+}
+
+/// Écrit un texte en revenant à la ligne ; rend la ligne suivante.
+fn paragraphe(p: &mut Page, mut n: usize, texte: &[u8]) -> usize {
+    for morceau in texte.chunks(p.largeur()) {
+        p.ligne(n, morceau);
+        n += 1;
+    }
+    n
+}
+
+/// Bilan de l'essai. `clavier` porte la cause si la saisie est indisponible.
+pub(crate) fn bilan(clavier: Result<(), &str>) {
+    // Le service de stockage répond depuis un autre fil.
+    let limite = sched::ticks() + 10 * u64::from(sched::HZ);
+    while clavier.is_ok() && !STOCKAGE.load(Ordering::Acquire) && sched::ticks() < limite {
+        sched::sleep(1);
+    }
+    let (active, protection) = crate::hardware::garde_dma::permanente::constat();
+    let en_ligne = smp::ONLINE.load(Ordering::Acquire).count_ones() as usize;
+    let (demo, stockage) = (DEMONSTRATION.load(Ordering::Acquire), STOCKAGE.load(Ordering::Acquire));
+    let (apic, source, hz) = arch::resume_horloge();
+    let oui = |b: bool| if b { "oui" } else { "NON" };
+    let complet = en_ligne == smp::count() && demo && stockage && clavier.is_ok();
+    let verdict: &[u8] = match (active, complet) {
+        (true, true) => b"ESSAI REUSSI : noyau ordinaire demarre, protection DMA active",
+        (true, false) => b"ESSAI PARTIEL : protection DMA active, demarrage incomplet",
+        _ => b"ESSAI NON REUSSI : protection DMA absente ou perdue",
+    };
+    page(|p| {
+        let Some(p) = p else { return };
+        p.vider();
+        let n = paragraphe(p, 1, Texte::<240>::composer(format_args!("{protection}")).octets());
+        let n = paragraphe(p, n, Texte::<240>::composer(format_args!(
+            "Processeurs {en_ligne}/{} | horloge {apic} {source} {} MHz", smp::count(), hz / 1_000_000)).octets());
+        let n = paragraphe(p, n, Texte::<240>::composer(format_args!(
+            "Processus de demonstration : {} | service de stockage : {} | clavier : {}",
+            oui(demo), oui(stockage), clavier.err().unwrap_or("oui"))).octets());
+        paragraphe(p, n + 1, verdict);
+    });
+    CLOS.store(true, Ordering::Relaxed);
+    hal::log(format_args!("ETAPES {}", core::str::from_utf8(verdict).unwrap_or("?")));
+}

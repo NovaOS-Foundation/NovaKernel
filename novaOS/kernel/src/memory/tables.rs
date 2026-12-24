@@ -49,7 +49,7 @@ impl Frames {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
+#[cfg(all(target_arch = "x86_64", any(feature = "live-video-6a", feature = "etapes-ecran")))]
 pub(crate) fn surface_heritee(info: crate::boot::MemoryInfo, va: u64, pa: u64, taille: usize) -> Option<()> {
     let frames = Frames::new(info).ok()?;
     let root = paging::root().ok()?;

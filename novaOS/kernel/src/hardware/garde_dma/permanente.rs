@@ -58,12 +58,12 @@ static TABLES: Reserve<Tables> = Reserve::new(Tables(Vec::new()));
 static VERROU: Mutex<()> = Mutex::new(());
 
 /// Issue du démarrage, pour l'écran et le journal du diagnostic.
-#[cfg(feature = "novalogs-usb-ecriture")]
+#[cfg(pose_ecran)]
 static ISSUE: Reserve<Option<Result<(usize, usize, bool), Etape>>> = Reserve::new(None);
 
 /// Vrai si la protection posée au démarrage est encore en vigueur maintenant,
 /// relue dans chaque unité ; avec une ligne lisible dans les deux cas.
-#[cfg(feature = "novalogs-usb-ecriture")]
+#[cfg(pose_ecran)]
 pub(crate) fn constat() -> (bool, alloc::string::String) {
     use alloc::format;
     let issue = ISSUE.avec(|i| match i {
@@ -89,8 +89,8 @@ pub(crate) fn constat() -> (bool, alloc::string::String) {
 
 /// Avant chaque opération, pour situer un gel sur une photo.
 fn etape(_sur_place: bool, _args: core::fmt::Arguments<'_>) {
-    #[cfg(feature = "live-smp-6b")]
-    crate::live_video::pose(_sur_place, _args);
+    #[cfg(pose_ecran)]
+    crate::pas_a_pas::pose(_sur_place, _args);
 }
 
 struct Prete {
@@ -282,10 +282,10 @@ pub(crate) fn demarrer() {
         Err(e) => {
             etape(false, format_args!("VT-d refuse {e:?}"));
             // L'écran intégré va être coupé aussi : laisser le temps de lire.
-            #[cfg(feature = "live-smp-6b")]
-            crate::live_video::pause_pose(15_000_000_000);
+            #[cfg(pose_ecran)]
+            crate::pas_a_pas::pause_pose(15_000_000_000);
             super::super::dma_ferme::fermer(&[], false);
-            #[cfg(feature = "novalogs-usb-ecriture")]
+            #[cfg(pose_ecran)]
             ISSUE.avec(|i| *i = Some(Err(Etape { unite: e.unite, refus: e.refus })));
             log(format_args!(
                 "GARDE DMA absente {e:?} : VT-d inutilisable, cartes PCI trouvees toutes coupees, ni disque ni USB"
@@ -327,7 +327,7 @@ pub(crate) fn demarrer() {
     assert!(intacte(), "Garde DMA : traduction perdue après la pose");
     etape(false, format_args!("Protection DMA posee"));
     ETAT.avec(|e| *e = Some(Etat { base: p.base, table: p.table, places: Vec::new(), etrangers: 0 }));
-    #[cfg(feature = "novalogs-usb-ecriture")]
+    #[cfg(pose_ecran)]
     ISSUE.avec(|i| *i = Some(Ok((unites, p.ecrans.len(), continu))));
     log(format_args!(
         "GARDE DMA permanente unites={unites} politique=refus x2apic={} ecrans={} protegee_des_le_chargeur={continu} irq_jetees={jetees} adresses={:x}",

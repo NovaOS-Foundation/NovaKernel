@@ -78,9 +78,9 @@ impl Registres for Unites<'_> {
     fn attendre(&mut self, mut pret: impl FnMut(&mut Self) -> bool) -> bool {
         wait(|| pret(self)).is_ok()
     }
-    #[cfg(all(garde_permanente, feature = "live-smp-6b"))]
+    #[cfg(pose_ecran)]
     fn etape(&mut self, u: usize, quoi: &'static str) {
-        crate::live_video::pose(false, format_args!("VT-d {u} {quoi}"));
+        crate::pas_a_pas::pose(false, format_args!("VT-d {u} {quoi}"));
     }
 }
 

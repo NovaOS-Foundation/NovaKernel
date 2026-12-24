@@ -15,6 +15,8 @@ pub(crate) use lapic::vecteur_vide;
 pub(crate) use lapic::releve_journal;
 #[cfg(horloge_apic)]
 pub(crate) use lapic::prepare as prepare_boot_timer;
+#[cfg(feature = "etapes-ecran")]
+pub(crate) use lapic::resume_horloge;
 pub(crate) mod paging;
 mod speculation;
 mod ports;

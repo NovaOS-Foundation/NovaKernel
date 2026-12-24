@@ -45,6 +45,13 @@ pub(crate) fn releve_journal() -> [u64; 18] {
     core::array::from_fn(|i| NOVA6B1_CAL[i].load(Ordering::Acquire))
 }
 
+/// Horloge retenue, pour le bilan à l'écran.
+#[cfg(feature = "etapes-ecran")]
+pub(crate) fn resume_horloge() -> (&'static str, &'static str, u64) {
+    let v = |i: usize| NOVA6B1_CAL[i].load(Ordering::Acquire);
+    (["?", "xAPIC", "x2APIC"][v(0) as usize % 3], SOURCE[v(2) as usize % 4], v(12))
+}
+
 pub(super) fn interrupt() {
     NOVA6B1_IRQ.fetch_add(1, Ordering::Relaxed);
 }

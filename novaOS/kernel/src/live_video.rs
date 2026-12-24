@@ -141,7 +141,7 @@ pub(crate) fn details(stage: &str, started: u64, scheduled: u64, arrived: u64, d
 /// Étapes de la pose de la protection DMA, écrites avant chaque opération : si
 /// la machine se fige, la ligne au plus grand numéro la nomme. Sous la liste des
 /// processeurs, une ligne réécrite sur place, puis au plus 24 lignes tournantes.
-#[cfg(all(garde_permanente, feature = "live-smp-6b"))]
+#[cfg(pose_ecran)]
 pub(crate) fn pose(sur_place: bool, args: core::fmt::Arguments<'_>) {
     use core::fmt::Write;
     static NUMERO: AtomicU64 = AtomicU64::new(0);
@@ -190,17 +190,17 @@ pub(crate) fn pose(sur_place: bool, args: core::fmt::Arguments<'_>) {
     }
 }
 /// Cycles, environ 50 ms pour 150 millions. Bornée par le seul compteur du processeur.
-#[cfg(all(garde_permanente, feature = "live-smp-6b"))]
+#[cfg(pose_ecran)]
 pub(crate) fn pause_pose(cycles: u64) {
     let debut = crate::hal::timer::counter();
     while crate::hal::timer::counter().wrapping_sub(debut) < cycles {
         core::hint::spin_loop();
     }
 }
-#[cfg(all(garde_permanente, feature = "live-smp-6b"))]
+#[cfg(pose_ecran)]
 static POSE_FINIE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Arrêt pendant la pose : sa cause suit la dernière étape, en cinq lignes au plus.
-#[cfg(all(garde_permanente, feature = "live-smp-6b"))]
+#[cfg(pose_ecran)]
 pub(crate) fn cause_pose(args: core::fmt::Arguments<'_>) {
     struct Suite([u8; 57], usize, usize);
     impl Suite {
@@ -233,13 +233,13 @@ pub(crate) fn cause_pose(args: core::fmt::Arguments<'_>) {
     let _ = core::fmt::write(&mut t, args);
     t.vider();
 }
-#[cfg(all(garde_permanente, feature = "live-smp-6b"))]
+#[cfg(pose_ecran)]
 fn lignes_pose(s: &mut Screen, base: usize) -> usize {
     let pas = s.police().ligne().max(13);
     (s.height / pas).saturating_sub(base + 1).clamp(1, 24)
 }
 /// Pose finie : la place revient aux étapes suivantes.
-#[cfg(all(garde_permanente, feature = "live-smp-6b"))]
+#[cfg(pose_ecran)]
 pub(crate) fn fin_pose() {
     let base = 9 + crate::smp::count().div_ceil(2);
     POSE_FINIE.store(true, Ordering::Relaxed);

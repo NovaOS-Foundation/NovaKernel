@@ -55,8 +55,8 @@ struct Bilan {
 
 /// Avant chaque opération, pour situer un gel sur une photo.
 fn etape(_sur_place: bool, _args: core::fmt::Arguments<'_>) {
-    #[cfg(all(garde_permanente, feature = "live-smp-6b"))]
-    crate::live_video::pose(_sur_place, _args);
+    #[cfg(pose_ecran)]
+    crate::pas_a_pas::pose(_sur_place, _args);
 }
 
 /// Pont hôte (0600) et pont LPC/eSPI (0601) du bus de la puce d'un PC. Leur bit

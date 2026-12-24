@@ -45,7 +45,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(dma_ferme)");
     let ordinaire = env::vars_os().all(|(nom, _)| {
         nom.to_str().and_then(|n| n.strip_prefix("CARGO_FEATURE_")).is_none_or(|f| {
-            matches!(f, "PAN_LOGICIEL" | "USER_FPU" | "THREAD_PROBE")
+            matches!(f, "PAN_LOGICIEL" | "USER_FPU" | "THREAD_PROBE" | "ETAPES_ECRAN")
         })
     });
     // Protection DMA permanente : VT-d en refus par défaut à chaque démarrage du
@@ -58,6 +58,8 @@ fn main() {
     if ordinaire || permanente {
         println!("cargo::rustc-cfg=dma_ferme");
     }
+    // Les étapes à l'écran ne changent rien d'autre au noyau ordinaire du PC.
+    assert!(!actif("ETAPES_ECRAN") || (ordinaire && permanente), "etapes-ecran : noyau ordinaire x86_64 seulement");
     let x86 = env::var("TARGET").unwrap() == "x86_64-unknown-none";
     for (nom, pose) in [
         ("garde_permanente", permanente),
@@ -66,6 +68,7 @@ fn main() {
         // Horloge du LAPIC sur le premier processeur aussi : sur un PC récent, le
         // PIT et le PIC ne donnent aucun tic (TECRA A50-J, mesuré).
         ("horloge_apic", x86 && (ordinaire || actif("LIVE_APIC_6B1"))),
+        ("pose_ecran", permanente && (actif("LIVE_SMP_6B") || actif("ETAPES_ECRAN"))),
     ] {
         println!("cargo::rustc-check-cfg=cfg({nom})");
         if pose {

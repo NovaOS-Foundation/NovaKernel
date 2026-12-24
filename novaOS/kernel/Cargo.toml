@@ -66,6 +66,8 @@ novafs-t5-cost = ["novafs-transactions-t5-probe"]
 novafs-t5-cut = ["novafs-transactions-t5-probe"]
 novafs-transactions-t5-probe = ["novafs-transactions-t3-probe"]
 novafs-transactions-t3-probe = ["novafs-transactions-t3"]
+# Noyau ordinaire du PC avec ses étapes de démarrage et un bilan à l'écran (essai sur un PC sans port série).
+etapes-ecran = []
 live-video-6a = []
 # Contre-épreuve BSP du prédiagnostic EFI privé. Aucune entrée d'activation.
 dynabook-remise = ["live-video-6a"]

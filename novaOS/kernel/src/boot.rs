@@ -197,7 +197,7 @@ pub struct MemoryInfo {
     pub virtual_base: u64,
 }
 
-#[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
+#[cfg(all(target_arch = "x86_64", any(feature = "live-video-6a", feature = "etapes-ecran")))]
 pub(crate) fn surface_live(heritee: bool) -> Option<crate::hardware::framebuffer::Screen> {
     use limine::memory_map::EntryType;
     if RETIRED.load(core::sync::atomic::Ordering::Acquire) || BASE.loaded_revision() != Some(3) {

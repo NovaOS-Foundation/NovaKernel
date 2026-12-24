@@ -39,6 +39,8 @@ pub use calibrage::prepare;
 pub(crate) use calibrage::releve_journal;
 #[cfg(horloge_apic)]
 pub(super) use calibrage::{bsp_local, measured_tsc};
+#[cfg(feature = "etapes-ecran")]
+pub(crate) use calibrage::resume_horloge;
 
 #[cfg(not(horloge_apic))]
 pub fn prepare() {

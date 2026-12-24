@@ -50,6 +50,8 @@ fn supervise(first: &'static [u8], lifetime: Lifetime) -> bool {
         if ready {
             if matches!(lifetime, Lifetime::Resident) {
                 measure("stockage_boot");
+                #[cfg(feature = "etapes-ecran")]
+                crate::etapes::STOCKAGE.store(true, core::sync::atomic::Ordering::Release);
             }
             hal::log(format_args!(
                 "STOCKAGE session={} service={server_pid} client={client_pid} INFO volumes=0 FIN confirmee",
