@@ -97,6 +97,12 @@ pub(super) fn acquitter_orpheline() -> bool {
     pret
 }
 
+/// Tic local demandé mais pas encore livré (vecteur 0xe0).
+#[cfg(horloge_apic)]
+pub(super) fn tic_en_attente() -> bool {
+    read(0x270) & 1 != 0
+}
+
 /// Publie la fenêtre puis solde ce qui est arrivé avant elle. Appelée sur le
 /// BSP hors de tout gestionnaire : rien d'encore en service n'a de titulaire.
 pub(super) fn publier() {

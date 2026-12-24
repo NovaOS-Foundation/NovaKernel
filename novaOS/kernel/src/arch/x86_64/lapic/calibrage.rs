@@ -13,6 +13,10 @@ const PIT_HZ: u64 = 1_193_182;
 // Bornes de travail avant mesure du TSC. Elles ne servent à aucune conversion.
 const MAX_POLLS: usize = 8_000_000;
 const RAW_BUDGET: u64 = 1 << 33;
+/// Paires de mesures tentées par source. Une interruption du firmware ou un hôte
+/// chargé peut fausser une mesure de 20 ms : le noyau ordinaire la refait. Les
+/// clés de diagnostic s'arrêtent au premier écart et le montrent.
+const ESSAIS: usize = if cfg!(feature = "live-apic-6b1") { 1 } else { 5 };
 const SOURCE: [&str; 4] = ["aucune", "TSC.15", "PIT0", "RTC"];
 const STEP: [&str; 6] = [
     "Config",
@@ -380,24 +384,36 @@ pub fn prepare() {
             2 => PIT_HZ,
             _ => 1,
         };
-        let mut previous = None;
-        for step in 2..=3 {
-            r.step = step;
-            r.show();
-            if let Err(reason) = sample(&mut r) {
-                if (reason == 1 || reason == 2) && source < last_source && !fault(6) {
-                    r.previous_error = reason;
-                    break;
+        let mut essai = 1;
+        'paire: loop {
+            let mut previous = None;
+            for step in 2..=3 {
+                r.step = step;
+                r.show();
+                if let Err(reason) = sample(&mut r) {
+                    if (reason == 1 || reason == 2) && source < last_source && !fault(6) {
+                        r.previous_error = reason;
+                        break;
+                    }
+                    if essai < ESSAIS {
+                        essai += 1;
+                        continue 'paire;
+                    }
+                    r.fail(reason);
                 }
-                r.fail(reason);
-            }
-            if let Some((tsc, apic)) = previous {
-                if !consistent(tsc, r.tsc_hz) || !consistent(apic, r.lapic_hz) {
-                    r.fail(4);
+                if let Some((tsc, apic)) = previous {
+                    if !consistent(tsc, r.tsc_hz) || !consistent(apic, r.lapic_hz) {
+                        if essai < ESSAIS {
+                            essai += 1;
+                            continue 'paire;
+                        }
+                        r.fail(4);
+                    }
+                    valid = true;
                 }
-                valid = true;
+                previous = Some((r.tsc_hz, r.lapic_hz));
             }
-            previous = Some((r.tsc_hz, r.lapic_hz));
+            break;
         }
         if valid {
             break;

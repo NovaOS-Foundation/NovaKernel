@@ -23,6 +23,10 @@ pub(super) extern "C" fn tick(cs: usize) {
 
 /// Sonde matérielle appelée IRQ locales masquées.
 pub fn pending() -> bool {
+    #[cfg(horloge_apic)]
+    if super::lapic::bsp_local() {
+        return super::lapic::tic_en_attente();
+    }
     Port::PicCommand.write(0x0a); // OCW3 : lire IRR (requêtes en attente).
     Port::PicCommand.read() & 1 != 0
 }
