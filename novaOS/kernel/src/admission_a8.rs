@@ -1171,6 +1171,8 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
     let cpu = crate::smp::count();
     let cal = crate::arch::releve_journal();
     let mut console = crate::live_video::prendre_surface().and_then(Rapport::new);
+    #[cfg(pose_ecran)]
+    crate::hardware::garde_dma::permanente::refus::veiller(Some("bilan avant la cle USB"));
     afficher(&mut console,"Console paginee Spleen native | journal RAM");
     if let Some(c)=&console {
         let (w,h,cols,rows)=c.surface();
@@ -1359,6 +1361,7 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
             crate::journal_usb::exporter(&o, &copie, brut, resultat.is_ok(), cpu as u64, cal[11],
                 |s| afficher(&mut console, s))
         })();
+        crate::hardware::garde_dma::permanente::refus::veiller(Some("apres la cle USB"));
         match tentative {
             Ok(d) => {
                 afficher(&mut console, &format!("NOVALOGS BOOT{:04} | journal ecrit et relu sur la cle | {} octets{}", d.numero, d.octets,

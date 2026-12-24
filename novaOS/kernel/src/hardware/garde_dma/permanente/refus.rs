@@ -44,6 +44,10 @@ static JOURNAL: Reserve<Journal> = Reserve::new(Journal {
 });
 /// Pose en cours, sur le seul premier processeur.
 static POSE: AtomicBool = AtomicBool::new(false);
+/// Étape affichée par un fil qui ne tient aucun verrou de la garde.
+static PENDANT: AtomicBool = AtomicBool::new(false);
+/// Une unité n'a pas pu être relue : la liste peut être incomplète.
+static ILLISIBLE: AtomicBool = AtomicBool::new(false);
 
 impl Journal {
     fn total(&self) -> usize {
@@ -100,6 +104,26 @@ pub(super) fn ouvrir(regs: &[Region]) {
     POSE.store(true, Ordering::Release);
 }
 
+/// Affichage d'une étape, avec relevé continu pendant sa pause.
+pub(crate) fn pendant(f: impl FnOnce()) {
+    PENDANT.store(true, Ordering::Release);
+    f();
+    PENDANT.store(false, Ordering::Release);
+}
+
+/// Arrêt du noyau : plus aucun relevé, et les premiers refus à montrer. Aucune
+/// allocation ni attente ; rien si l'arrêt a interrompu ce journal lui-même.
+pub(crate) fn arret(mut ligne: impl FnMut(core::fmt::Arguments<'_>)) {
+    POSE.store(false, Ordering::Release);
+    PENDANT.store(false, Ordering::Release);
+    if JOURNAL.0.load(Ordering::Acquire) {
+        return;
+    }
+    JOURNAL.avec(|j| for n in j.notes.iter().take(3) {
+        ligne(format_args!("Refus {:04x} cause {:02x} {:?} {:x} x{}", n.f.rid, n.f.cause, n.f.genre, n.f.adresse, n.nombre));
+    });
+}
+
 /// Nouvelle opération de la pose. Ce qui est relevé ici revient à la précédente.
 pub(in crate::hardware::garde_dma) fn moment_pose(unite: usize, quoi: &'static str) {
     veiller_pose();
@@ -108,8 +132,14 @@ pub(in crate::hardware::garde_dma) fn moment_pose(unite: usize, quoi: &'static s
     }
 }
 
-/// Relevé continu pendant les pauses d'affichage de la pose.
-pub(crate) fn veiller_pose() {
+/// Relevé continu pendant les pauses d'affichage.
+pub(crate) fn veiller_pause() {
+    veiller_pose();
+    if PENDANT.load(Ordering::Acquire) {
+        veiller(None);
+    }
+}
+fn veiller_pose() {
     if POSE.load(Ordering::Acquire) {
         JOURNAL.avec(|j| {
             let regs = core::mem::take(&mut j.regs);
@@ -143,7 +173,7 @@ pub(super) fn deborder(unite: usize) {
 /// Relève toutes les unités une fois la garde posée, puis nomme la suite. Sans
 /// effet sans garde, ou interruptions masquées.
 pub(crate) fn veiller(suite: Option<&'static str>) {
-    if !crate::hal::interrupts::Guard::new().was_enabled() || !ETAT.avec(|e| e.is_some()) {
+    if !crate::hal::interrupts::Guard::new().was_enabled() {
         return;
     }
     let _v = VERROU.lock();
@@ -152,8 +182,11 @@ pub(crate) fn veiller(suite: Option<&'static str>) {
         for (n, i) in v.iter().enumerate() {
             for _ in 0..TOURS {
                 let avant = JOURNAL.avec(|j| j.etat());
-                // Une unité perdue est constatée et dite par `constat`.
-                if e.recolter(i, n).is_none() || JOURNAL.avec(|j| j.etat()) == avant {
+                if e.recolter(i, n).is_none() {
+                    ILLISIBLE.store(true, Ordering::Release);
+                    break;
+                }
+                if JOURNAL.avec(|j| j.etat()) == avant {
                     break;
                 }
             }
@@ -179,7 +212,11 @@ fn cause(c: u8) -> &'static str {
 
 fn composer(j: &Journal, hz_ms: u64, nom: &impl Fn(u16) -> String) -> Vec<String> {
     let mut v = Vec::new();
-    if j.etat() == (0, 0) {
+    if j.regs.is_empty() {
+        v.push("Refus VT-d : non releves, protection absente".into());
+    } else if ILLISIBLE.load(Ordering::Acquire) {
+        v.push("Refus VT-d : releve incomplet, une unite ne repond plus comme prevu".into());
+    } else if j.etat() == (0, 0) {
         v.push("Refus VT-d : aucun".into());
     }
     for (i, n) in j.notes.iter().enumerate() {
@@ -189,13 +226,14 @@ fn composer(j: &Journal, hz_ms: u64, nom: &impl Fn(u16) -> String) -> Vec<String
             Genre::Ecriture => format!("ecriture a {:x}", n.f.adresse),
             Genre::Atomique => format!("acces atomique a {:x}", n.f.adresse),
             Genre::Page => format!("demande de page a {:x}", n.f.adresse),
+            Genre::Interruption if n.f.cause == 0x25 => "interruption".into(),
             Genre::Interruption => format!("interruption, entree {:x}", n.f.adresse),
         };
-        let suite = if n.derniere == n.f.adresse { String::new() } else { format!(", derniere {:x}", n.derniere) };
+        let suite = if n.derniere == n.f.adresse || n.f.cause == 0x25 { String::new() } else { format!(", derniere {:x}", n.derniere) };
         let unite = n.moment.0.map_or(String::new(), |u| format!("VT-d {u} "));
         v.push(format!("Refus {} : carte {:02x}:{:02x}.{} {} | VT-d {}", i + 1, r >> 8, r >> 3 & 31, r & 7, nom(r), n.unite));
         v.push(format!(
-            "  {acces}{suite} | cause {:02x} {} | {} fois | a {} ms, {unite}{}",
+            "  {acces}{suite} | cause {:02x} {} | au moins {} fois | {} ms apres le debut de la pose, pendant : {unite}{}",
             n.f.cause, cause(n.f.cause), n.nombre, n.cycles / hz_ms, n.moment.1
         ));
     }
@@ -227,9 +265,10 @@ pub(crate) fn nouvelles(nom: impl Fn(u16) -> String) -> Vec<String> {
     JOURNAL.avec(|j| {
         let mut v = Vec::new();
         if j.montres != j.etat() {
-            v.push("Refus de plus depuis l'ecriture du journal, liste a jour :".into());
             let mut l = composer(j, hz_ms, &nom);
-            v.extend(l.drain(l.len().saturating_sub(SUITE)..));
+            let coupe = l.len().saturating_sub(SUITE);
+            v.push(format!("Refus de plus depuis l'ecriture du journal, {} :", if coupe == 0 { "liste a jour" } else { "fin de la liste a jour" }));
+            v.extend(l.drain(coupe..));
         }
         v
     })

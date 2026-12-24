@@ -209,8 +209,8 @@ pub extern "C" fn nova_start() -> ! {
 fn etape_pose(_quoi: &'static str) {
     #[cfg(pose_ecran)]
     {
+        hardware::garde_dma::permanente::refus::pendant(|| pas_a_pas::pose(false, format_args!("{_quoi}")));
         hardware::garde_dma::permanente::refus::veiller(Some(_quoi));
-        pas_a_pas::pose(false, format_args!("{_quoi}"));
     }
 }
 

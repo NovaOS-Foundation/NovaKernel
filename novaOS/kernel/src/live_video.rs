@@ -194,7 +194,7 @@ pub(crate) fn pose(sur_place: bool, args: core::fmt::Arguments<'_>) {
 pub(crate) fn pause_pose(cycles: u64) {
     let debut = crate::hal::timer::counter();
     while crate::hal::timer::counter().wrapping_sub(debut) < cycles {
-        crate::hardware::garde_dma::permanente::refus::veiller_pose();
+        crate::hardware::garde_dma::permanente::refus::veiller_pause();
         core::hint::spin_loop();
     }
 }
