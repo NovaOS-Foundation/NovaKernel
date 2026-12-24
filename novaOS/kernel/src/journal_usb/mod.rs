@@ -566,7 +566,7 @@ fn rapport(o: &Origine, verdict: bool, cpu: u64, (v, p): (u16, u16), vitesse: &s
     r.try_reserve(4096).map_err(|_| "memoire rapport")?;
     write!(
         r,
-        "{{\"schema\":\"NovaOS/Diagnostic/2\",\"session\":\"{}\",\"version_novaos\":\"0.26.0\",\"version_sources\":\"{}\",\"architecture\":\"x86_64\",\"cpu\":{cpu},\"verdict_passif\":{verdict},\"transport\":\"xhci-natif\",\"cle_usb\":{{\"vendeur\":\"{v:04x}\",\"produit\":\"{p:04x}\",\"vitesse\":\"{vitesse}\",\"port\":{},\"blocs\":{}}},\"donnees\":{{\"inventaire\":\"JOURNAL.TXT\",\"pci_uefi\":\"COLLECTE.BIN\",\"journaux_services_complets\":null}},\"identifiants_apic\":[",
+        "{{\"schema\":\"NovaOS/Diagnostic/2\",\"session\":\"{}\",\"version_novaos\":\"{}\",\"version_sources\":\"{1}\",\"architecture\":\"x86_64\",\"cpu\":{cpu},\"verdict_passif\":{verdict},\"transport\":\"xhci-natif\",\"cle_usb\":{{\"vendeur\":\"{v:04x}\",\"produit\":\"{p:04x}\",\"vitesse\":\"{vitesse}\",\"port\":{},\"blocs\":{}}},\"donnees\":{{\"inventaire\":\"JOURNAL.TXT\",\"pci_uefi\":\"COLLECTE.BIN\",\"journaux_services_complets\":null}},\"identifiants_apic\":[",
         depot::session(o),
         env!("CARGO_PKG_VERSION"),
         o.port,

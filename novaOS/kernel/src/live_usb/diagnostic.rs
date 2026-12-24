@@ -43,7 +43,7 @@ pub(crate) fn exporter(
         write!(image, "{b:02x}").expect("String");
     }
     let mut rapport = format!(
-        "{{\"schema\":\"NovaOS/Diagnostic/2\",\"session\":\"{}\",\"version_novaos\":\"0.25.0\",\"version_sources\":\"{}\",\"image_sha256\":\"{}\",\"architecture\":\"x86_64\",\"cpu\":{},\"verdict_passif\":{},\"donnees\":{{\"inventaire\":\"JOURNAL.TXT\",\"pci_uefi\":\"COLLECTE.BIN\",\"journaux_services_complets\":null}}",
+        "{{\"schema\":\"NovaOS/Diagnostic/2\",\"session\":\"{}\",\"version_novaos\":\"{}\",\"version_sources\":\"{1}\",\"image_sha256\":\"{}\",\"architecture\":\"x86_64\",\"cpu\":{},\"verdict_passif\":{},\"donnees\":{{\"inventaire\":\"JOURNAL.TXT\",\"pci_uefi\":\"COLLECTE.BIN\",\"journaux_services_complets\":null}}",
         depot::session(&o),
         env!("CARGO_PKG_VERSION"),
         image,
