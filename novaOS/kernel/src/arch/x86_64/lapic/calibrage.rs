@@ -396,7 +396,7 @@ pub fn prepare() {
                         break;
                     }
                     if essai < ESSAIS {
-                        essai += 1;
+                        essai = refaire(essai, reason);
                         continue 'paire;
                     }
                     r.fail(reason);
@@ -404,7 +404,7 @@ pub fn prepare() {
                 if let Some((tsc, apic)) = previous {
                     if !consistent(tsc, r.tsc_hz) || !consistent(apic, r.lapic_hz) {
                         if essai < ESSAIS {
-                            essai += 1;
+                            essai = refaire(essai, 4);
                             continue 'paire;
                         }
                         r.fail(4);
@@ -458,4 +458,11 @@ pub fn prepare() {
     r.step = 5;
     r.finish_wait();
     r.show();
+}
+
+/// Numéro de la paire suivante. L'essai à l'écran montre chaque reprise.
+fn refaire(essai: usize, _raison: usize) -> usize {
+    #[cfg(feature = "etapes-ecran")]
+    crate::etapes::pose(false, format_args!("Mesure de l'horloge refaite, essai {} (erreur {_raison})", essai + 1));
+    essai + 1
 }

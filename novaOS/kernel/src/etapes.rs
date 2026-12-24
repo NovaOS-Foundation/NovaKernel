@@ -23,6 +23,8 @@ struct Affichage(UnsafeCell<Option<Page>>);
 unsafe impl Sync for Affichage {}
 static PAGE: Affichage = Affichage(UnsafeCell::new(None));
 static OCCUPE: AtomicBool = AtomicBool::new(false);
+/// Dessin interrompu par une panique : ne plus l'attendre, l'arrêt en serait retardé.
+static PERDU: AtomicBool = AtomicBool::new(false);
 /// Bilan affiché : plus aucune étape ne doit le recouvrir.
 static CLOS: AtomicBool = AtomicBool::new(false);
 pub(crate) static DEMONSTRATION: AtomicBool = AtomicBool::new(false);
@@ -32,7 +34,8 @@ fn page(f: impl FnOnce(&mut Option<Page>)) {
     let _irq = hal::interrupts::Guard::new();
     // Un autre processeur peut dessiner : l'attendre un peu, jamais sans fin, car
     // une panique peut avoir interrompu ce dessin.
-    for _ in 0..50_000_000 {
+    let tours = if PERDU.load(Ordering::Relaxed) { 1 } else { 50_000_000 };
+    for _ in 0..tours {
         if OCCUPE.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
             // Sûreté : le verrou est détenu et aucun appelant ne conserve la référence.
             f(unsafe { &mut *PAGE.0.get() });
@@ -41,6 +44,7 @@ fn page(f: impl FnOnce(&mut Option<Page>)) {
         }
         core::hint::spin_loop();
     }
+    PERDU.store(true, Ordering::Relaxed);
 }
 
 /// Texte borné, en ASCII : la police du démarrage n'est pas garantie au-delà.
@@ -188,11 +192,12 @@ pub(crate) fn attendre_saisie() {
     afficher("pret", None);
 }
 
-/// Une ligne non vide vient d'être tapée puis validée.
+/// Une ligne non vide vient d'être tapée puis validée. Tant que la réussite n'est
+/// pas acquise, chaque ligne recalcule le bilan : un service peut répondre tard.
 pub(crate) fn ligne_saisie() {
     static FAIT: AtomicBool = AtomicBool::new(false);
-    if !FAIT.swap(true, Ordering::Relaxed) {
-        afficher("texte recu", Some(true));
+    if !FAIT.load(Ordering::Relaxed) {
+        FAIT.store(afficher("texte recu", Some(true)), Ordering::Relaxed);
     }
 }
 
@@ -201,7 +206,8 @@ pub(crate) fn sans_saisie(cause: &str) {
     afficher(cause, Some(false));
 }
 
-fn afficher(console: &str, saisie: Option<bool>) {
+/// Rend vrai si la réussite est acquise.
+fn afficher(console: &str, saisie: Option<bool>) -> bool {
     let (active, protection) = crate::hardware::garde_dma::permanente::constat();
     let en_ligne = smp::ONLINE.load(Ordering::Acquire).count_ones() as usize;
     let (demo, stockage) = (DEMONSTRATION.load(Ordering::Acquire), STOCKAGE.load(Ordering::Acquire));
@@ -210,7 +216,7 @@ fn afficher(console: &str, saisie: Option<bool>) {
     let complet = en_ligne == smp::count() && demo && stockage;
     let verdict: &[u8] = match (active, complet, saisie) {
         (true, true, Some(true)) => b"ESSAI REUSSI : noyau ordinaire demarre, protection DMA active",
-        (true, true, None) => b"ESSAI EN ATTENTE : tape bonjour puis Entree",
+        (true, _, None) => b"ESSAI EN ATTENTE : tape bonjour puis Entree",
         (true, ..) => b"ESSAI PARTIEL : protection DMA active, demarrage incomplet",
         _ => b"ESSAI NON REUSSI : protection DMA absente ou perdue",
     };
@@ -227,4 +233,5 @@ fn afficher(console: &str, saisie: Option<bool>) {
     });
     CLOS.store(true, Ordering::Relaxed);
     hal::log(format_args!("ETAPES {}", core::str::from_utf8(verdict).unwrap_or("?")));
+    active && complet && saisie == Some(true)
 }
