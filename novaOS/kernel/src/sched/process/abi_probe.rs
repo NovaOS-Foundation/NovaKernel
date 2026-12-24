@@ -201,6 +201,7 @@ pub(crate) fn test() {
     assert_eq!(libre.join(), Outcome::Exit(24), "appels hors table sans filtre");
     hal::log(format_args!("ABI filtrage des appels OK"));
     // Aléa : fourni avec une source fiable, sinon refusé sans aucun octet.
+    crate::alea::verifier_sain();
     let fiable = crate::alea::fiable();
     let alea = spawn_image(DEMO, &19u64.to_le_bytes(), None, None).unwrap();
     assert_eq!(alea.join(), Outcome::Exit(if fiable { 19 } else { 119 }), "aléa des programmes");

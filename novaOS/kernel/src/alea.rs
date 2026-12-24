@@ -4,9 +4,10 @@
 //! sortie puis remplace la clé par un bloc frais, si bien qu’une clé volée ne
 //! permet pas de retrouver les sorties passées. La graine est le SHA-256 de
 //! toutes les sources disponibles au démarrage : générateur matériel (RDSEED,
-//! RDRAND ou RNDR), graine UEFI, glissements KASLR et HHDM tirés par Limine et
+//! RDRAND ou RNDR), identifiant de démarrage, glissements KASLR et HHDM tirés par Limine et
 //! gigue des compteurs de cycles. Le générateur matériel, s’il existe, est
-//! remélangé à chaque demande.
+//! remélangé à chaque demande. Lui seul autorise les tirages des programmes :
+//! l’identifiant de démarrage est public.
 use core::sync::atomic::{AtomicBool, Ordering};
 use sha2::{Digest, Sha256};
 
@@ -175,6 +176,15 @@ fn sain(tirages: &[Option<u64>]) -> bool {
     n >= 2 && tirages.iter().enumerate().all(|(i, v)| v.is_none() || !tirages[..i].contains(v))
 }
 
+/// Un générateur bloqué, même par alternance, doit être écarté. Appelé par la
+/// sonde ABI : le noyau n'a pas d'essais hôtes.
+pub(crate) fn verifier_sain() {
+    assert!(sain(&[Some(1), None, Some(2), Some(3)]));
+    for t in [&[None, None][..], &[Some(1), None], &[Some(7); 8], &[Some(1), Some(2), Some(1), Some(2)]] {
+        assert!(!sain(t), "générateur bloqué accepté");
+    }
+}
+
 /// Sources ayant contribué à la graine : 1 matériel, 2 identifiant de
 /// démarrage (public), 4 gigue.
 pub(crate) fn sources() -> u32 {
@@ -217,13 +227,6 @@ pub(crate) fn u64() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn generateur_bloque() {
-        assert!(super::sain(&[Some(1), None, Some(2), Some(3)]));
-        for t in [&[None, None][..], &[Some(1), None], &[Some(7); 8], &[Some(1), Some(2), Some(1), Some(2)]] {
-            assert!(!super::sain(t));
-        }
-    }
     #[test]
     fn rfc8439_bloc() {
         // RFC 8439 §2.3.2 avec un nonce non nul n’est pas reproductible ici ; on
