@@ -203,10 +203,10 @@ fn peer() {
 pub(crate) fn run() {
     let baseline = heap::audit(true);
     let slots = with(|s| s.audit());
-    let launch_client = {
+    let launch_client = |mode: u64| {
         let _guard = Guard::new();
         let image = include_bytes!(concat!(env!("OUT_DIR"), "/instance_sample.bin"));
-        let child = create_image(image, &8u64.to_le_bytes(), None, None).unwrap();
+        let child = create_image(image, &mode.to_le_bytes(), None, None).unwrap();
         with(|s| {
             let launcher = s.processes.get_mut(child.0);
             launcher.terminal = crate::terminal::LAUNCH;
@@ -214,7 +214,9 @@ pub(crate) fn run() {
         });
         child
     };
-    assert_eq!(launch_client.join(), Outcome::Exit(8));
+    assert_eq!(launch_client(8).join(), Outcome::Exit(8));
+    assert_eq!(launch_client(15).join(), Outcome::Exit(15));
+    hal::log(format_args!("INSTANCE filtre herite par le processus lance=OK"));
     hal::log(format_args!(
         "INSTANCE catalogue SPAWN principal et travailleur=OK"
     ));

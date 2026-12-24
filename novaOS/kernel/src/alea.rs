@@ -130,11 +130,13 @@ pub(crate) fn init(info: &crate::boot::MemoryInfo) {
     let mut h = Sha256::new();
     let mut sources = 0u32;
     h.update(b"NovaOS alea v1");
-    for _ in 0..8 {
-        if let Some(v) = materiel() {
-            h.update(v.to_le_bytes());
-            sources |= 1;
-        }
+    // Un générateur bloqué, même entre deux valeurs, ne compte pas comme source.
+    let tirages: [Option<u64>; 8] = core::array::from_fn(|_| materiel());
+    for v in tirages.iter().flatten() {
+        h.update(v.to_le_bytes());
+    }
+    if sain(&tirages) {
+        sources |= 1;
     }
     // Glissements KASLR et HHDM tirés par Limine : quelques bits chacun.
     for g in glissements {
@@ -152,7 +154,7 @@ pub(crate) fn init(info: &crate::boot::MemoryInfo) {
     avec(|e| *e = Some(Etat { cle: cle_depuis(&graine), compteur: 0, sources }));
 }
 
-/// Mélange une graine supplémentaire (époque de démarrage UEFI ou RNDR, boot_id).
+/// Mélange une graine supplémentaire (identifiant de démarrage, public).
 pub(crate) fn melanger(graine: &[u8], source: u32) {
     avec(|e| {
         let e = e.as_mut().expect("aléa noyau non amorcé");
@@ -167,9 +169,23 @@ pub(crate) fn melanger(graine: &[u8], source: u32) {
     });
 }
 
-/// Sources ayant contribué à la graine : 1 matériel, 2 UEFI, 4 gigue.
+/// Au moins deux tirages, tous différents.
+fn sain(tirages: &[Option<u64>]) -> bool {
+    let n = tirages.iter().flatten().count();
+    n >= 2 && tirages.iter().enumerate().all(|(i, v)| v.is_none() || !tirages[..i].contains(v))
+}
+
+/// Sources ayant contribué à la graine : 1 matériel, 2 identifiant de
+/// démarrage (public), 4 gigue.
 pub(crate) fn sources() -> u32 {
     avec(|e| e.as_ref().map_or(0, |e| e.sources))
+}
+
+/// Vrai si un générateur matériel sain a contribué. L'identifiant de démarrage
+/// ne compte pas : tout programme peut le lire. Avec la gigue et les glissements
+/// il suffit aux défenses du noyau, pas à des clés.
+pub(crate) fn fiable() -> bool {
+    sources() & 1 != 0
 }
 
 /// Remplit `sortie` d’octets imprévisibles. Panique si le générateur n’est pas amorcé.
@@ -201,6 +217,13 @@ pub(crate) fn u64() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn generateur_bloque() {
+        assert!(super::sain(&[Some(1), None, Some(2), Some(3)]));
+        for t in [&[None, None][..], &[Some(1), None], &[Some(7); 8], &[Some(1), Some(2), Some(1), Some(2)]] {
+            assert!(!super::sain(t));
+        }
+    }
     #[test]
     fn rfc8439_bloc() {
         // RFC 8439 §2.3.2 avec un nonce non nul n’est pas reproductible ici ; on

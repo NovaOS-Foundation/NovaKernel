@@ -187,7 +187,24 @@ pub(crate) fn test() {
         panic!("appel filtré accepté")
     };
     assert_eq!((f.trap, f.cause, f.address), ("ABI", "filtre", crate::abi::THREAD_ID));
+    // Hors table : refusé dès qu'une restriction est posée, même « tout permis »
+    // et quelle que soit la version. Sans restriction, simple erreur.
+    // Un appel retiré n'a aucun effet : le texte du mode 25 ne doit pas paraître.
+    for (mode, appel) in [(25u64, crate::abi::DEBUG_WRITE), (20, 0x1_0080u64), (21, 0x1_ffff), (22, 0x2_0001), (23, u64::MAX)] {
+        let filtre = spawn_image(DEMO, &mode.to_le_bytes(), None, None).unwrap();
+        let Outcome::Fault(f) = filtre.join() else {
+            panic!("appel hors table accepté")
+        };
+        assert_eq!((f.trap, f.cause, f.address), ("ABI", "filtre", appel));
+    }
+    let libre = spawn_image(DEMO, &24u64.to_le_bytes(), None, None).unwrap();
+    assert_eq!(libre.join(), Outcome::Exit(24), "appels hors table sans filtre");
     hal::log(format_args!("ABI filtrage des appels OK"));
+    // Aléa : fourni avec une source fiable, sinon refusé sans aucun octet.
+    let fiable = crate::alea::fiable();
+    let alea = spawn_image(DEMO, &19u64.to_le_bytes(), None, None).unwrap();
+    assert_eq!(alea.join(), Outcome::Exit(if fiable { 19 } else { 119 }), "aléa des programmes");
+    hal::log(format_args!("ABI alea sources={} fiable={fiable} OK", crate::alea::sources()));
     context::report_syscalls();
     assert_eq!(heap::audit(false), baseline);
     assert!(with(|s| s.processes.slots.iter().all(Option::is_none)));

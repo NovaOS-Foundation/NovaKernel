@@ -126,6 +126,18 @@ fn guard_page() {
     ));
 }
 
+/// Un fil pose la restriction, l'autre fil la subit à son appel suivant.
+fn shared_filter() {
+    let Outcome::Fault(fault) = launch(20, 0).join() else {
+        panic!("filtre non partagé entre fils")
+    };
+    assert_eq!(
+        (fault.trap, fault.cause, fault.address),
+        ("ABI", "filtre", crate::abi::THREAD_YIELD)
+    );
+    hal::log(format_args!("THREAD filtre partage entre fils OK"));
+}
+
 fn wait_for_two_words(pid: Pid) {
     until(|| {
         with(|s| {
@@ -289,6 +301,7 @@ pub(crate) fn run() {
     assert_eq!(notifying.join(), Outcome::Exit(0));
     observe_compute();
     guard_page();
+    shared_filter();
     destroy_waiters();
     concurrent_exits();
     let last = launch(6, 0);

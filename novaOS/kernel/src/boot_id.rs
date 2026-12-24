@@ -150,6 +150,7 @@ pub(crate) fn init() {
         assert!(EPOCH.initialiser(sample.map(|(words, _)| words), suite));
     }
     // La graine de démarrage (RDRAND, RNDR ou relais UEFI) enrichit aussi l’aléa noyau.
+    // Elle est publique : elle ne rend pas la source fiable (alea::fiable).
     if let Some(([lo, hi], _)) = sample {
         let mut graine = [0u8; 16];
         graine[..8].copy_from_slice(&lo.to_le_bytes());

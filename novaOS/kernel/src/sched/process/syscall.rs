@@ -42,6 +42,11 @@ fn random_fill(addr: u64, len: u64, zero: u64) -> Result<u64, u64> {
     if zero != 0 || !(1..=RANDOM_MAX as u64).contains(&len) {
         return Err(BAD_ARGUMENT);
     }
+    // Sans source fiable, aucun octet : un programme peut ignorer un
+    // avertissement, pas une erreur.
+    if !crate::alea::fiable() {
+        return Err(REFUSED);
+    }
     let mut buf = [0u8; RANDOM_MAX];
     let bytes = &mut buf[..len as usize];
     crate::alea::remplir(bytes);
@@ -53,6 +58,12 @@ fn random_fill(addr: u64, len: u64, zero: u64) -> Result<u64, u64> {
 /// v0.25.2 : bit d'un sélecteur ABI v1 dans le masque de filtrage, s'il en a un.
 pub(super) fn bit_filtre(id: u64) -> Option<u128> {
     (id >> 16 == u64::from(VERSION) && id & 0xffff < 128).then(|| 1u128 << (id & 0x7f))
+}
+
+/// Dès qu'une restriction est posée, un numéro hors de la table est refusé
+/// comme un appel retiré : un futur appel ne peut pas échapper au filtre.
+pub(super) fn permis(filtre: Option<u128>, id: u64) -> bool {
+    filtre.is_none_or(|m| bit_filtre(id).is_some_and(|b| m & b != 0))
 }
 
 /// Appels jamais retirés : sortie et restriction supplémentaire.
@@ -68,7 +79,7 @@ fn syscall_filter(bas: u64, haut: u64, zero: u64) -> Result<u64, u64> {
     let masque = u128::from(haut) << 64 | u128::from(bas) | filtre_minimal();
     with(|s| {
         let p = s.processes.get_mut(caller(s));
-        p.filtre &= masque;
+        p.filtre = Some(p.filtre.map_or(masque, |f| f & masque));
     });
     Ok(0)
 }
@@ -152,14 +163,14 @@ pub(crate) fn call(id: u64, args: [u64; 3], pc: u64, sp: u64, level: &'static st
         let stack = (member.layout.bottom..=member.layout.top).contains(&sp);
         let secondary = member.secondary;
         let filtre = s.processes.get(caller(s)).filtre;
-        if exec && stack && bit_filtre(id).is_none_or(|b| filtre & b != 0) {
+        if exec && stack && permis(filtre, id) {
             s.thread_mut(s.current()).in_syscall = true;
         }
         (exec, stack, secondary, filtre)
     });
-    // Appel retiré par SYSCALL_FILTER : le processus est terminé, sans réponse
+    // Appel retiré par SYSCALL_FILTER ou hors de sa table : le processus est terminé, sans réponse
     // qui permettrait de sonder le masque.
-    if bit_filtre(id).is_some_and(|b| filtre & b == 0) {
+    if !permis(filtre, id) {
         finish(
             Outcome::Fault(Fault { trap: "ABI", access: "appel", cause: "filtre", address: id, syndrome: 0 }),
             pc,
