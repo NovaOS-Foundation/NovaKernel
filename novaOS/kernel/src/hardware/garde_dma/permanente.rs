@@ -104,15 +104,13 @@ struct Prete {
     x2: bool,
 }
 
-/// Fonctions 1 à 7 sans fonction 0 : hors norme, mais possible sur le bus de la
-/// puce. Seul ce bus est assez petit pour être lu en entier.
-fn suivante_utile(bus: u16) -> bool {
-    bus == 0
-}
-
 /// Mémoire, cartes et fenêtres de ponts : tout ce qu'une adresse pourrait
-/// désigner si VT-d était contourné. Refuse une carte présente qu'aucune unité
-/// ne traduit. Lectures seulement.
+/// désigner si VT-d était contourné. Lectures seulement.
+///
+/// Seul le bus 0 est lu : juste après la sortie du firmware, lire derrière un
+/// port Thunderbolt fige un vrai PC. Les fenêtres d'un pont contiennent toutes
+/// les adresses de son aval. L'unité « toutes les autres fonctions », exigée à
+/// la lecture de la table, traduit les cartes que l'on ne voit pas ici.
 /// Rend aussi le nombre de premières plages qui sont de la mémoire.
 fn occupations(table: &Table) -> Result<(Vec<Plage>, usize), Refus> {
     let mut v = Vec::new();
@@ -129,51 +127,40 @@ fn occupations(table: &Table) -> Result<(Vec<Plage>, usize), Refus> {
         ajouter(&mut v, u.0, u.0.checked_add(4096).ok_or(Refus::Table)?)?;
     }
     let lire = |rid: u16, o: usize| pci_ports::port(rid, o, 4, None);
-    for bus in 0..256u16 {
-        etape(true, format_args!("Lecture des cartes, bus {bus:02x}"));
-        for dev in 0..32u16 {
-            for f in 0..8u16 {
-                let rid = bus << 8 | dev << 3 | f;
-                if lire(rid, 0) as u16 == 0xffff {
-                    if f == 0 && !suivante_utile(bus) {
-                        break;
-                    }
-                    continue;
-                }
-                etape(true, format_args!("Lecture de la carte {bus:02x}:{dev:02x}.{f}"));
-                let entete = lire(rid, 0xc) >> 16;
-                if entete & 0x7f != 1 && table.unite(rid).is_none() {
-                    return Err(Refus::Table);
-                }
-                let n = match entete & 0x7f { 0 => 6, 1 => 2, _ => 0 };
-                let mut i = 0;
-                while i < n {
-                    let b = lire(rid, 0x10 + 4 * i);
-                    if b & 1 == 0 {
-                        let mut base = u64::from(b & !15);
-                        if b & 6 == 4 {
-                            i += 1;
-                            base |= u64::from(lire(rid, 0x10 + 4 * i)) << 32;
-                        }
-                        if base != 0 {
-                            ajouter(&mut v, base, fin_naturelle(base))?;
-                        }
-                    }
+    // Lu en entier : une fonction 1 à 7 sans fonction 0 y est possible.
+    for rid in 0..256u16 {
+        if rid & 7 == 0 {
+            etape(true, format_args!("Lecture de la carte 00:{:02x}", rid >> 3));
+        }
+        if lire(rid, 0) as u16 == 0xffff {
+            continue;
+        }
+        let entete = lire(rid, 0xc) >> 16 & 0x7f;
+        let n = match entete { 0 => 6, 1 => 2, _ => 0 };
+        let mut i = 0;
+        while i < n {
+            let b = lire(rid, 0x10 + 4 * i);
+            if b & 1 == 0 {
+                let mut base = u64::from(b & !15);
+                if b & 6 == 4 {
                     i += 1;
+                    base |= u64::from(lire(rid, 0x10 + 4 * i)) << 32;
                 }
-                if entete & 0x7f == 1 {
-                    let p = lire(rid, 0x24);
-                    let haut = |o| if p & 15 == 1 { u64::from(lire(rid, o)) << 32 } else { 0 };
-                    let (a, b) = (
-                        haut(0x28) | u64::from(p & 0xfff0) << 16,
-                        haut(0x2c) | u64::from(p >> 16 & 0xfff0) << 16 | 0xf_ffff,
-                    );
-                    if a <= b {
-                        ajouter(&mut v, a, b.saturating_add(1))?;
-                    }
+                if base != 0 {
+                    ajouter(&mut v, base, fin_naturelle(base))?;
                 }
-                if f == 0 && entete & 0x80 == 0 {
-                    break;
+            }
+            i += 1;
+        }
+        if entete == 1 {
+            let (m, p) = (lire(rid, 0x20), lire(rid, 0x24));
+            let haut = |o| if p & 15 == 1 { u64::from(lire(rid, o)) << 32 } else { 0 };
+            for (a, b) in [
+                (u64::from(m & 0xfff0) << 16, u64::from(m >> 16 & 0xfff0) << 16 | 0xf_ffff),
+                (haut(0x28) | u64::from(p & 0xfff0) << 16, haut(0x2c) | u64::from(p >> 16 & 0xfff0) << 16 | 0xf_ffff),
+            ] {
+                if a <= b {
+                    ajouter(&mut v, a, b.saturating_add(1))?;
                 }
             }
         }
@@ -185,7 +172,7 @@ fn occupations(table: &Table) -> Result<(Vec<Plage>, usize), Refus> {
 fn preparer() -> Result<Prete, Etape> {
     let general = |refus| Etape { unite: UNITES_MAX, refus };
     etape(false, format_args!("Lecture de la table VT-d"));
-    let table = dmar_par(regles::lire_dmar_enumeree).map_err(general)?;
+    let table = dmar_par(regles::lire_dmar).map_err(general)?;
     let ram = memoire_vive().map_err(general)?;
     etape(false, format_args!("Lecture des cartes, {} unites VT-d", table.unites.len()));
     let (occupes, memoire) = occupations(&table).map_err(general)?;
@@ -197,6 +184,10 @@ fn preparer() -> Result<Prete, Etape> {
     for (unite, &(adresse, _)) in table.unites.iter().enumerate() {
         let ici = |refus| Etape { unite, refus };
         etape(false, format_args!("VT-d {unite} {adresse:x} lecture"));
+        for (port, _) in table.ports.iter().filter(|p| p.1 == unite) {
+            etape(false, format_args!("VT-d {unite} couvre le port {:02x}:{:02x}.{}", port >> 8, port >> 3 & 31, port & 7));
+            log(format_args!("GARDE DMA unite={unite} base={adresse:x} couvre le port {port:04x} et tout son aval"));
+        }
         let r = Region::map(adresse, SLOT + unite, 4096).map_err(|_| ici(Refus::Memoire))?;
         let (cap, ecap) = (r.r64(regles::CAP), r.r64(regles::ECAP));
         log(format_args!(
@@ -370,33 +361,50 @@ fn maitre(rid: u16) -> bool {
     c != 0xffff && c & 4 != 0
 }
 
-/// Rouvre les seuls ponts entre la racine et `rid`, que le chargeur a coupés.
-/// Les unités refusent déjà tout ce qui n'est pas accordé.
+/// Rouvre les seuls ponts entre la racine et `rid`, coupés au démarrage. Les
+/// unités refusent déjà tout ce qui n'est pas accordé. Descend de pont en pont :
+/// aucun bus étranger au chemin n'est lu.
 fn ouvrir_chemin(rid: u16) -> Result<(), Refus> {
-    let but = u32::from(rid >> 8);
-    for pont in 0..rid & 0xff00 {
-        if pont & 7 != 0 && pci_ports::port(pont & !7, 0xc, 4, None) & 0x80_0000 == 0
-            || pci_ports::port(pont, 0, 2, None) == 0xffff
-            || pci_ports::port(pont, 0xc, 4, None) >> 16 & 0x7f != 1
-        {
-            continue;
+    let but = rid >> 8;
+    let mut bus = 0;
+    while bus != but {
+        if bus != 0 {
+            log(format_args!("GARDE DMA lecture du bus {bus:02x}, vers {rid:04x}"));
         }
-        let bus = pci_ports::port(pont, 0x18, 4, None);
-        if !(bus >> 8 & 0xff..=bus >> 16 & 0xff).contains(&but) || maitre(pont) {
-            continue;
-        }
-        let c = pci_ports::port(pont, 4, 2, None);
-        pci_ports::port(pont, 4, 2, Some(c | 4));
+        let lire = |r: u16, o| pci_ports::port(r, o, 4, None);
+        let aval = |r: u16| (lire(r, 0x18) >> 8) as u8;
+        let Some(pont) = (bus << 8..=bus << 8 | 0xff).find(|&r| {
+            // Une fonction 1 à 7 n'existe que si la fonction 0 l'annonce.
+            (r & 7 == 0 || lire(r & !7, 0xc) & 0x80_0000 != 0)
+                && lire(r, 0) as u16 != 0xffff
+                && lire(r, 0xc) >> 16 & 0x7f == 1
+                && u16::from(aval(r)) > bus
+                && (u16::from(aval(r))..=(lire(r, 0x18) >> 16) as u16 & 0xff).contains(&but)
+        }) else {
+            log(format_args!("GARDE DMA {rid:04x} : aucun chemin depuis le bus 0, carte refusee"));
+            return Err(Refus::Table);
+        };
         if !maitre(pont) {
-            return Err(Refus::Protection);
+            let c = pci_ports::port(pont, 4, 2, None);
+            pci_ports::port(pont, 4, 2, Some(c | 4));
+            if !maitre(pont) {
+                return Err(Refus::Protection);
+            }
         }
+        bus = u16::from(aval(pont));
     }
     Ok(())
 }
 
-/// Prend le domaine de `rid`, vide et fermé. La carte doit être coupée.
+/// Prend le domaine de `rid`, vide et fermé. Une carte placée derrière un pont
+/// n'a pas été coupée par le noyau au démarrage : elle l'est ici.
 pub(crate) fn prendre(rid: u16) -> Result<Titre, Refus> {
     let _v = VERROU.lock();
+    let prise = ETAT.avec(|e| e.as_ref().is_some_and(|e| e.places.iter().any(|p| p.pris && p.d.rid() == rid)));
+    if rid >> 8 != 0 && !prise && maitre(rid) {
+        let c = pci_ports::port(rid, 4, 2, None);
+        pci_ports::port(rid, 4, 2, Some(c & !4));
+    }
     if maitre(rid) || pci_ports::port(rid, 0, 2, None) == 0xffff {
         return Err(Refus::Protection);
     }

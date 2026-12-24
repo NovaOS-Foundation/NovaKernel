@@ -177,9 +177,9 @@ fn ouvrir_ecrans(
             continue;
         }
         let ici = |refus| Etape { unite: r.unite, refus };
-        let classe = pci_ports::port(r.rid, 8, 4, None) >> 24;
-        // Seul l'écran intégré est sur le bus zéro.
-        let affichage = classe == 3 && r.rid >> 8 == 0;
+        // Seul l'écran intégré est sur le bus zéro. Aucun autre bus n'est lu.
+        let classe = if r.rid >> 8 == 0 { pci_ports::port(r.rid, 8, 4, None) >> 24 } else { 0xff };
+        let affichage = classe == 3;
         log(format_args!(
             "GARDE DMA reservation rid={:x} classe={classe:x} {:x}-{:x} {}",
             r.rid, r.plage.debut, r.plage.fin, if affichage { "ouverte" } else { "refusee" }

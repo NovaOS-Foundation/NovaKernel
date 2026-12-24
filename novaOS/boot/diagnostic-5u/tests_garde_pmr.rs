@@ -440,6 +440,7 @@ fn table_dmar() {
     let d = lire_dmar(&t).unwrap();
     assert_eq!(d.unites, [(0xfed9_0000, false), (0xfed8_4000, false), (0xfed9_1000, true)]);
     assert_eq!(d.ecartees, 1);
+    assert_eq!(d.ports, [(7 << 3, 1)]);
     assert_eq!(d.reservations, [
         Reservation { unite: 0, rid: 16, plage: Plage { debut: 0x6000_0000, fin: 0x6800_0000 } },
         Reservation { unite: 2, rid: 160, plage: Plage { debut: 0x5b00_0000, fin: 0x5b10_0000 } },

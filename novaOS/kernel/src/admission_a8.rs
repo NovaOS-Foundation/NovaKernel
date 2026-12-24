@@ -412,11 +412,13 @@ pub(super) fn capturer_avec_gel(
                 let obs=firmware::mmio::Observation{traces:&traces,carte:map,pas:*pas,unites:c,ecam:&infos.ecam,
                     ressources:inv.ressources,exclusions:&exclusions,pairs,
                     natif:inv.origines,fonctions:&inv.fonctions};
+                crate::etape_pose("Releve : pont hote");
                 let pont=obs.pont(&inv.fonctions);
                 pont_natif=pont.as_ref().map(|_|()).map_err(|e|*e);
                 let mut decodeurs = Err("pont hote non verifie");
                 if let Ok(ref h)=pont {
                     if inv.origines.is_some() {
+                        crate::etape_pose("Releve : cartes du bus 00");
                         #[cfg(target_os = "none")]
                         let bilan = crate::hardware::attribution_pci::recenser_sans_stockage(&obs, h);
                         #[cfg(not(target_os = "none"))]
@@ -425,6 +427,7 @@ pub(super) fn capturer_avec_gel(
                     }
                     #[cfg(feature = "novalogs-usb-natif")]
                     if let Ok((o,i)) = &usb {
+                        crate::etape_pose("Releve : controleur USB");
                         xhci = if let Some(m)=traces.veto_materiel() {
                             Err(m)
                         } else if traces.doute.get() {
@@ -437,6 +440,7 @@ pub(super) fn capturer_avec_gel(
                             firmware::mmio::Observation {natif:None,..obs}.xhci(h, &inv.fonctions[*i], o)
                         };
                     }
+                    crate::etape_pose("Releve : decodeurs du chipset");
                     decodeurs = if inv.diagnostic.is_some_and(|d| d.hote == 5) {
                         Err("MCHBAR illisible durant la remise EFI")
                     } else { obs.relever_decodeurs(h, &mut photo) };
@@ -461,6 +465,7 @@ pub(super) fn capturer_avec_gel(
                     .chain(c.unites.iter().filter(|&&p|!reseau(p))) {
                     registres.push((p, Err("unite non examinee")));
                 }
+                crate::etape_pose("Releve : unites VT-d");
                 obs.lot_drhd(pont.as_ref().ok(),decodeurs,&mut registres,|p|{
                     let desc=structures.as_ref().ok_or("declarations DRHD manquantes")?;
                     let (_,_,defaut)=desc.drhd.iter().find(|&&(seg,b,_)|seg==0 && b==p)
@@ -471,6 +476,7 @@ pub(super) fn capturer_avec_gel(
                 });
                 if let Ok(h)=&pont {
                     let complet=matches!(&inventaire_natif,Some(Ok(b)) if b.fonctions==inv.fonctions.len());
+                    crate::etape_pose("Releve : carte Ethernet");
                     obs.relever_mac(h, decodeurs, &photo, complet, &mut ethernet,
                         gel.take().map(|g| (g, c.affectations.as_slice(), registres.as_slice())))?;
                     use core::fmt::Write;

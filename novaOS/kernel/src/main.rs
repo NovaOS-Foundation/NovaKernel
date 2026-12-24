@@ -178,8 +178,6 @@ pub extern "C" fn nova_start() -> ! {
     hardware::garde_dma::permanente::demarrer();
     #[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
     live_video::jalon(live_video::MEMOIRE);
-    #[cfg(all(garde_permanente, feature = "live-smp-6b"))]
-    live_video::fin_pose();
     #[cfg(all(target_arch = "x86_64", feature = "live-logs-6c-qemu"))]
     #[cfg(not(feature = "novalogs-diagnostic-q35"))]
     live_usb::initialiser();
@@ -257,6 +255,9 @@ fn main_thread() {
     let collecte = (boot::qr_brut(), (!boot::sans_collecte()).then(|| boot::collecte_pci().ok_or("remise de collecte absente")));
     #[cfg(all(target_arch="x86_64",feature="vtd-natif-q35"))]
     let remise_vtd=boot::scenario().starts_with(b"vtd-natif-").then(hardware::physical_dma::banc_q35::capturer_dmar);
+    // Les étapes restent affichées pendant le relevé des cartes ci-dessus.
+    #[cfg(all(garde_permanente, feature = "live-smp-6b"))]
+    live_video::fin_pose();
     smp_stage!(Launch);
     crate::smp::launch();
     smp_stage!(Online);

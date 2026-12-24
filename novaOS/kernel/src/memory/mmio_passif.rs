@@ -685,11 +685,20 @@ impl Observation<'_> {
         let mut borne=None;
         let mut veto_local=None;
         let hote=(h.ident,h.classe_revision);
+        // Protection permanente : l'aval des ponts est coupé et aucun pilote ne
+        // l'a demandé. Le relevé s'arrête au bus 0, sans rien lire au-delà.
+        let mut locales=alloc::vec::Vec::new();
+        let attendues=if cfg!(garde_permanente) {
+            locales.try_reserve_exact(self.fonctions.len()).map_err(|_|"memoire releve PCIe")?;
+            locales.extend(self.fonctions.iter().filter(|f|f.segment==0 && f.bus==0).cloned());
+            &locales[..]
+        } else {self.fonctions};
         let bilan = natives::collecter_plan(
             &[(0, 0, h.plan.couverture(0).2)],
             &h.plan,
-            self.fonctions,
+            attendues,
             |a @ (seg, bus, devfn), p| {
+                if cfg!(garde_permanente) && bus!=0 {return Ok(None);}
                 en_cours=Some(a);
                 if devfn&7==0 {mf=false;zero_refuse=false;}
                 detail.set(None);
@@ -1142,6 +1151,7 @@ impl Observation<'_> {
         lire: impl FnOnce(&dyn Fn(usize) -> Option<u32>) -> Releve<T>,
     ) -> Releve<T> {
         if let Some(m)=self.traces.veto_materiel(){return Err(m)}
+        if cfg!(garde_permanente) && f.bus!=0 {return Err("carte derriere un pont coupe, non lue");}
         let page = h.plan.page(f.segment, f.bus, f.devfn)?;
         self.page_chipset(page, true, |va| {
             let d = |o: usize| {

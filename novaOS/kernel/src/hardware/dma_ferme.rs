@@ -3,11 +3,12 @@
 //! Le firmware peut laisser des contrôleurs (USB, stockage, réseau) en bus
 //! mastering après la remise : un tel maître pourrait encore écrire dans des
 //! cadres que NovaOS réemploie. Au démarrage, sur le BSP seul et avant le
-//! premier processus, le noyau parcourt la hiérarchie PCI du segment 0 et coupe
-//! le bit Bus Master Enable de chaque fonction terminale. Sous VT-d,
-//! il ne touche pas aux ponts ; sans VT-d, il les coupe aussi. Le chargeur
-//! NovaOS les a déjà coupés ; la garde permanente rouvre le seul chemin
-//! d'une carte admise.
+//! premier processus, le noyau coupe le bit Bus Master Enable de chaque fonction
+//! terminale. Sur PC, il ne lit que le bus 0 : lire derrière un port Thunderbolt
+//! juste après la sortie du firmware fige un vrai PC. Il y coupe aussi les ponts,
+//! ce qui arrête tout leur aval, même une carte branchée plus tard ou qui
+//! ignorerait son propre bit. La garde permanente rouvre le seul chemin d'une
+//! carte admise.
 //!
 //! Aucun pilote du profil ordinaire ne réactive le DMA hors d'un domaine IOMMU
 //! (garde VT-d permanente sur PC, virtio-iommu sur ArmVirt) : le transport bloc exige le
@@ -125,23 +126,23 @@ fn parcourir(bus: u8, ecrans: &[u16], protege: bool, bilan: &mut Bilan, vus: &mu
                 }
             } else {
                 bilan.ponts += 1;
-                // Sans VT-d, un pont coupé arrête aussi une carte branchée plus
-                // tard ou qui ignorerait son propre bit. Aucun pilote n'en a besoin.
-                #[cfg(target_arch = "x86_64")]
-                if !protege {
+                let numeros = lire(bus, dev, func, 0x18).unwrap_or(0);
+                let (secondaire, dernier) = ((numeros >> 8) as u8, (numeros >> 16) as u8);
+                if cfg!(target_arch = "x86_64") {
                     let c = lire(bus, dev, func, 4).map_or(0, |v| v as u16);
-                    etape(false, format_args!("Coupe {bus:02x}:{dev:02x}.{func} pont"));
-                    ecrire_commande(bus, dev, func, c & !BUS_MASTER);
+                    if c & BUS_MASTER != 0 {
+                        etape(false, format_args!("Coupe {bus:02x}:{dev:02x}.{func} pont"));
+                        let _ = ecrire_commande(bus, dev, func, c & !BUS_MASTER);
+                    }
                     if lire(bus, dev, func, 4).is_none_or(|v| v as u16 & BUS_MASTER != 0) {
                         bilan.ponts_ouverts += 1;
                     }
-                }
-                #[cfg(not(target_arch = "x86_64"))]
-                let _ = protege;
-                if let Some(secondaire) = lire(bus, dev, func, 0x18).map(|v| (v >> 8) as u8) {
+                    // L'aval est arrêté par son pont : il n'est jamais lu ici.
                     if secondaire > bus {
-                        parcourir(secondaire, ecrans, protege, bilan, vus);
+                        (secondaire..=dernier.max(secondaire)).for_each(|b| vus[usize::from(b) / 64] |= 1 << (b % 64));
                     }
+                } else if secondaire > bus {
+                    parcourir(secondaire, ecrans, protege, bilan, vus);
                 }
             }
             if func == 0 && entete & 0x80 == 0 {
@@ -152,23 +153,27 @@ fn parcourir(bus: u8, ecrans: &[u16], protege: bool, bilan: &mut Bilan, vus: &mu
 }
 
 /// Coupe le DMA hérité, sauf celui des `ecrans` que VT-d va borner à leur plage
-/// réservée. Une fonction qui garde le bus mastering arrête le démarrage, sauf
+/// réservée. Une carte ou un pont qui garde le bus mastering arrête le démarrage :
+/// une carte branchée plus tard derrière ce pont lirait toute la mémoire. Sauf
 /// si `protege` : VT-d est prêt et la bloquera par défaut juste après.
 pub(crate) fn fermer(ecrans: &[u16], protege: bool) {
     let mut bilan = Bilan::default();
     let mut vus = [0u64; 4];
     parcourir(0, ecrans, protege, &mut bilan, &mut vus);
-    // Un PC peut avoir d'autres bus racines, qu'aucun pont n'annonce.
+    // Un PC peut avoir d'autres bus racines, qu'aucun pont n'annonce. VT-d les
+    // bloque ; sans lui, il faut les lire. L'aval des ponts coupés est exclu.
     #[cfg(target_arch = "x86_64")]
-    for bus in 1..=255u8 {
-        parcourir(bus, ecrans, protege, &mut bilan, &mut vus);
+    if !protege {
+        for bus in 1..=255u8 {
+            parcourir(bus, ecrans, protege, &mut bilan, &mut vus);
+        }
     }
     log(format_args!(
         "DMA ferme par defaut : fonctions={} maitres_coupes={} ponts={} echecs={} ponts_puce_laisses={} ponts_ouverts={}",
         bilan.fonctions, bilan.coupees, bilan.ponts, bilan.echecs, bilan.laisses, bilan.ponts_ouverts
     ));
     assert!(
-        protege || bilan.echecs == 0 || bilan.fonctions == 0,
-        "DMA : un maître de bus hérité du firmware n'a pas pu être coupé. NovaOS refuse de démarrer"
+        protege || (bilan.echecs == 0 && bilan.ponts_ouverts == 0) || bilan.fonctions == 0,
+        "DMA : une carte ou un pont hérité du firmware n'a pas pu être coupé. NovaOS refuse de démarrer"
     );
 }

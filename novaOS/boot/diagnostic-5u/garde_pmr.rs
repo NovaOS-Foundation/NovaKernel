@@ -325,6 +325,9 @@ pub struct Table {
     pub ecartees: usize,
     /// Fonctions du bus rattachées à une unité par une portée directe.
     pub directes: Vec<(u16, usize)>,
+    /// Ponts du bus zéro (ports Thunderbolt, par exemple) dont une unité
+    /// traduit tout l'aval, cartes branchées plus tard comprises.
+    pub ports: Vec<(u16, usize)>,
 }
 
 impl Table {
@@ -361,6 +364,19 @@ fn enregistrements(t: &[u8]) -> Option<Vec<(u16, &[u8])>> {
     Some(v)
 }
 
+/// RID des portées directes d'un genre : 1, carte ; 2, pont et tout son aval.
+fn portees_de(mut s: &[u8], genre: u8) -> Option<Vec<u16>> {
+    let mut v = Vec::new();
+    while !s.is_empty() {
+        let p = s.get(..usize::from(*s.get(1)?)).filter(|p| p.len() >= 8)?;
+        if p[0] == genre && p.len() == 8 && p[6] < 32 && p[7] < 8 {
+            ajouter(&mut v, u16::from(p[5]) << 8 | u16::from(p[6]) << 3 | u16::from(p[7])).ok()?;
+        }
+        s = &s[p.len()..];
+    }
+    Some(v)
+}
+
 /// RID des portées « endpoint » directes et présence d'autres portées.
 fn portees(mut s: &[u8]) -> Option<(Vec<u16>, bool)> {
     let (mut v, mut autres) = (Vec::new(), false);
@@ -390,8 +406,7 @@ pub fn lire_dmar(t: &[u8]) -> Result<Table, Refus> {
 }
 
 /// Même lecture, mais une table qui énumère ses fonctions sans unité par
-/// défaut est admise. L'appelant doit alors refuser toute fonction présente
-/// pour laquelle `Table::unite` ne rend rien.
+/// défaut est admise. Réservé aux essais : le noyau exige l'unité par défaut.
 pub fn lire_dmar_enumeree(t: &[u8]) -> Result<Table, Refus> {
     if t.get(..4) != Some(b"DMAR")
         || t.get(4..8).is_none_or(|n| u32::from_le_bytes(n.try_into().unwrap()) as usize != t.len())
@@ -399,7 +414,7 @@ pub fn lire_dmar_enumeree(t: &[u8]) -> Result<Table, Refus> {
         return Err(Refus::Table);
     }
     let liste = enregistrements(t).ok_or(Refus::Table)?;
-    let mut table = Table { unites: Vec::new(), reservations: Vec::new(), ecartees: 0, directes: Vec::new() };
+    let mut table = Table { unites: Vec::new(), reservations: Vec::new(), ecartees: 0, directes: Vec::new(), ports: Vec::new() };
     let mut directes: Vec<(u16, usize)> = Vec::new();
     for &(genre, r) in &liste {
         if genre != 0 {
@@ -416,6 +431,9 @@ pub fn lire_dmar_enumeree(t: &[u8]) -> Result<Table, Refus> {
         }
         for rid in portees(&r[16..]).ok_or(Refus::Table)?.0 {
             ajouter(&mut directes, (rid, table.unites.len())).map_err(|_| Refus::Memoire)?;
+        }
+        for rid in portees_de(&r[16..], 2).ok_or(Refus::Table)? {
+            ajouter(&mut table.ports, (rid, table.unites.len())).map_err(|_| Refus::Memoire)?;
         }
         ajouter(&mut table.unites, (base, r[4] & 1 != 0)).map_err(|_| Refus::Memoire)?;
     }
