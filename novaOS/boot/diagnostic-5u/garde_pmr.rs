@@ -70,6 +70,8 @@ pub trait Registres {
     fn ecrire64(&mut self, unite: usize, o: usize, v: u64);
     /// Rappelle `pret` jusqu'à vrai ou jusqu'à la borne de temps.
     fn attendre(&mut self, pret: impl FnMut(&mut Self) -> bool) -> bool;
+    /// Appelé juste avant chaque opération de la pose, pour situer un gel.
+    fn etape(&mut self, _unite: usize, _quoi: &'static str) {}
 }
 
 /// Mémoire vive [debut, fin[.
@@ -185,21 +187,26 @@ pub fn en_vigueur(r: &mut impl Registres, u: usize, racine: u64) -> bool {
 fn prendre(r: &mut impl Registres, u: usize, a: &Attendu) -> Result<(), Refus> {
     // Interruptions remappées puis file héritées du firmware : leurs tables
     // ne nous appartiennent pas. L'invalidation par registres exige QIE nul.
+    r.etape(u, "lecture de l'etat");
     if r.lire32(u, GSTS) & IRE != 0 {
+        r.etape(u, "arret du remappage herite");
         commander(r, u, 0, IRE)?;
     }
     if r.lire32(u, GSTS) & QIE != 0 {
+        r.etape(u, "arret de la file heritee");
         if !r.attendre(|r| r.lire64(u, IQH) == r.lire64(u, IQT)) {
             return Err(Refus::Delai);
         }
         commander(r, u, 0, QIE)?;
     }
+    r.etape(u, "racine NovaOS");
     r.ecrire64(u, RTADDR, a.racine);
     if r.lire64(u, RTADDR) != a.racine {
         return Err(Refus::Relecture);
     }
     commander(r, u, RTP, 0)?;
     // Cache de contextes, puis IOTLB, tous deux globaux, drainage si offert.
+    r.etape(u, "vidage des caches");
     r.ecrire64(u, CCMD, 1 << 63 | 1 << 61);
     if !r.attendre(|r| r.lire64(u, CCMD) >> 63 == 0) {
         return Err(Refus::Delai);
@@ -218,6 +225,7 @@ fn prendre(r: &mut impl Registres, u: usize, a: &Attendu) -> Result<(), Refus> {
         return Err(Refus::Relecture);
     }
     if r.lire32(u, GSTS) & TE == 0 {
+        r.etape(u, "traduction active");
         commander(r, u, TE, 0)?;
     }
     if !en_vigueur(r, u, a.racine) {
@@ -285,6 +293,7 @@ pub fn relayer(
         if a.exempte || a.libre && (r.lire64(u, CAP) & 3 << 5 == 0 || r.lire32(u, PMEN) & PMR_ACTIVES == 0) {
             continue;
         }
+        r.etape(u, "retrait des regions du chargeur");
         r.ecrire32(u, PMEN, 0);
         if !r.attendre(|r| r.lire32(u, PMEN) & PMR_ACTIVES == 0) {
             return Err(ici(u)(Refus::Delai));

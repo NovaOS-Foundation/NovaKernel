@@ -78,6 +78,10 @@ impl Registres for Unites<'_> {
     fn attendre(&mut self, mut pret: impl FnMut(&mut Self) -> bool) -> bool {
         wait(|| pret(self)).is_ok()
     }
+    #[cfg(all(garde_permanente, feature = "live-smp-6b"))]
+    fn etape(&mut self, u: usize, quoi: &'static str) {
+        crate::live_video::pose(false, format_args!("VT-d {u} {quoi}"));
+    }
 }
 
 /// Cadres DMA épinglés pour toujours : ils portent la racine active.

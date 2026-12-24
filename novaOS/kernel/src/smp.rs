@@ -172,6 +172,8 @@ pub(crate) fn shutdown(reason: &str, details: core::fmt::Arguments<'_>) -> ! {
             write(details);
         }
     }
+    #[cfg(all(garde_permanente, feature = "live-smp-6b"))]
+    crate::live_video::cause_pose(details);
     let start = hal::timer::counter();
     let budget = arch::stop_budget();
     while ACK.load(Ordering::Acquire) & online != online {

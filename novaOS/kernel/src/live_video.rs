@@ -138,6 +138,118 @@ pub(crate) fn details(stage: &str, started: u64, scheduled: u64, arrived: u64, d
     });
 }
 
+/// Étapes de la pose de la protection DMA, écrites avant chaque opération : si
+/// la machine se fige, la ligne au plus grand numéro la nomme. Sous la liste des
+/// processeurs, une ligne réécrite sur place, puis au plus 24 lignes tournantes.
+#[cfg(all(garde_permanente, feature = "live-smp-6b"))]
+pub(crate) fn pose(sur_place: bool, args: core::fmt::Arguments<'_>) {
+    use core::fmt::Write;
+    static NUMERO: AtomicU64 = AtomicU64::new(0);
+    struct Texte([u8; 60], usize);
+    impl Write for Texte {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            for c in s.bytes().take(self.0.len() - self.1) {
+                self.0[self.1] = if c.is_ascii() { c } else { b'?' };
+                self.1 += 1;
+            }
+            Ok(())
+        }
+    }
+    let base = 9 + crate::smp::count().div_ceil(2);
+    let mut t = Texte([0; 60], 0);
+    if POSE_FINIE.load(Ordering::Relaxed) {
+        return;
+    }
+    let n = if sur_place {
+        let _ = t.write_str("-- ");
+        0
+    } else {
+        let n = NUMERO.fetch_add(1, Ordering::Relaxed) as usize;
+        let _ = write!(t, "{:02} ", n + 1);
+        n
+    };
+    let _ = t.write_fmt(args);
+    surface(|slot| {
+        if let Some(s) = slot {
+            if sur_place {
+                return ligne(s, base, &t.0[..t.1]);
+            }
+            let lignes = lignes_pose(s, base);
+            // Une lecture terminée ne doit pas passer pour l'étape en cours.
+            ligne(s, base, b"");
+            ligne(s, base + 1 + n % lignes, &t.0[..t.1]);
+            // La ligne vide qui suit sépare la plus récente de la plus ancienne.
+            if lignes > 1 {
+                ligne(s, base + 1 + (n + 1) % lignes, b"");
+            }
+        }
+    });
+    // Si l'opération annoncée éteint l'image, la ligne aura été affichée.
+    if !sur_place {
+        pause_pose(150_000_000);
+    }
+}
+/// Cycles, environ 50 ms pour 150 millions. Bornée par le seul compteur du processeur.
+#[cfg(all(garde_permanente, feature = "live-smp-6b"))]
+pub(crate) fn pause_pose(cycles: u64) {
+    let debut = crate::hal::timer::counter();
+    while crate::hal::timer::counter().wrapping_sub(debut) < cycles {
+        core::hint::spin_loop();
+    }
+}
+#[cfg(all(garde_permanente, feature = "live-smp-6b"))]
+static POSE_FINIE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Arrêt pendant la pose : sa cause suit la dernière étape, en cinq lignes au plus.
+#[cfg(all(garde_permanente, feature = "live-smp-6b"))]
+pub(crate) fn cause_pose(args: core::fmt::Arguments<'_>) {
+    struct Suite([u8; 57], usize, usize);
+    impl Suite {
+        fn vider(&mut self) {
+            if self.1 != 0 && self.2 < 5 {
+                pose(false, format_args!("{}", core::str::from_utf8(&self.0[..self.1]).unwrap_or("?")));
+                self.2 += 1;
+            }
+            self.1 = 0;
+        }
+    }
+    impl core::fmt::Write for Suite {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            for c in s.chars() {
+                self.0[self.1] = match c {
+                    'é' | 'è' | 'ê' => b'e',
+                    'à' => b'a',
+                    ' '..='~' => c as u8,
+                    _ => b' ',
+                };
+                self.1 += 1;
+                if self.1 == self.0.len() {
+                    self.vider();
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut t = Suite([0; 57], 0, 0);
+    let _ = core::fmt::write(&mut t, args);
+    t.vider();
+}
+#[cfg(all(garde_permanente, feature = "live-smp-6b"))]
+fn lignes_pose(s: &mut Screen, base: usize) -> usize {
+    let pas = s.police().ligne().max(13);
+    (s.height / pas).saturating_sub(base + 1).clamp(1, 24)
+}
+/// Pose finie : la place revient aux étapes suivantes.
+#[cfg(all(garde_permanente, feature = "live-smp-6b"))]
+pub(crate) fn fin_pose() {
+    let base = 9 + crate::smp::count().div_ceil(2);
+    POSE_FINIE.store(true, Ordering::Relaxed);
+    surface(|slot| {
+        if let Some(s) = slot {
+            (base..=base + lignes_pose(s, base)).for_each(|i| ligne(s, i, b""));
+        }
+    });
+}
+
 #[cfg(feature = "live-apic-6b1")]
 pub(crate) fn calibration(lignes: &[core::fmt::Arguments<'_>]) {
     surface(|slot| {

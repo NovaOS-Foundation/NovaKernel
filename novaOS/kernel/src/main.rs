@@ -98,7 +98,9 @@ pub extern "C" fn nova_start() -> ! {
     live_video::debut();
     smp::discover();
     smp_stage!(Topology);
+    etape_pose("Interruptions du noyau");
     hal::init();
+    etape_pose("Protections du processeur");
     #[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
     if boot::scenario() != b"smp-test" {
         live_video::refus(3);
@@ -120,6 +122,7 @@ pub extern "C" fn nova_start() -> ! {
     canaris::graine();
     #[cfg(target_arch = "aarch64")]
     arch::cfi::preparer();
+    etape_pose("Memoire du noyau");
     // Sûreté : unique appel au point d’entrée Limine, sans AP ni allocateur antérieur.
     let mut memory = unsafe { memory::Memory::init(info) }
         .unwrap_or_else(|error| {
@@ -162,6 +165,7 @@ pub extern "C" fn nova_start() -> ! {
     let kernel_space = memory.space_id();
     #[cfg(all(target_arch = "x86_64", feature = "live-logs-6c"))]
     live_logs::event(live_logs::PAGES_LIBRES, [memory.free_pages(), 0, 0, 0]);
+    etape_pose("Tas du noyau");
     heap::install(memory);
     // Avant l'ordonnanceur : aucune interruption n'a encore été servie.
     #[cfg(all(target_arch = "x86_64", feature = "garde-dma-pmr"))]
@@ -174,6 +178,8 @@ pub extern "C" fn nova_start() -> ! {
     hardware::garde_dma::permanente::demarrer();
     #[cfg(all(target_arch = "x86_64", feature = "live-video-6a"))]
     live_video::jalon(live_video::MEMOIRE);
+    #[cfg(all(garde_permanente, feature = "live-smp-6b"))]
+    live_video::fin_pose();
     #[cfg(all(target_arch = "x86_64", feature = "live-logs-6c-qemu"))]
     #[cfg(not(feature = "novalogs-diagnostic-q35"))]
     live_usb::initialiser();
@@ -190,6 +196,12 @@ pub extern "C" fn nova_start() -> ! {
     #[cfg(target_arch = "x86_64")]
     log(format_args!("CFI : IBT={} canaris=actifs", arch::cfi::etat()));
     sched::start(main_thread, kernel_space)
+}
+
+/// Repère à l'écran du diagnostic, avant l'opération nommée.
+fn etape_pose(_quoi: &str) {
+    #[cfg(all(garde_permanente, feature = "live-smp-6b"))]
+    live_video::pose(false, format_args!("{_quoi}"));
 }
 
 fn main_thread() {

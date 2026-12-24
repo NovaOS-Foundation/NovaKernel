@@ -87,6 +87,12 @@ pub(crate) fn constat() -> (bool, alloc::string::String) {
     }
 }
 
+/// Avant chaque opération, pour situer un gel sur une photo.
+fn etape(_sur_place: bool, _args: core::fmt::Arguments<'_>) {
+    #[cfg(feature = "live-smp-6b")]
+    crate::live_video::pose(_sur_place, _args);
+}
+
 struct Prete {
     regs: Vec<Region>,
     attendus: Vec<Attendu>,
@@ -124,6 +130,7 @@ fn occupations(table: &Table) -> Result<(Vec<Plage>, usize), Refus> {
     }
     let lire = |rid: u16, o: usize| pci_ports::port(rid, o, 4, None);
     for bus in 0..256u16 {
+        etape(true, format_args!("Lecture des cartes, bus {bus:02x}"));
         for dev in 0..32u16 {
             for f in 0..8u16 {
                 let rid = bus << 8 | dev << 3 | f;
@@ -133,6 +140,7 @@ fn occupations(table: &Table) -> Result<(Vec<Plage>, usize), Refus> {
                     }
                     continue;
                 }
+                etape(true, format_args!("Lecture de la carte {bus:02x}:{dev:02x}.{f}"));
                 let entete = lire(rid, 0xc) >> 16;
                 if entete & 0x7f != 1 && table.unite(rid).is_none() {
                     return Err(Refus::Table);
@@ -176,15 +184,19 @@ fn occupations(table: &Table) -> Result<(Vec<Plage>, usize), Refus> {
 /// Tout ce qui peut faire renoncer. Aucune écriture dans une unité VT-d.
 fn preparer() -> Result<Prete, Etape> {
     let general = |refus| Etape { unite: UNITES_MAX, refus };
+    etape(false, format_args!("Lecture de la table VT-d"));
     let table = dmar_par(regles::lire_dmar_enumeree).map_err(general)?;
     let ram = memoire_vive().map_err(general)?;
+    etape(false, format_args!("Lecture des cartes, {} unites VT-d", table.unites.len()));
     let (occupes, memoire) = occupations(&table).map_err(general)?;
+    etape(false, format_args!("Mode des interruptions"));
     let x2 = crate::arch::mode_irq_ethernet().ok_or(general(Refus::Capacite))?;
     let mut tables = Tables(Vec::new());
     let (mut regs, mut attendus): (Vec<Region>, Vec<Attendu>) = (Vec::new(), Vec::new());
     let mut base = None;
     for (unite, &(adresse, _)) in table.unites.iter().enumerate() {
         let ici = |refus| Etape { unite, refus };
+        etape(false, format_args!("VT-d {unite} {adresse:x} lecture"));
         let r = Region::map(adresse, SLOT + unite, 4096).map_err(|_| ici(Refus::Memoire))?;
         let (cap, ecap) = (r.r64(regles::CAP), r.r64(regles::ECAP));
         log(format_args!(
@@ -220,8 +232,10 @@ fn preparer() -> Result<Prete, Etape> {
     interdites.drain(..memoire);
     interdites.try_reserve(ram.len()).map_err(|_| general(Refus::Memoire))?;
     interdites.extend(ram.iter().map(|p| Plage { debut: p.debut, fin: p.fin }));
+    etape(false, format_args!("Plage de l'ecran"));
     let ecrans = ouvrir_ecrans(&table, &regs, &mut attendus, &mut tables, &interdites)?;
     tables.vider();
+    etape(false, format_args!("Examen des unites VT-d"));
     regles::examiner(&mut Unites(&regs), &attendus, &ram)?;
     Ok(Prete { regs, attendus, ram, tables, table, base, ecrans, x2 })
 }
@@ -243,9 +257,20 @@ fn continuite(regs: &[Region]) -> bool {
 /// l'ordonnanceur et les autres processeurs. Le tas du noyau existe déjà : sans
 /// le chargeur NovaOS, une carte restée active a pu y écrire jusqu'ici.
 pub(crate) fn demarrer() {
+    let mut r = [0u8; RAPPORT];
+    if boot::remise_garde(&mut r) {
+        let n = |o: usize| u16::from_le_bytes([r[o], r[o + 1]]);
+        etape(false, format_args!("Chargeur : etat {} coupees {} restees {} ponts {}", n(24), n(56), n(58), n(60)));
+    } else {
+        etape(false, format_args!("Chargeur : aucun compte rendu"));
+    }
     let p = match preparer() {
         Ok(p) => p,
         Err(e) => {
+            etape(false, format_args!("VT-d refuse {e:?}"));
+            // L'écran intégré va être coupé aussi : laisser le temps de lire.
+            #[cfg(feature = "live-smp-6b")]
+            crate::live_video::pause_pose(15_000_000_000);
             super::super::dma_ferme::fermer(&[], false);
             #[cfg(feature = "novalogs-usb-ecriture")]
             ISSUE.avec(|i| *i = Some(Err(Etape { unite: e.unite, refus: e.refus })));
@@ -257,7 +282,9 @@ pub(crate) fn demarrer() {
     };
     // Les cartes d'abord : les unités ne protègent encore rien. L'écran intégré
     // garde son balayage, que sa seule plage réservée bornera juste après.
+    etape(false, format_args!("Coupure des cartes, ecrans gardes {}", p.ecrans.len()));
     super::super::dma_ferme::fermer(&p.ecrans, true);
+    etape(false, format_args!("Relecture des unites VT-d"));
     let continu = continuite(&p.regs);
     let unites = p.regs.len();
     // Désormais référencées par le matériel : jamais rendues.
@@ -273,15 +300,19 @@ pub(crate) fn demarrer() {
     if let Err(e) = fermer_interruptions(p.x2) {
         panic!("Garde DMA : interruptions non fermées, {e:?}");
     }
+    etape(false, format_args!("Journal des refus"));
     INSTALLEES.avec(|v| for i in v {
         if let Err(e) = irq_carte::masquer_fautes(&mut Unites(core::slice::from_ref(&i.regs)), 0) {
             panic!("Garde DMA : journal des refus, {e:?}");
         }
     });
+    etape(false, format_args!("Interruptions en attente"));
     let Some(jetees) = crate::arch::solder_interruptions() else {
         panic!("Garde DMA : interruption forgée avant la fermeture");
     };
+    etape(false, format_args!("Controle final"));
     assert!(intacte(), "Garde DMA : traduction perdue après la pose");
+    etape(false, format_args!("Protection DMA posee"));
     ETAT.avec(|e| *e = Some(Etat { base: p.base, table: p.table, places: Vec::new(), etrangers: 0 }));
     #[cfg(feature = "novalogs-usb-ecriture")]
     ISSUE.avec(|i| *i = Some(Ok((unites, p.ecrans.len(), continu))));

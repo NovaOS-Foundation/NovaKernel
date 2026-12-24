@@ -233,11 +233,13 @@ pub fn fermer(
         }
     }
     for (u, &racine) in racines.iter().enumerate() {
+        r.etape(u, "tables d'interruptions en memoire");
         let mut cadre = || m.nouveau().ok_or(ici(u)(Refus::Memoire));
         let (table, file, etat) = (cadre()?, cadre()?, cadre()?);
         let mut x = Unite { racine, table, file, etat, queue: 0, sequence: 0, x2 };
         m.vider();
         let suite = (|| {
+            r.etape(u, "file de commandes");
             r.ecrire64(u, IQT, 0);
             r.ecrire64(u, IQA, file);
             commander(r, u, QIE)?;
@@ -245,12 +247,14 @@ pub fn fermer(
             if r.lire64(u, IQA) != file || r.lire64(u, IQH) != 0 {
                 return Err(Refus::Relecture);
             }
+            r.etape(u, "table d'interruptions vide");
             r.ecrire64(u, IRTA, x.irta());
             if r.lire64(u, IRTA) != x.irta() {
                 return Err(Refus::Relecture);
             }
             commander(r, u, IRTP)?;
             invalider(r, m, u, &mut x)?;
+            r.etape(u, "filtrage des interruptions");
             commander(r, u, IRE)?;
             if en_vigueur(r, u, &x) { Ok(()) } else { Err(Refus::Relecture) }
         })();
