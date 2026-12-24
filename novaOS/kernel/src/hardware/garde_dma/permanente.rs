@@ -13,6 +13,9 @@ use crate::sched::sync::Mutex;
 use novaos_vtd_multi::domaine::{Domaine, PREMIER_NUMERO};
 use regles::{Table, adresse_vide, fin_naturelle};
 
+#[cfg(pose_ecran)]
+pub(crate) mod refus;
+
 struct Etat {
     base: u64,
     table: Table,
@@ -35,7 +38,10 @@ impl Etat {
     fn recolter(&mut self, i: &Installee, unite: usize) -> Option<()> {
         let mut r = Unites(core::slice::from_ref(&i.regs));
         let (places, etrangers) = (&mut self.places, &mut self.etrangers);
-        let perdus = irq_carte::recolter(&mut r, 0, i.irq.as_ref()?, |rid| {
+        let perdus = irq_carte::recolter_brut(&mut r, 0, i.irq.as_ref()?, |_r, _o, haut| {
+            let rid = haut as u16;
+            #[cfg(pose_ecran)]
+            refus::noter(unite, _r.lire64(0, _o), haut);
             if let Some(p) = places.iter_mut().find(|p| p.pris && p.d.rid() == rid) {
                 p.refus += 1;
             } else {
@@ -45,6 +51,10 @@ impl Etat {
                 }
             }
         })?;
+        #[cfg(pose_ecran)]
+        if perdus {
+            refus::deborder(unite);
+        }
         if perdus {
             places.iter_mut().filter(|p| p.unite == unite).for_each(|p| p.perdu = true);
         }
@@ -300,6 +310,8 @@ pub(crate) fn demarrer() {
     etape(false, format_args!("Relecture des unites VT-d"));
     let continu = continuite(&p.regs);
     let unites = p.regs.len();
+    #[cfg(pose_ecran)]
+    refus::ouvrir(&p.regs);
     // Désormais référencées par le matériel : jamais rendues.
     TABLES.avec(|t| *t = p.tables);
     if let Err(e) = regles::relayer(&mut Unites(&p.regs), &p.attendus, &p.ram) {
@@ -326,7 +338,12 @@ pub(crate) fn demarrer() {
     etape(false, format_args!("Controle final"));
     assert!(intacte(), "Garde DMA : traduction perdue après la pose");
     etape(false, format_args!("Protection DMA posee"));
-    ETAT.avec(|e| *e = Some(Etat { base: p.base, table: p.table, places: Vec::new(), etrangers: 0 }));
+    // Les refus déjà lus pendant la pose restent comptés.
+    #[cfg(pose_ecran)]
+    let etrangers = refus::fin_pose();
+    #[cfg(not(pose_ecran))]
+    let etrangers = 0;
+    ETAT.avec(|e| *e = Some(Etat { base: p.base, table: p.table, places: Vec::new(), etrangers }));
     #[cfg(pose_ecran)]
     ISSUE.avec(|i| *i = Some(Ok((unites, p.ecrans.len(), continu))));
     log(format_args!(

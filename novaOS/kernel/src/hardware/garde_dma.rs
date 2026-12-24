@@ -80,6 +80,7 @@ impl Registres for Unites<'_> {
     }
     #[cfg(pose_ecran)]
     fn etape(&mut self, u: usize, quoi: &'static str) {
+        permanente::refus::moment_pose(u, quoi);
         crate::pas_a_pas::pose(false, format_args!("VT-d {u} {quoi}"));
     }
 }

@@ -1125,7 +1125,40 @@ fn photographie(inv:&Capture, mut ligne:impl FnMut(&str)) {
     ligne("Pilotes actifs 0 | DMA non attribue");
 }
 
+/// Carte d'après le relevé déjà fait : aucune lecture PCI ici. L'IOAPIC et le
+/// HPET écrivent sous une identité déclarée par la table VT-d.
+#[cfg(pose_ecran)]
+fn nommer(inv: Option<&Capture>, rid: u16) -> alloc::string::String {
+    let Some(inv) = inv else { return "releve absent".into() };
+    let mut nom = match inv.fonctions.iter().find(|f| f.segment == 0 && u16::from_be_bytes([f.bus, f.devfn]) == rid) {
+        None => alloc::string::String::from("absente du releve PCI"),
+        Some(f) => format!("{:04x}:{:04x} {}", f.ident as u16, f.ident >> 16, match f.classe_pci() >> 8 {
+            0x0300 | 0x0302 | 0x0380 => "ecran",
+            0x0200 => "Ethernet",
+            0x0280 => "Wi-Fi",
+            0x0101 | 0x0104 | 0x0106 | 0x0108 => "stockage",
+            0x0c03 => "USB",
+            0x0401 | 0x0403 | 0x0480 => "audio",
+            0x0600 => "pont hote",
+            0x0601 => "pont ISA",
+            0x0604 => "port PCIe",
+            0x0780 => "gestion (ME)",
+            0x0c05 => "SMBus",
+            0x1180 => "capteur",
+            _ => "autre",
+        }),
+    };
+    if let Some(c) = &inv.unites {
+        for s in c.sources_irq.iter().filter(|s| s.adresse.segment == 0 && s.adresse.rid == rid) {
+            nom.push_str(if s.type_portee == 4 { ", identite aussi declaree par le HPET" } else { ", identite aussi declaree par l'IOAPIC" });
+        }
+    }
+    nom
+}
+
 fn afficher(console: &mut Option<Rapport>, texte: &str) {
+    #[cfg(pose_ecran)]
+    crate::hardware::garde_dma::permanente::refus::veiller(None);
     hal::log(format_args!("A8 {texte}"));
     if let Some(c) = console {
         c.line(texte);
@@ -1176,6 +1209,8 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
             afficher(&mut console, "REFUS arret secondaire sans acquittement");
             crate::smp::shutdown("admission", format_args!("stationnement incomplet"));
         }
+        #[cfg(pose_ecran)]
+        crate::hardware::garde_dma::permanente::refus::veiller(None);
         crate::sched::yield_now();
     }
     #[cfg(feature = "novalogs-usb-natif")]
@@ -1306,6 +1341,10 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
         afficher(&mut console, "--- Essai : protection DMA permanente ---");
         let (_, ligne) = crate::hardware::garde_dma::permanente::constat();
         afficher(&mut console, &ligne);
+        for l in crate::hardware::garde_dma::permanente::refus::lignes(|rid| nommer(capture.as_ref().ok(), rid)) {
+            afficher(&mut console, &l);
+        }
+        crate::hardware::garde_dma::permanente::refus::veiller(Some("ecriture de la cle USB"));
         let tentative = (|| {
             let brut = collecte.as_ref().ok_or("collecte desactivee")?.as_ref().map_err(|e| *e)?;
             let (o, _) = capture.as_ref().map_err(|e| *e)?.usb.as_ref().map_err(|e| *e)?;
@@ -1363,6 +1402,9 @@ pub(super) fn executer(capture: Result<Capture, &'static str>, #[cfg(feature="co
     let succes = {
         let _ = succes;
         let (active, ligne) = crate::hardware::garde_dma::permanente::constat();
+        for l in crate::hardware::garde_dma::permanente::refus::nouvelles(|rid| nommer(capture.as_ref().ok(), rid)) {
+            afficher(&mut console, &l);
+        }
         afficher(&mut console, &ligne);
         afficher(&mut console, match (active, enregistre) {
             (true, true) => "ESSAI REUSSI : protection DMA active, journal ecrit et relu sur la cle",

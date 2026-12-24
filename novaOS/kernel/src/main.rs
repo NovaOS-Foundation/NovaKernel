@@ -206,9 +206,12 @@ pub extern "C" fn nova_start() -> ! {
 }
 
 /// Repère à l'écran du diagnostic, avant l'opération nommée.
-fn etape_pose(_quoi: &str) {
+fn etape_pose(_quoi: &'static str) {
     #[cfg(pose_ecran)]
-    pas_a_pas::pose(false, format_args!("{_quoi}"));
+    {
+        hardware::garde_dma::permanente::refus::veiller(Some(_quoi));
+        pas_a_pas::pose(false, format_args!("{_quoi}"));
+    }
 }
 
 fn main_thread() {
@@ -285,6 +288,8 @@ fn main_thread() {
                 live_smp::timeout();
             }
         }
+        #[cfg(pose_ecran)]
+        hardware::garde_dma::permanente::refus::veiller(None);
         if sched::ticks().wrapping_sub(start) >= 5 * u64::from(sched::HZ) {
             smp::shutdown("amorcage", format_args!("secondaire sans acquittement"));
         }

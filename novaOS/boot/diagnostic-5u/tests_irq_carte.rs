@@ -350,3 +350,27 @@ fn journal_releve_sans_masquer_ni_confondre() {
     assert_eq!(lire(&mut b, &v[u]), None);
     assert!(!journal_lisible(&mut b, u) && masquer_fautes(&mut b, u) == Err(Refus::Capacite));
 }
+
+#[test]
+fn refus_decode_puis_acquitte() {
+    let f = |bas, haut| { let x = decoder(bas, haut); (x.rid, x.cause, x.genre, x.adresse) };
+    let h = |cause: u64, t: u64| 1 << 63 | t | cause << 32 | 0xf8;
+    assert_eq!(f(0x7b3c_1abc, h(1, 0)), (0xf8, 1, Genre::Ecriture, 0x7b3c_1000));
+    assert_eq!(f(0x7b3c_1000, h(6, 1 << 62)), (0xf8, 6, Genre::Lecture, 0x7b3c_1000));
+    assert_eq!(f(0x1000, h(2, 1 << 62 | 1 << 28)), (0xf8, 2, Genre::Atomique, 0x1000));
+    assert_eq!(f(0x1000, h(2, 1 << 28)), (0xf8, 2, Genre::Page, 0x1000));
+    assert_eq!(f(7 << 48 | 0xfff, h(0x22, 0)), (0xf8, 0x22, Genre::Interruption, 7));
+    // Avant que l'unité soit tenue : chaque enregistrement est lu entier, puis libéré.
+    let mut b = preparer(Panne::Aucune).0;
+    b.regs[1].insert(CAP, 0x40 << 24 | 1 << 40);
+    b.regs[1].insert(0x410, 0x5000);
+    b.regs[1].insert(0x418, h(5, 0));
+    b.regs[1].insert(FSTS, 1);
+    let mut v = Vec::new();
+    assert!(recolter_pose(&mut b, 1, |r, o, haut| v.push(decoder(r.lire64(1, o), haut))));
+    assert_eq!(v, [Faute { rid: 0xf8, cause: 5, genre: Genre::Ecriture, adresse: 0x5000 }]);
+    assert!(!recolter_pose(&mut b, 1, |_, _, _| panic!("refus rendu deux fois")));
+    // Journal hors de la page : rien n'est lu ni inventé.
+    b.regs[1].insert(CAP, 0x3ff << 24);
+    assert!(!recolter_pose(&mut b, 1, |_, _, _| panic!("journal illisible")));
+}

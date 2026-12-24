@@ -145,13 +145,29 @@ pub fn refus_note(r: &mut impl Registres, u: usize, rid: u16) -> bool {
 /// de plus n'a pas pu être noté, et peut donc venir de n'importe qui. `None` si
 /// le journal est illisible ou si l'unité n'est plus tenue.
 pub fn recolter(r: &mut impl Registres, u: usize, x: &Unite, mut noter: impl FnMut(u16)) -> Option<bool> {
+    recolter_brut(r, u, x, |_, _, haut| noter(haut as u16))
+}
+
+/// Comme `recolter`, avec la position et le mot haut de l'enregistrement, encore
+/// lisible en entier : il n'est acquitté qu'au retour de `noter`.
+pub fn recolter_brut<R: Registres>(r: &mut R, u: usize, x: &Unite, noter: impl FnMut(&mut R, usize, u64)) -> Option<bool> {
     let n = notes(r, u);
     if n.is_empty() || !en_vigueur(r, u, x) {
         return None;
     }
+    Some(acquitter(r, u, n, noter))
+}
+
+/// Même relevé avant que l'unité soit entièrement tenue, pendant la pose.
+pub fn recolter_pose<R: Registres>(r: &mut R, u: usize, noter: impl FnMut(&mut R, usize, u64)) -> bool {
+    let n = notes(r, u);
+    acquitter(r, u, n, noter)
+}
+
+fn acquitter<R: Registres>(r: &mut R, u: usize, n: alloc::vec::Vec<(usize, u64)>, mut noter: impl FnMut(&mut R, usize, u64)) -> bool {
     for (o, haut) in n {
         if haut >> 63 != 0 {
-            noter(haut as u16);
+            noter(r, o, haut);
             r.ecrire32(u, o + 12, 1 << 31);
         }
     }
@@ -160,7 +176,38 @@ pub fn recolter(r: &mut impl Registres, u: usize, x: &Unite, mut noter: impl FnM
     if perdus {
         r.ecrire32(u, FSTS, 1);
     }
-    Some(perdus)
+    perdus
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Genre {
+    Lecture,
+    Ecriture,
+    Atomique,
+    Page,
+    Interruption,
+}
+
+/// Enregistrement de refus décodé. Pour une interruption, `adresse` est le
+/// numéro d'entrée demandé, sans valeur si le message est au format historique.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Faute {
+    pub rid: u16,
+    pub cause: u8,
+    pub genre: Genre,
+    pub adresse: u64,
+}
+
+pub fn decoder(bas: u64, haut: u64) -> Faute {
+    let cause = (haut >> 32) as u8;
+    let (genre, adresse) = match (cause, haut >> 62 & 1, haut >> 28 & 1) {
+        (0x20..=0x2f, _, _) => (Genre::Interruption, bas >> 48),
+        (_, 1, 0) => (Genre::Lecture, bas & !4095),
+        (_, 0, 0) => (Genre::Ecriture, bas & !4095),
+        (_, 1, _) => (Genre::Atomique, bas & !4095),
+        _ => (Genre::Page, bas & !4095),
+    };
+    Faute { rid: haut as u16, cause, genre, adresse }
 }
 
 /// Journal lisible et interruption de faute masquée. Un refus attend sa lecture.
