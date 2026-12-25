@@ -1,7 +1,10 @@
 //! Interfaces utilisées par le noyau indépendamment de la machine.
 pub mod memory;
 
-pub(crate) use crate::arch::{context, init, keyboard, paging, timer};
+pub(crate) use crate::arch::{context, init, paging, timer};
+// Avec la pile USB, la saisie réunit tous les claviers.
+#[cfg(not(feature = "pile-usb"))]
+pub(crate) use crate::arch::keyboard;
 
 pub(crate) fn log(args: core::fmt::Arguments<'_>) {
     let _critical = interrupts::Guard::new();

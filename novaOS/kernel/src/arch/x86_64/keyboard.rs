@@ -58,10 +58,54 @@ fn keyboard_command(byte: u8) -> Result<(), &'static str> {
     Err("Erreur : commande refusée par le clavier PS/2.")
 }
 
-pub struct Keyboard {
-    decoder: PS2Keyboard<Azerty, ScancodeSet2>,
+/// Accents en deux frappes, communs à tous les claviers.
+pub(crate) struct Composeur {
     accent: Option<char>,
     following: Option<char>,
+}
+
+impl Composeur {
+    pub(crate) const fn neuf() -> Self {
+        Self { accent: None, following: None }
+    }
+    /// Caractère retenu par la frappe précédente.
+    pub(crate) fn suivant(&mut self) -> Option<char> {
+        self.following.take()
+    }
+    pub(crate) fn composer(&mut self, ch: char, accent_key: bool) -> Option<char> {
+        if accent_key && matches!(ch, '^' | '¨') {
+            return self.accent.replace(ch);
+        }
+        let Some(accent) = self.accent.take() else {
+            return Some(ch);
+        };
+        match ch {
+            ' ' => Some(accent),
+            '\u{8}' => None,
+            _ => {
+                let vowels = if accent == '^' {
+                    "âêîôûÂÊÎÔÛ"
+                } else {
+                    "äëïöüÄËÏÖÜÿŸ"
+                };
+                if let Some((_, composed)) = "aeiouAEIOUyY"
+                    .chars()
+                    .zip(vowels.chars())
+                    .find(|&(letter, _)| letter == ch)
+                {
+                    Some(composed)
+                } else {
+                    self.following = Some(ch);
+                    Some(accent)
+                }
+            }
+        }
+    }
+}
+
+pub struct Keyboard {
+    decoder: PS2Keyboard<Azerty, ScancodeSet2>,
+    composeur: Composeur,
 }
 
 impl Keyboard {
@@ -101,8 +145,7 @@ impl Keyboard {
                 Azerty,
                 HandleControl::MapLettersToUnicode,
             ),
-            accent: None,
-            following: None,
+            composeur: Composeur::neuf(),
         })
     }
 
@@ -122,37 +165,32 @@ impl Keyboard {
         let DecodedKey::Unicode(ch) = self.decoder.process_keyevent(event)? else {
             return None;
         };
-        if accent_key && matches!(ch, '^' | '¨') {
-            return self.accent.replace(ch);
-        }
-        let Some(accent) = self.accent.take() else {
+        self.composeur.composer(ch, accent_key)
+    }
+
+    /// Une frappe déjà arrivée, sans attendre.
+    #[cfg(feature = "pile-usb")]
+    pub(crate) fn try_char(&mut self) -> Option<char> {
+        if let Some(ch) = self.composeur.suivant() {
             return Some(ch);
-        };
-        match ch {
-            ' ' => Some(accent),
-            '\u{8}' => None,
-            _ => {
-                let vowels = if accent == '^' {
-                    "âêîôûÂÊÎÔÛ"
-                } else {
-                    "äëïöüÄËÏÖÜÿŸ"
-                };
-                if let Some((_, composed)) = "aeiouAEIOUyY"
-                    .chars()
-                    .zip(vowels.chars())
-                    .find(|&(letter, _)| letter == ch)
-                {
-                    Some(composed)
-                } else {
-                    self.following = Some(ch);
-                    Some(accent)
-                }
+        }
+        loop {
+            let irq = crate::sched::Guard::new();
+            let status = Port::Controller.read();
+            if status & OUTPUT_FULL == 0 || status == 0xff {
+                return None;
+            }
+            let byte = Port::KeyboardData.read();
+            drop(irq);
+            if status & (AUX_DATA | 0xc0) == 0 && let Some(ch) = self.decode(byte) {
+                return Some(ch);
             }
         }
     }
 
+    #[cfg_attr(feature = "pile-usb", allow(dead_code))]
     pub fn next_char(&mut self) -> char {
-        if let Some(ch) = self.following.take() {
+        if let Some(ch) = self.composeur.suivant() {
             return ch;
         }
         loop {

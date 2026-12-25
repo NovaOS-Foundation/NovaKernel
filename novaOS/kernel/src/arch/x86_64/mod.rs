@@ -52,6 +52,7 @@ pub(crate) fn init() {
     interrupts::install();
 }
 
+#[cfg(not(feature = "pile-usb"))]
 pub(crate) fn keyboard() -> Result<Option<impl FnMut() -> char>, &'static str> {
     let mut keyboard = keyboard::Keyboard::init()?;
     crate::hal::log(format_args!("Clavier PS/2 prêt (AZERTY)."));

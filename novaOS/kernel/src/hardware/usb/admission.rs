@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: MIT
+//! Qui a le droit de taper. Décidé ici, dans le noyau, et non par le pilote :
+//! un pilote pris en main n'accepte rien lui-même et ne voit jamais le code.
+//!
+//! Sans dépendance ni accès matériel, pour être essayé sur l'hôte.
+#[path = "../../../../libs/xhci/src/epreuve.rs"]
+mod epreuve;
+#[path = "../../../../user/usb/fil.rs"]
+#[allow(dead_code)]
+mod fil;
+
+use epreuve::{CHIFFRES, Epreuve, Etape};
+
+pub const CONTROLEURS: usize = 4;
+/// Slots ouverts au plus par le pilote, numérotés à partir de un.
+const SLOTS: usize = 33;
+const ORDRES: usize = 16;
+const FRAPPES: usize = 64;
+
+/// Rend un code neuf, tiré du générateur du noyau.
+pub type Tirage<'a> = &'a mut dyn FnMut() -> [u8; CHIFFRES];
+
+#[derive(Clone, Copy)]
+enum Etat {
+    Libre,
+    Demande,
+    Epreuve(Epreuve),
+    Admis,
+}
+#[derive(Clone, Copy)]
+struct Place {
+    etat: Etat,
+    date: u64,
+    avant: [u8; 6],
+}
+
+/// Ce que l'écran doit dire. Le texte appartient au noyau.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Message {
+    Rien,
+    /// Un pilote sert au moins un contrôleur.
+    Pret,
+    /// Recopier ce code sur le clavier branché ; vrai après un code faux.
+    Code([u8; CHIFFRES], bool),
+    /// Un clavier attend l'accord d'un clavier déjà autorisé.
+    Question,
+    Accepte,
+    Refuse,
+    Verrouille,
+    Deverrouille,
+    /// Classe de l'appareil écarté.
+    Appareil(u8),
+    Panne,
+}
+
+struct Anneau<T, const N: usize> {
+    v: [T; N],
+    tete: usize,
+    n: usize,
+}
+impl<T: Copy, const N: usize> Anneau<T, N> {
+    const fn neuf(vide: T) -> Self {
+        Self { v: [vide; N], tete: 0, n: 0 }
+    }
+    fn poser(&mut self, x: T) -> bool {
+        if self.n == N {
+            return false;
+        }
+        self.v[(self.tete + self.n) % N] = x;
+        self.n += 1;
+        true
+    }
+    fn prendre(&mut self) -> Option<T> {
+        if self.n == 0 {
+            return None;
+        }
+        let x = self.v[self.tete];
+        self.tete = (self.tete + 1) % N;
+        self.n -= 1;
+        Some(x)
+    }
+}
+
+pub struct Admission {
+    places: [[Place; SLOTS]; CONTROLEURS],
+    ordres: [Anneau<u64, ORDRES>; CONTROLEURS],
+    /// Le pilote n'obéit plus : ses ordres débordent.
+    sourds: [bool; CONTROLEURS],
+    /// Usage HID et modificateurs de chaque nouvel appui.
+    frappes: Anneau<(u8, u8), FRAPPES>,
+    interne: bool,
+    verrou: bool,
+    code: [u8; CHIFFRES],
+    faux: bool,
+    fait: Message,
+}
+
+impl Admission {
+    pub const fn neuve() -> Self {
+        const LIBRE: Place = Place { etat: Etat::Libre, date: 0, avant: [0; 6] };
+        Self {
+            places: [[LIBRE; SLOTS]; CONTROLEURS],
+            ordres: [const { Anneau::neuf(0) }; CONTROLEURS],
+            sourds: [false; CONTROLEURS],
+            frappes: Anneau::neuf((0, 0)),
+            interne: false,
+            verrou: false,
+            code: [0; CHIFFRES],
+            faux: false,
+            fait: Message::Rien,
+        }
+    }
+
+    fn place(&mut self, i: usize, slot: u8) -> Option<&mut Place> {
+        self.places.get_mut(i)?.get_mut(slot as usize).filter(|_| slot != 0)
+    }
+    fn trouver(&self, g: fn(&Etat) -> bool) -> Option<(usize, u8)> {
+        self.places.iter().enumerate().find_map(|(i, p)| p.iter().position(|p| g(&p.etat)).map(|s| (i, s as u8)))
+    }
+    fn eprouve(&self) -> Option<(usize, u8)> {
+        self.trouver(|e| matches!(e, Etat::Epreuve(_)))
+    }
+    fn attend(&self) -> Option<(usize, u8)> {
+        self.trouver(|e| matches!(e, Etat::Demande))
+    }
+    /// Un clavier autorisé peut répondre à une question.
+    fn autorise(&self) -> bool {
+        self.interne || self.trouver(|e| matches!(e, Etat::Admis)).is_some()
+    }
+    fn commander(&mut self, i: usize, ordre: u64) {
+        if !self.ordres[i].poser(ordre) {
+            self.sourds[i] = true;
+        }
+    }
+    fn viser(&mut self, i: usize, slot: u8, nature: u64) {
+        let date = self.places[i][slot as usize].date;
+        self.commander(i, nature | u64::from(slot) << 8 | date << 16);
+    }
+    /// Aucun clavier autorisé et aucun code affiché : éprouver le suivant.
+    fn revoir(&mut self, tirer: Tirage) {
+        if self.verrou || self.autorise() || self.eprouve().is_some() {
+            return;
+        }
+        let Some((i, slot)) = self.attend() else { return };
+        let code = tirer();
+        let Some(e) = Epreuve::neuve(code) else { return };
+        (self.code, self.faux) = (code, false);
+        self.places[i][slot as usize].etat = Etat::Epreuve(e);
+        self.viser(i, slot, fil::O_EPROUVER);
+    }
+
+    // --- Faits rapportés par le pilote --------------------------------------------
+
+    /// Clavier nouveau, bloqué. Faux si le pilote dit une chose impossible.
+    pub fn demander(&mut self, i: usize, slot: u8, date: u64, tirer: Tirage) -> bool {
+        let verrou = self.verrou;
+        let Some(p) = self.place(i, slot) else { return false };
+        if date >> 48 != 0 || !matches!(p.etat, Etat::Libre) {
+            return false;
+        }
+        *p = Place { etat: if verrou { Etat::Libre } else { Etat::Demande }, date, avant: [0; 6] };
+        if verrou {
+            self.viser(i, slot, fil::O_REFUSER);
+        } else {
+            self.revoir(tirer);
+        }
+        true
+    }
+
+    pub fn partir(&mut self, i: usize, slot: u8, tirer: Tirage) {
+        if let Some(p) = self.place(i, slot) {
+            p.etat = Etat::Libre;
+        }
+        self.revoir(tirer);
+    }
+
+    /// Rapport Boot. Celui d'un clavier ni admis ni éprouvé ne compte pas.
+    pub fn rapport(&mut self, i: usize, slot: u8, r: [u8; 8], tirer: Tirage) {
+        let Some(p) = self.place(i, slot) else { return };
+        let touches = [r[2], r[3], r[4], r[5], r[6], r[7]];
+        match &mut p.etat {
+            Etat::Admis if !touches.contains(&1) => {
+                let avant = core::mem::replace(&mut p.avant, touches);
+                for (n, t) in touches.into_iter().enumerate() {
+                    if t > 3 && !avant.contains(&t) && !touches[..n].contains(&t) {
+                        // Au-delà, la frappe est perdue, jamais réordonnée.
+                        let _ = self.frappes.poser((t, r[0]));
+                    }
+                }
+            }
+            Etat::Epreuve(e) => match e.suivre(&r) {
+                Etape::EnCours => {}
+                Etape::Recommencer => self.faux = true,
+                Etape::Reussie => {
+                    // Les touches encore enfoncées du code ne sont pas une saisie.
+                    p.avant = touches;
+                    self.admettre(i, slot);
+                }
+                Etape::Echouee => self.ecarter(i, slot, tirer),
+            },
+            _ => {}
+        }
+    }
+
+    /// Le pilote est parti : tout ce qu'il servait redevient inconnu.
+    pub fn oublier(&mut self, i: usize, tirer: Tirage) {
+        self.places[i].iter_mut().for_each(|p| p.etat = Etat::Libre);
+        self.ordres[i] = Anneau::neuf(0);
+        self.sourds[i] = false;
+        if self.verrou {
+            // Le pilote suivant naît verrouillé.
+            self.commander(i, fil::O_VERROUILLER);
+        }
+        self.revoir(tirer);
+    }
+
+    fn admettre(&mut self, i: usize, slot: u8) {
+        self.places[i][slot as usize].etat = Etat::Admis;
+        self.viser(i, slot, fil::O_ACCEPTER);
+        self.fait = Message::Accepte;
+    }
+    fn ecarter(&mut self, i: usize, slot: u8, tirer: Tirage) {
+        self.places[i][slot as usize].etat = Etat::Libre;
+        self.viser(i, slot, fil::O_REFUSER);
+        self.fait = Message::Refuse;
+        self.revoir(tirer);
+    }
+
+    // --- Décisions de l'utilisateur ------------------------------------------------
+
+    /// Le clavier interne vient de servir : il existe, et il est autorisé.
+    pub fn interne(&mut self) {
+        self.interne = true;
+    }
+    /// Réponse venue d'un clavier autorisé. Vrai si une question était posée.
+    pub fn repondre(&mut self, oui: bool, tirer: Tirage) -> bool {
+        if self.verrou || !self.autorise() {
+            return false;
+        }
+        let Some((i, slot)) = self.eprouve().or(self.attend()) else { return false };
+        if oui { self.admettre(i, slot) } else { self.ecarter(i, slot, tirer) }
+        true
+    }
+    /// Plus aucun nouvel appareil. Les claviers admis continuent.
+    pub fn verrouiller(&mut self, oui: bool) {
+        if self.verrou == oui {
+            return;
+        }
+        self.verrou = oui;
+        if oui {
+            for p in self.places.iter_mut().flatten().filter(|p| !matches!(p.etat, Etat::Admis)) {
+                p.etat = Etat::Libre;
+            }
+        }
+        self.fait = if oui { Message::Verrouille } else { Message::Deverrouille };
+        for i in 0..CONTROLEURS {
+            self.commander(i, if oui { fil::O_VERROUILLER } else { fil::O_DEVERROUILLER });
+        }
+    }
+    pub fn verrouillee(&self) -> bool {
+        self.verrou
+    }
+
+    // --- Sorties -------------------------------------------------------------------
+
+    pub fn ordonner(&mut self, i: usize, ordre: u64) {
+        self.commander(i, ordre);
+    }
+    pub fn ordre(&mut self, i: usize) -> u64 {
+        self.ordres[i].prendre().unwrap_or(0)
+    }
+    pub fn en_attente(&self, i: usize) -> bool {
+        self.ordres[i].n != 0
+    }
+    pub fn sourd(&self, i: usize) -> bool {
+        self.sourds[i]
+    }
+    pub fn frappe(&mut self) -> Option<(u8, u8)> {
+        self.frappes.prendre()
+    }
+    pub fn pret(&mut self) {
+        if self.fait == Message::Rien {
+            self.fait = Message::Pret;
+        }
+    }
+    pub fn dire(&mut self, m: Message) {
+        self.fait = m;
+    }
+    /// Une décision à prendre passe avant le dernier fait.
+    pub fn message(&self) -> Message {
+        if self.eprouve().is_some() {
+            Message::Code(self.code, self.faux)
+        } else if self.attend().is_some() && self.autorise() {
+            Message::Question
+        } else {
+            self.fait
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "admission/tests.rs"]
+mod tests;

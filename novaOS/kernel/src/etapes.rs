@@ -17,7 +17,12 @@ struct Page {
     /// Lignes disponibles : toutes, puis celles au-dessus de la bannière.
     lignes: usize,
     numero: usize,
+    /// Derniers faits de l'USB, sous le bilan.
+    #[cfg(feature = "pile-usb")]
+    usb: ([Texte<COLONNES>; FAITS_USB], usize),
 }
+#[cfg(feature = "pile-usb")]
+const FAITS_USB: usize = 7;
 struct Affichage(UnsafeCell<Option<Page>>);
 // Sûreté : chaque accès à la page est exclusif, y compris en cas de panique.
 unsafe impl Sync for Affichage {}
@@ -48,6 +53,7 @@ fn page(f: impl FnOnce(&mut Option<Page>)) {
 }
 
 /// Texte borné, en ASCII : la police du démarrage n'est pas garantie au-delà.
+#[derive(Clone, Copy)]
 struct Texte<const N: usize>([u8; N], usize);
 impl<const N: usize> Texte<N> {
     fn composer(args: fmt::Arguments<'_>) -> Self {
@@ -91,6 +97,14 @@ impl Page {
         (0..self.lignes).for_each(|n| self.ligne(n, b""));
         self.ligne(0, TITRE);
     }
+    #[cfg(feature = "pile-usb")]
+    fn faits_usb(&mut self) {
+        let haut = self.lignes.saturating_sub(FAITS_USB).max(8);
+        for k in 0..FAITS_USB {
+            let t = self.usb.0[(self.usb.1 + k) % FAITS_USB];
+            self.ligne(haut + k, t.octets());
+        }
+    }
     /// Colonnes utiles d'une ligne.
     fn largeur(&self) -> usize {
         (self.ecran.width / self.ecran.police().colonne()).saturating_sub(2).clamp(1, COLONNES)
@@ -102,7 +116,13 @@ pub(crate) fn debut() {
     if let Some(ecran) = boot::surface_live(true) {
         page(|p| {
             let lignes = ecran.height / ecran.police().ligne();
-            let mut nouvelle = Page { ecran, lignes, numero: 0 };
+            let mut nouvelle = Page {
+                ecran,
+                lignes,
+                numero: 0,
+                #[cfg(feature = "pile-usb")]
+                usb: ([Texte([0; COLONNES], 0); FAITS_USB], 0),
+            };
             nouvelle.vider();
             *p = Some(nouvelle);
         });
@@ -145,6 +165,18 @@ pub(crate) fn pose(sur_place: bool, args: fmt::Arguments<'_>) {
     if !sur_place {
         pause_pose(150_000_000);
     }
+}
+
+/// Un fait de l'USB : gardé, et visible dès que le bilan est affiché.
+#[cfg(feature = "pile-usb")]
+pub(crate) fn fait_usb(args: fmt::Arguments<'_>) {
+    page(|p| if let Some(p) = p {
+        p.usb.0[p.usb.1] = Texte::composer(args);
+        p.usb.1 = (p.usb.1 + 1) % FAITS_USB;
+        if CLOS.load(Ordering::Relaxed) {
+            p.faits_usb();
+        }
+    });
 }
 
 /// Cycles, environ 50 ms pour 150 millions : laisse le temps d'afficher la ligne.
@@ -231,6 +263,8 @@ fn afficher(console: &str, saisie: Option<bool>) -> bool {
             "Processus de demonstration : {} | service de stockage : {}", etat(demo), etat(stockage))).octets());
         let n = paragraphe(p, n, Texte::<240>::composer(format_args!("Console et clavier : {console}")).octets());
         paragraphe(p, n + 1, verdict);
+        #[cfg(feature = "pile-usb")]
+        p.faits_usb();
     });
     CLOS.store(true, Ordering::Relaxed);
     hal::log(format_args!("ETAPES {}", core::str::from_utf8(verdict).unwrap_or("?")));

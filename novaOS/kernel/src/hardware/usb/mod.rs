@@ -7,6 +7,8 @@
 //! le premier refus lui retire le contrôleur.
 extern crate alloc;
 
+mod admission;
+pub(crate) mod clavier;
 mod mediation;
 #[allow(dead_code)]
 #[path = "../../../../user/usb/fil.rs"]
@@ -16,10 +18,12 @@ use super::{garde_dma::permanente::{self, Titre}, pci_ports};
 use crate::{hal::{log, timer}, memory, sched::{self, sync::Mutex}};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+pub(crate) use admission::Message;
+use admission::{Admission, Tirage};
 use mediation::{Ecriture, Lecture, Registres};
 
 /// Contrôleurs pris en charge à la fois.
-pub(crate) const MAX: usize = 4;
+pub(crate) const MAX: usize = admission::CONTROLEURS;
 const PAGES_FENETRE: usize = mediation::FENETRE as usize / 4096;
 /// Fenêtre d'un mébioctet, partagée à la construction avec le seul journal sur
 /// clé, incompatible avec ce profil.
@@ -71,7 +75,14 @@ static TITULAIRES: [AtomicU64; MAX] = [const { AtomicU64::new(0) }; MAX];
 static CLES: [AtomicU64; MAX] = [const { AtomicU64::new(0) }; MAX];
 /// Dernière demande du pilote, en tics : un pilote muet est arrêté.
 static VIE: [AtomicU64; MAX] = [const { AtomicU64::new(0) }; MAX];
-static ORDRES: [AtomicU64; MAX] = [const { AtomicU64::new(0) }; MAX];
+static ADMISSION: Mutex<Admission> = Mutex::new(Admission::neuve());
+
+/// Consigne un fait. La clé d'essai le montre aussi à l'écran.
+pub(crate) fn noter(args: core::fmt::Arguments<'_>) {
+    log(args);
+    #[cfg(feature = "etapes-ecran")]
+    crate::etapes::fait_usb(args);
+}
 
 fn cfg(rid: u16, o: usize, n: usize) -> u32 {
     pci_ports::port(rid, o, n, None)
@@ -124,6 +135,22 @@ fn base_bar(rid: u16) -> Resultat<u64> {
         _ => return Err(Erreur::Bar),
     }
     if base == 0 || base % 4096 != 0 { Err(Erreur::Bar) } else { Ok(base) }
+}
+
+/// Anciennes puces Intel à deux contrôleurs : les ports partagés passent de
+/// l'EHCI, que NovaOS ne sert pas, au xHCI. Seuls les ports que la puce déclare
+/// commutables le sont (registres XUSB2PR et USB3_PSSEN du PCH).
+fn router_ports(rid: u16) {
+    const INTEL: u32 = 0x8086;
+    let ehci = |r: u16| (r & 7 == 0 || cfg(r & !7, 0xc, 4) & 0x80_0000 != 0) && cfg(r, 0, 2) == INTEL && cfg(r, 8, 4) >> 8 == 0x0c0320;
+    if cfg(rid, 0, 2) != INTEL || !(0..256).any(ehci) {
+        return;
+    }
+    for (masque, choix) in [(0xdc, 0xd8), (0xd4, 0xd0)] {
+        let m = cfg(rid, masque, 4);
+        pci_ports::port(rid, choix, 4, Some(m));
+        noter(format_args!("USB {rid:04x} ports partages {m:x} -> {:x}", cfg(rid, choix, 4)));
+    }
 }
 
 fn r32(va: usize, o: u32) -> u32 {
@@ -203,6 +230,7 @@ pub(crate) fn prendre(i: usize, rid: u16) -> Resultat<()> {
         if !eteindre(va, regs.op()) {
             return Err(Erreur::Arret);
         }
+        router_ports(rid);
         titre.ouvrir().map_err(|_| Erreur::Protection)?;
         if !commande(rid, 0, 4) {
             return Err(Erreur::Bus);
@@ -221,7 +249,7 @@ pub(crate) fn prendre(i: usize, rid: u16) -> Resultat<()> {
         }
     };
     let msi = brancher(rid, &mut titre);
-    log(format_args!("USB {rid:04x} pris : etendue={:x} interruption={}", regs.etendue(), msi.is_some()));
+    noter(format_args!("USB {rid:04x} pris : etendue={:x} interruption={}", regs.etendue(), msi.is_some()));
     *bail = Some(Bail { rid, titre, regs, va, pages, vues, msi, revoque: false, refus: None });
     Ok(())
 }
@@ -254,7 +282,6 @@ fn brancher(rid: u16, titre: &mut Titre) -> Option<Msi> {
 
 /// Remet le contrôleur à un processus. L'ancienne clé ne vaut plus rien.
 pub(crate) fn remettre(i: usize, pid: u64, cle: u64) {
-    ORDRES[i].store(0, Ordering::Relaxed);
     VIE[i].store(sched::ticks(), Ordering::Relaxed);
     CLES[i].store(cle, Ordering::Relaxed);
     TITULAIRES[i].store(pid, Ordering::Release);
@@ -281,11 +308,11 @@ pub(crate) fn fermer(i: usize) -> Resultat<(bool, Vec<u64>)> {
     match b.titre.fermer() {
         Ok(saine) => {
             b.titre.rendre();
-            log(format_args!("USB {:04x} rendu : arrete={muet} bus_coupe={coupe} pages={} sans_refus_vtd={saine}", b.rid, b.pages.len()));
+            noter(format_args!("USB {:04x} rendu : arrete={muet} bus_coupe={coupe} pages={} sans_refus_vtd={saine}", b.rid, b.pages.len()));
             Ok((saine, b.pages))
         }
         Err(e) => {
-            log(format_args!("USB {:04x} condamne : {e:?}, {} pages gardees", b.rid, b.pages.len()));
+            noter(format_args!("USB {:04x} condamne : {e:?}, {} pages gardees", b.rid, b.pages.len()));
             Err(Erreur::Protection)
         }
     }
@@ -303,7 +330,7 @@ pub(crate) fn surveiller(i: usize) -> Option<&'static str> {
     if let Some(b) = BAUX[i].lock().as_mut() {
         if b.revoque {
             if let Some((o, v)) = b.refus.take() {
-                log(format_args!("USB {:04x} refuse au pilote : position={o:x} valeur={v:x}", b.rid));
+                noter(format_args!("USB {:04x} refuse au pilote : position={o:x} valeur={v:x}", b.rid));
             }
             return Some("acces interdit");
         }
@@ -313,12 +340,77 @@ pub(crate) fn surveiller(i: usize) -> Option<&'static str> {
             return Some("acces memoire interdit de la carte");
         }
     }
+    if ADMISSION.lock().sourd(i) {
+        return Some("pilote sourd aux ordres");
+    }
     (sched::ticks().wrapping_sub(VIE[i].load(Ordering::Relaxed)) > 5 * u64::from(sched::HZ)).then_some("pilote muet")
 }
 
-/// Un seul ordre en attente : le suivant est refusé jusqu'à sa prise.
-pub(crate) fn ordonner(i: usize, ordre: u64) -> bool {
-    ORDRES[i].compare_exchange(0, ordre, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+pub(crate) fn ordonner(i: usize, ordre: u64) {
+    ADMISSION.lock().ordonner(i, ordre);
+}
+
+/// Seul passage vers l'admission. Le code naît ici, pour l'écran seulement.
+fn admettre<R>(f: impl FnOnce(&mut Admission, Tirage) -> R) -> R {
+    let mut a = ADMISSION.lock();
+    let _avant = a.message();
+    let r = f(&mut a, &mut || {
+        let mut n = crate::alea::u64() % 1_000_000;
+        core::array::from_fn(|_| {
+            let c = (n % 10) as u8;
+            n /= 10;
+            c
+        })
+    });
+    // Le banc lit le code sur le port série. Le noyau livré ne l'y écrit pas.
+    #[cfg(feature = "pile-usb-hostile")]
+    if a.message() != _avant {
+        noter(format_args!("USB message={:?}", a.message()));
+    }
+    r
+}
+pub(crate) fn interne() {
+    admettre(|a, _| a.interne());
+}
+pub(crate) fn repondre(oui: bool) -> bool {
+    admettre(|a, t| a.repondre(oui, t))
+}
+/// Session verrouillée ou non. À relier au verrouillage de session.
+pub(crate) fn verrouiller(oui: bool) {
+    admettre(|a, _| a.verrouiller(oui));
+}
+pub(crate) fn verrouillee() -> bool {
+    ADMISSION.lock().verrouillee()
+}
+pub(crate) fn oublier(i: usize) {
+    admettre(|a, t| a.oublier(i, t));
+}
+pub(crate) fn en_panne() {
+    admettre(|a, _| a.dire(Message::Panne));
+}
+pub(crate) fn frappe() -> Option<(u8, u8)> {
+    ADMISSION.lock().frappe()
+}
+pub(crate) fn message() -> Message {
+    ADMISSION.lock().message()
+}
+/// Phrase de la ligne réservée à l'USB. Le pilote n'y écrit jamais.
+pub(crate) fn phrase(m: Message) -> alloc::string::String {
+    use alloc::{format, string::String};
+    let code = |c: [u8; 6]| c.map(|c| char::from(b'0' + c)).iter().collect::<String>();
+    match m {
+        Message::Rien => String::new(),
+        Message::Code(c, false) => format!("Nouveau clavier USB. Tape ce code dessus : {}", code(c)),
+        Message::Code(c, true) => format!("Code faux. Tape ce code sur le clavier USB : {}", code(c)),
+        Message::Question => "Nouveau clavier USB bloqué. Ctrl+O : accepter. Ctrl+N : refuser.".into(),
+        Message::Pret => "USB prêt.".into(),
+        Message::Accepte => "Clavier USB accepté.".into(),
+        Message::Refuse => "Clavier USB refusé.".into(),
+        Message::Verrouille => "Nouveaux appareils USB interdits. Ctrl+L : autoriser.".into(),
+        Message::Deverrouille => "Nouveaux appareils USB examinés à nouveau.".into(),
+        Message::Appareil(c) => format!("Appareil USB refusé (classe {c:02x})."),
+        Message::Panne => "USB arrêté après plusieurs pannes.".into(),
+    }
 }
 
 /// Page accordée de rang `n`, à projeter dans le processus par l'appelant.
@@ -399,20 +491,24 @@ pub(crate) fn servir(i: usize, demande: u64, valeur: u64) -> Resultat<u64> {
             Ok(0)
         }
         fil::ATTENDRE if detail <= fil::ATTENTE_MAX_MS => {
-            let vu = || INTERRUPTIONS.load(Ordering::Acquire) != valeur || ORDRES[i].load(Ordering::Acquire) != 0
+            let vu = || INTERRUPTIONS.load(Ordering::Acquire) != valeur || ADMISSION.lock().en_attente(i)
                 || TITULAIRES[i].load(Ordering::Acquire) == 0;
             if detail != 0 {
                 attendre(detail.into(), vu);
             }
             Ok(INTERRUPTIONS.load(Ordering::Acquire))
         }
-        fil::ORDRE => Ok(ORDRES[i].swap(0, Ordering::AcqRel)),
+        fil::ORDRE => Ok(ADMISSION.lock().ordre(i)),
         fil::AVIS => {
+            if !apprendre(i, detail as u8, (detail >> 8) as u8, valeur) {
+                revoquer(i);
+                return Err(Erreur::Argument);
+            }
             consigner(detail, valeur);
             Ok(0)
         }
         fil::RAPPORT if (1..256).contains(&detail) => {
-            rapporter(i, detail as u8, valeur.to_le_bytes());
+            admettre(|a, t| a.rapport(i, detail as u8, valeur.to_le_bytes(), t));
             Ok(0)
         }
         _ => {
@@ -440,6 +536,26 @@ fn pause(us: u64) {
     }
 }
 
+/// Faits qui changent l'admission. Faux : le pilote dit une chose impossible.
+fn apprendre(i: usize, nature: u8, slot: u8, v: u64) -> bool {
+    match nature {
+        fil::A_DEMANDE => admettre(|a, t| a.demander(i, slot, v, t)),
+        fil::A_DEPART => {
+            admettre(|a, t| a.partir(i, slot, t));
+            true
+        }
+        fil::A_PRET => {
+            admettre(|a, _| a.pret());
+            true
+        }
+        fil::A_REFUS => {
+            admettre(|a, _| a.dire(Message::Appareil((v >> 16) as u8)));
+            true
+        }
+        _ => true,
+    }
+}
+
 /// Le pilote ne fournit que des nombres : les phrases sont celles du noyau.
 fn consigner(detail: u32, v: u64) {
     static SECONDE: AtomicU64 = AtomicU64::new(0);
@@ -452,33 +568,23 @@ fn consigner(detail: u32, v: u64) {
     }
     if NOMBRE.fetch_add(1, Ordering::Relaxed) >= AVIS_PAR_SECONDE.into() {
         if !TROP.swap(true, Ordering::Relaxed) {
-            log(format_args!("USB pilote trop bavard, avis ignores"));
+            noter(format_args!("USB pilote trop bavard, avis ignores"));
         }
         return;
     }
     let (slot, port) = (detail >> 8 & 0xff, detail >> 16 & 0xff);
     match detail as u8 {
-        fil::A_PRET => log(format_args!("USB pret ports={port} version={v:x}")),
-        fil::A_ARRIVEE => log(format_args!("USB arrivee slot={slot} port={port} fonction={} classe={:06x}",
+        fil::A_PRET => noter(format_args!("USB pret ports={port} version={v:x}")),
+        fil::A_ARRIVEE => noter(format_args!("USB arrivee slot={slot} port={port} fonction={} classe={:06x}",
             match v >> 24 { 1 => "hub", 2 => "clavier", _ => "autre" }, v & 0xff_ffff)),
-        fil::A_DEMANDE => log(format_args!("USB clavier bloque slot={slot} port={port} : a accepter")),
-        fil::A_CODE => afficher_code(slot, v),
-        fil::A_EPREUVE => log(format_args!("USB code slot={slot} {}", match v { 0 => "a recommencer", 1 => "juste", _ => "refuse" })),
-        fil::A_REFUS => log(format_args!("USB refuse port={port} classe={:06x}", v & 0xff_ffff)),
-        fil::A_ECHEC => log(format_args!("USB echec port={port}")),
-        fil::A_DEPART => log(format_args!("USB depart slot={slot}")),
-        fil::A_VERROU => log(format_args!("USB verrou={v}")),
-        fil::A_ACCORD => log(format_args!("USB accord={v}")),
-        fil::A_BILAN => log(format_args!("USB bilan hors_anneau={} orphelins={} inconnus={} perdus={}", v & 0xffff, v >> 16 & 0xffff, v >> 32 & 0xffff, v >> 48)),
-        n => log(format_args!("USB avis inconnu {n}")),
+        fil::A_DEMANDE => noter(format_args!("USB clavier bloque slot={slot} port={port} : a accepter")),
+        fil::A_REFUS => noter(format_args!("USB refuse port={port} classe={:06x}", v & 0xff_ffff)),
+        fil::A_ECHEC => noter(format_args!("USB echec port={port} cause={v:x}")),
+        fil::A_DEPART => noter(format_args!("USB depart slot={slot}")),
+        fil::A_VERROU => noter(format_args!("USB verrou={v}")),
+        fil::A_ACCORD => noter(format_args!("USB accord slot={slot} suivi={v}")),
+        fil::A_FAUTE => noter(format_args!("USB pilote abandonne cause={v:x}")),
+        fil::A_BILAN => noter(format_args!("USB bilan hors_anneau={} orphelins={} inconnus={} perdus={}", v & 0xffff, v >> 16 & 0xffff, v >> 32 & 0xffff, v >> 48)),
+        n => noter(format_args!("USB avis inconnu {n}")),
     }
-}
-
-/// Lot 3 : le banc est seul destinataire, sur le port série. Le lot 4 le remet
-/// à l'écran et à la session. Hors banc, ni code ni touche n'est écrit.
-fn afficher_code(slot: u32, code: u64) {
-    log(format_args!("USB code slot={slot} chiffres={:06}", code % 1_000_000));
-}
-fn rapporter(_i: usize, slot: u8, r: [u8; 8]) {
-    log(format_args!("USB rapport slot={slot} touches={:02x}{:02x}{:02x} modif={:02x}", r[2], r[3], r[4], r[0]));
 }

@@ -488,7 +488,7 @@ fn main_thread() {
     if scenario.starts_with(b"sched-") {
         sched::test(scenario);
     }
-    #[cfg(feature = "pile-usb")]
+    #[cfg(feature = "pile-usb-hostile")]
     if scenario == b"usb-pile-test" {
         sched::process::pilote_usb::banc();
         hal::cpu::halt()
@@ -621,7 +621,13 @@ fn interactive(
         #[cfg(feature = "etapes-ecran")]
         etapes::sous_la_banniere(bottom);
         etape_pose("Clavier");
-        Ok((console::Console::new(screen, bottom)?, hal::keyboard()?))
+        let console = console::Console::new(screen, bottom)?;
+        // Avec l'USB, un PC sans clavier interne reste utilisable.
+        #[cfg(feature = "pile-usb")]
+        let clavier = sched::process::pilote_usb::saisie();
+        #[cfg(not(feature = "pile-usb"))]
+        let clavier = hal::keyboard()?;
+        Ok((console, clavier))
     })();
     if let Err(reason) = terminal {
         #[cfg(feature = "etapes-ecran")]

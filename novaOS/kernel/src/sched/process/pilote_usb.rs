@@ -42,12 +42,12 @@ struct Pilote {
 
 fn lancer(i: usize, rid: u16) -> Option<Pilote> {
     if let Err(e) = usb::prendre(i, rid) {
-        hal::log(format_args!("USB {rid:04x} non pris : {e:?}"));
+        usb::noter(format_args!("USB {rid:04x} non pris : {e:?}"));
         return None;
     }
     let cle = crate::alea::u64() | 1;
-    let mut config = [0u8; 24];
-    for (mot, v) in config.chunks_exact_mut(8).zip([fil::MAGIE, cle, 0]) {
+    let mut config = [0u8; 16];
+    for (mot, v) in config.chunks_exact_mut(8).zip([fil::MAGIE, cle]) {
         mot.copy_from_slice(&v.to_le_bytes());
     }
     // La garde empêche le pilote de tourner avant que la clé soit la sienne.
@@ -60,11 +60,11 @@ fn lancer(i: usize, rid: u16) -> Option<Pilote> {
     };
     match enfant {
         Ok(enfant) => {
-            hal::log(format_args!("USB {rid:04x} pilote pid={}", enfant.0.number));
+            usb::noter(format_args!("USB {rid:04x} pilote pid={}", enfant.0.number));
             Some(Pilote { i, rid, enfant })
         }
         Err(e) => {
-            hal::log(format_args!("USB {rid:04x} pilote non lance : {e:?}"));
+            usb::noter(format_args!("USB {rid:04x} pilote non lance : {e:?}"));
             if let Ok((_, pages)) = usb::fermer(i) {
                 // Sûreté : aucun processus n'a reçu ces pages.
                 unsafe { usb::liberer(pages) }
@@ -79,6 +79,8 @@ impl Pilote {
     /// du pilote, et vrai si le contrôleur peut être repris.
     fn retirer(self) -> (Outcome, bool) {
         let ferme = usb::fermer(self.i);
+        // Après la fermeture : ses derniers faits ne comptent plus.
+        usb::oublier(self.i);
         with(|s| {
             if s.processes.get(self.enfant.0).outcome.is_none() {
                 stop_process(s, self.enfant.0, Outcome::Exit(125), hal::timer::counter());
@@ -98,63 +100,115 @@ impl Pilote {
     }
 }
 
-/// Banc : ordres reçus sur le port série, un caractère chacun.
-pub(crate) fn banc() {
-    let trouves = usb::chercher();
-    // Un cycle complet à blanc : les tables de la fenêtre des registres et les
-    // réserves du noyau restent acquises, ce ne sont pas des pertes.
-    for (i, &rid) in trouves.iter().enumerate() {
-        if let Some(p) = lancer(i, rid) {
-            usb::ordonner(i, fil::O_FINIR);
-            while p.enfant.try_result().is_none() && usb::surveiller(i).is_none() {
-                sleep(1);
-            }
-            p.retirer();
+/// Un pilote par contrôleur, remplacé s'il tombe.
+struct Superviseur {
+    pilotes: [Option<Pilote>; usb::MAX],
+    relances: usize,
+}
+
+impl Superviseur {
+    fn demarrer() -> Self {
+        let mut pilotes = [const { None }; usb::MAX];
+        for (i, rid) in usb::chercher().into_iter().enumerate() {
+            pilotes[i] = lancer(i, rid);
         }
+        Self { pilotes, relances: 0 }
     }
-    reap();
-    let libres = heap::with_pages(|m| Ok(m.free_pages())).unwrap();
-    let mut pilotes: [Option<Pilote>; usb::MAX] = [const { None }; usb::MAX];
-    for (i, rid) in trouves.into_iter().enumerate() {
-        pilotes[i] = lancer(i, rid);
-    }
-    let mut relances = 0;
-    let mut finir = false;
-    while pilotes.iter().any(Option::is_some) {
-        let ordre = match crate::arch::serial::input() {
-            Some(b'v') => fil::O_VERROUILLER,
-            Some(b'd') => fil::O_DEVERROUILLER,
-            Some(b'a') => fil::O_ACCEPTER,
-            Some(b'r') => fil::O_REFUSER,
-            Some(b's') => fil::O_BILAN,
-            Some(b'q') => {
-                finir = true;
-                fil::O_FINIR
-            }
-            Some(c @ b'1'..=b'9') => fil::O_HOSTILE + u64::from(c - b'0'),
-            _ => 0,
-        };
-        for place in &mut pilotes {
+
+    /// À appeler souvent. `relancer` : un pilote tombé est remplacé.
+    fn passer(&mut self, relancer: bool) {
+        for place in &mut self.pilotes {
             let Some(p) = place else { continue };
-            if ordre != 0 && !usb::ordonner(p.i, ordre) {
-                hal::log(format_args!("USB ordre perdu"));
-            }
             // Fin lue d'abord : un refus qui l'a causée reste le motif rendu.
             let fini = p.enfant.try_result().is_some();
-            let motif = usb::surveiller(p.i).or(fini.then_some("pilote termine"));
-            let Some(motif) = motif else { continue };
+            let Some(motif) = usb::surveiller(p.i).or(fini.then_some("pilote termine")) else { continue };
             let p = place.take().unwrap();
             let (i, rid) = (p.i, p.rid);
             let (issue, repris) = p.retirer();
-            hal::log(format_args!("USB {rid:04x} pilote arrete : {motif}, {issue:?}"));
-            if repris && !finir && relances < RELANCES {
-                relances += 1;
+            usb::noter(format_args!("USB {rid:04x} pilote arrete : {motif}, {issue:?}"));
+            if !relancer {
+                continue;
+            }
+            if repris && self.relances < RELANCES {
+                self.relances += 1;
                 *place = lancer(i, rid);
             }
+            if place.is_none() {
+                usb::en_panne();
+            }
         }
+    }
+}
+
+/// Saisie de la console : clavier interne et claviers USB admis. Rend `\0`
+/// quand la ligne d'état de l'USB a changé.
+pub(crate) fn saisie() -> Option<impl FnMut() -> char> {
+    use crate::arch::keyboard::Keyboard;
+    // Les contrôleurs d'abord : le firmware cesse alors d'imiter un clavier
+    // interne avec un clavier USB.
+    let mut superviseur = Superviseur::demarrer();
+    let mut interne = Keyboard::init().inspect_err(|e| hal::log(format_args!("Clavier interne absent : {e}"))).ok();
+    let mut usb = usb::clavier::Decodeur::neuf();
+    let mut affiche = usb::message();
+    Some(move || loop {
+        superviseur.passer(true);
+        let m = usb::message();
+        if m != affiche {
+            affiche = m;
+            return '\0';
+        }
+        let frappe = if let Some(c) = interne.as_mut().and_then(Keyboard::try_char) {
+            usb::interne();
+            Some(c)
+        } else {
+            usb.composeur.suivant().or_else(|| usb::frappe().and_then(|f| usb.decoder(f)))
+        };
+        match frappe {
+            Some('\u{f}') => drop(usb::repondre(true)),
+            Some('\u{e}') => drop(usb::repondre(false)),
+            Some('\u{c}') => usb::verrouiller(!usb::verrouillee()),
+            Some(c) => return c,
+            None => sleep(1),
+        }
+    })
+}
+
+/// Banc : ordres reçus sur le port série, un caractère chacun.
+#[cfg(feature = "pile-usb-hostile")]
+pub(crate) fn banc() {
+    // Un cycle complet à blanc : les tables de la fenêtre des registres et les
+    // réserves du noyau restent acquises, ce ne sont pas des pertes.
+    let mut s = Superviseur::demarrer();
+    (0..usb::MAX).for_each(|i| usb::ordonner(i, fil::O_FINIR));
+    while s.pilotes.iter().any(Option::is_some) {
+        s.passer(false);
+        sleep(1);
+    }
+    reap();
+    let libres = heap::with_pages(|m| Ok(m.free_pages())).unwrap();
+    (0..usb::MAX).for_each(usb::oublier);
+    let mut s = Superviseur::demarrer();
+    let mut finir = false;
+    while s.pilotes.iter().any(Option::is_some) {
+        let tous = |ordre| s.pilotes.iter().flatten().for_each(|p| usb::ordonner(p.i, ordre));
+        match crate::arch::serial::input() {
+            Some(c @ (b'v' | b'd')) => usb::verrouiller(c == b'v'),
+            Some(c @ (b'a' | b'r')) => usb::noter(format_args!("USB reponse admise={}", usb::repondre(c == b'a'))),
+            Some(b's') => tous(fil::O_BILAN),
+            Some(b'q') => {
+                finir = true;
+                tous(fil::O_FINIR)
+            }
+            Some(c @ b'1'..=b'9') => tous(fil::O_HOSTILE | u64::from(c - b'0') << 8),
+            _ => {}
+        }
+        while let Some((touche, modif)) = usb::frappe() {
+            usb::noter(format_args!("USB frappe touche={touche:02x} modif={modif:02x}"));
+        }
+        s.passer(!finir);
         sleep(1);
     }
     reap();
     let reste = heap::with_pages(|m| Ok(m.free_pages())).unwrap();
-    hal::log(format_args!("USB banc termine relances={relances} pages_perdues={}", libres.saturating_sub(reste)));
+    usb::noter(format_args!("USB banc termine relances={} pages_perdues={}", s.relances, libres.saturating_sub(reste)));
 }

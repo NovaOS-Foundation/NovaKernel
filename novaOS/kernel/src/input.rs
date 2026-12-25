@@ -33,6 +33,8 @@ pub fn read_line(
         .try_reserve_exact(MAX_CHARS)
         .map_err(|_| "Mémoire insuffisante pour la ligne de saisie.")?;
     loop {
+        #[cfg(feature = "pile-usb")]
+        console.avis();
         console.line(line.as_chars(), true);
         let ch = next_char();
         if ch == '\n' {

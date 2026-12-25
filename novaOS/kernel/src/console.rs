@@ -16,12 +16,17 @@ pub struct Console {
     columns: usize,
     paper: u32,
     ink: u32,
+    #[cfg(feature = "pile-usb")]
+    affiche: crate::hardware::usb::Message,
 }
 
 impl Console {
     pub fn new(screen: Screen, banner_bottom: usize) -> Result<Self, &'static str> {
         let police=screen.police();
         let first_y = banner_bottom + police.colonne();
+        // Première ligne réservée à l'USB : la saisie n'y écrit jamais.
+        #[cfg(feature = "pile-usb")]
+        let first_y = first_y + police.ligne();
         let columns = screen.width.saturating_sub(2 * police.colonne()) / police.colonne();
         if columns < PROMPT.len() + 2 || screen.height.saturating_sub(first_y) < police.ligne() {
             return Err("Erreur : écran trop petit pour la saisie.");
@@ -36,7 +41,26 @@ impl Console {
             columns,
             paper,
             ink,
+            #[cfg(feature = "pile-usb")]
+            affiche: crate::hardware::usb::Message::Rien,
         })
+    }
+
+    /// Met à jour la ligne de l'USB, juste au-dessus de la saisie.
+    #[cfg(feature = "pile-usb")]
+    pub fn avis(&mut self) {
+        use crate::hardware::usb;
+        let m = usb::message();
+        if m == self.affiche {
+            return;
+        }
+        self.affiche = m;
+        let y = self.first_y - self.police.ligne();
+        self.screen.fill(0, y, self.screen.width, self.police.ligne(), self.paper);
+        let encre = self.screen.rgb(255, 210, 90);
+        for (col, ch) in usb::phrase(m).chars().take(self.columns).enumerate() {
+            self.police.tracer(&mut self.screen, (col + 1) * self.police.colonne(), y, ch, encre);
+        }
     }
 
     fn draw(&mut self, col: usize, ch: char) {
