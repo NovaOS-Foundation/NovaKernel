@@ -18,6 +18,8 @@ use crate::instance_abi as iw;
 use instances::{Instance, Registry};
 #[cfg(feature = "materiel-lab")]
 mod edu;
+#[cfg(feature = "pile-usb")]
+pub(crate) mod pilote_usb;
 #[cfg(all(target_arch = "x86_64", feature = "nvme-lab"))]
 pub(crate) mod nvme;
 pub(super) mod threads;

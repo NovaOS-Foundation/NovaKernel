@@ -68,6 +68,11 @@ novafs-transactions-t5-probe = ["novafs-transactions-t3-probe"]
 novafs-transactions-t3-probe = ["novafs-transactions-t3"]
 # Noyau ordinaire du PC avec ses étapes de démarrage et un bilan à l'écran (essai sur un PC sans port série).
 etapes-ecran = []
+# Pile USB hors du noyau (v0.26.0), sous la protection DMA permanente. Exclut par
+# construction le journal sur clé et le clavier 6D, qui prennent le même contrôleur.
+pile-usb = []
+# Le pilote du banc sait aussi se comporter en programme hostile.
+pile-usb-hostile = ["pile-usb"]
 live-video-6a = []
 # Contre-épreuve BSP du prédiagnostic EFI privé. Aucune entrée d'activation.
 dynabook-remise = ["live-video-6a"]

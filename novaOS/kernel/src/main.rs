@@ -488,6 +488,11 @@ fn main_thread() {
     if scenario.starts_with(b"sched-") {
         sched::test(scenario);
     }
+    #[cfg(feature = "pile-usb")]
+    if scenario == b"usb-pile-test" {
+        sched::process::pilote_usb::banc();
+        hal::cpu::halt()
+    }
     if scenario == b"abi-test" {
         sched::process::abi_test();
     }

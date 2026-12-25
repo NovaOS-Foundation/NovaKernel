@@ -46,7 +46,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(dma_ferme)");
     let ordinaire = env::vars_os().all(|(nom, _)| {
         nom.to_str().and_then(|n| n.strip_prefix("CARGO_FEATURE_")).is_none_or(|f| {
-            matches!(f, "PAN_LOGICIEL" | "USER_FPU" | "THREAD_PROBE" | "ETAPES_ECRAN")
+            matches!(f, "PAN_LOGICIEL" | "USER_FPU" | "THREAD_PROBE" | "ETAPES_ECRAN" | "PILE_USB" | "PILE_USB_HOSTILE")
         })
     });
     // Protection DMA permanente : VT-d en refus par défaut à chaque démarrage du
@@ -61,6 +61,7 @@ fn main() {
     }
     // Les étapes à l'écran ne changent rien d'autre au noyau ordinaire du PC.
     assert!(!actif("ETAPES_ECRAN") || (ordinaire && permanente), "etapes-ecran : noyau ordinaire x86_64 seulement");
+    assert!(!actif("PILE_USB") || (ordinaire && permanente), "pile-usb : noyau ordinaire x86_64, sans autre pilote USB");
     let x86 = env::var("TARGET").unwrap() == "x86_64-unknown-none";
     for (nom, pose) in [
         ("garde_permanente", permanente),
@@ -514,6 +515,28 @@ fn main() {
             .expect("compilation du programme utilisateur");
         assert!(ok.success(), "édition de liens de {name}");
         if arm64 { protections_programmes::exiger_arm(&output); }
+    }
+    if actif("PILE_USB") {
+        println!("cargo::rerun-if-changed=../libs/xhci/src");
+        let communs = ["--edition=2024", "--target", &target, "-Cpanic=abort", "-Copt-level=s", "-Cno-redzone=yes",
+            "-Coverflow-checks=on", "-Ccodegen-units=1", &format!("-C{modele}")].map(String::from);
+        let remap = format!("--remap-path-prefix={}/.rustup=/rustup", env::var("HOME").unwrap());
+        let rlib = out.join("libxhci.rlib");
+        let ok = Command::new(env::var_os("RUSTC").unwrap()).args(&communs).arg(&remap)
+            .args(["--crate-type=rlib", "--crate-name=xhci", "../libs/xhci/src/lib.rs", "-o"]).arg(&rlib)
+            .status().unwrap();
+        assert!(ok.success(), "bibliothèque xHCI");
+        let mut rust = Command::new(env::var_os("RUSTC").unwrap());
+        if actif("PILE_USB_HOSTILE") {
+            rust.args(["--cfg", "pilote_hostile"]);
+        }
+        let ok = rust.args(&communs).arg(&remap).args(liens.iter().map(|l| format!("-C{l}")))
+            .args(["-Cstrip=symbols", "-Clink-arg=-zmax-page-size=4096"])
+            .arg(format!("-Clink-arg=-T{}", script_service.display()))
+            .arg("--extern").arg(format!("xhci={}", rlib.display()))
+            .arg(user.join("usb/pilote.rs")).arg("-o").arg(out.join("pilote-usb.elf"))
+            .status().unwrap();
+        assert!(ok.success(), "pilote USB");
     }
     println!("cargo::rerun-if-changed=../../novaFS/src");
     println!("cargo::rerun-if-changed=../../novaFS/Cargo.toml");

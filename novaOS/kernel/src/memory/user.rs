@@ -48,6 +48,9 @@ mod aslr {
     const CODE_FLOOR: u64 = 1 << 32;
     const CODE_SPAN: u64 = 1 << 40;
 
+    #[cfg(feature = "pile-usb")]
+    pub(super) const PARTAGE_SPAN: u64 = 1 << 40;
+
     /// Base d'un ET_DYN, multiple de l'alignement exigé par ses segments.
     pub(super) fn code_base(align: u64) -> u64 {
         let align = align.max(PAGE);
@@ -72,6 +75,10 @@ fn code_base(image: &[u8]) -> u64 {
     if Elf::relogeable(image) { aslr::code_base(Elf::alignement(image)) } else { 0 }
 }
 
+/// Pages partagées avec une carte : entre le code et le tas, à l'écart de tout.
+#[cfg(feature = "pile-usb")]
+const PARTAGE: u64 = 1 << 45;
+
 pub const STACK: u64 = 0x800000;
 pub const TOP: u64 = STACK + PAGE;
 
@@ -91,6 +98,11 @@ pub(crate) struct UserSpace {
     main_tls: u64,
     thread_stacks: [u64; MAX_SECONDARY_THREADS],
     thread_pages: [u8; MAX_SECONDARY_THREADS],
+    /// Pages partagées avec une carte : elles appartiennent au courtier du
+    /// contrôleur, jamais à ce processus. Hors de `owns`, donc refusées comme
+    /// tampon de tout appel système.
+    #[cfg(feature = "pile-usb")]
+    partagees: (u64, usize),
 }
 
 /// Témoin privé du banc. Seule la page RO identifiée d'un processus maintenu
@@ -248,6 +260,30 @@ impl UserSpace {
         )
     }
 
+    #[cfg(feature = "pile-usb")]
+    pub(crate) fn base_partagee(&self) -> u64 {
+        self.partagees.0
+    }
+    /// Projette la page partagée suivante, inscriptible et non exécutable. Le
+    /// cadre vient de `pin_dma`, qui l'a mis à zéro et le garde hors de l'allocateur.
+    #[cfg(feature = "pile-usb")]
+    pub(crate) fn projeter_partagee(&mut self, m: &mut Memory, n: usize, pa: u64) -> Result<()> {
+        if n != self.partagees.1 {
+            return Err(Error::Geometry);
+        }
+        let va = self.partagees.0 + n as u64 * PAGE;
+        let cache = m.space.direct_alias(&m.frames, pa)?.cache;
+        let desc = paging::user_leaf(pa, Access::ReadWrite, cache);
+        self.tables.insert(&mut m.frames, va, desc)?;
+        self.partagees.1 += 1;
+        paging::publish();
+        if self.tables.descriptor(&m.frames, va).is_ok_and(|d| paging::matches(d, desc)) {
+            Ok(())
+        } else {
+            Err(Error::Verification)
+        }
+    }
+
     pub fn id(&self) -> SpaceId {
         SpaceId(self.tables.root, self.tables.ombre)
     }
@@ -365,6 +401,8 @@ impl UserSpace {
             main_tls: 0,
             thread_stacks: [0; MAX_SECONDARY_THREADS],
             thread_pages: [0; MAX_SECONDARY_THREADS],
+            #[cfg(feature = "pile-usb")]
+            partagees: (PARTAGE + aslr::pages(aslr::PARTAGE_SPAN), 0),
         };
         let result = (|| {
             if let Some(e) = elf {
@@ -727,6 +765,11 @@ impl UserSpace {
                 ));
                 return;
             }
+        }
+        #[cfg(feature = "pile-usb")]
+        for n in 0..self.partagees.1 {
+            // La feuille seule : le courtier rendra le cadre.
+            self.tables.remove(&mut m.frames, self.partagees.0 + n as u64 * PAGE).expect("page partagée absente");
         }
         self.release_threads(m);
         if let Some(e) = self.elf_view() {

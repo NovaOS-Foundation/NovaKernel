@@ -320,3 +320,10 @@ pub(super) extern "C" fn carte() {
     crate::hardware::i219::signaler(read(0x100 + v / 32 * 16) & 1 << (v % 32) != 0);
     write(0xb0, 0);
 }
+
+/// Interruption d'un contrôleur USB, routée pour lui seul par la garde.
+#[cfg(feature = "pile-usb")]
+pub(super) extern "C" fn usb() {
+    crate::hardware::usb::signaler();
+    write(0xb0, 0);
+}
