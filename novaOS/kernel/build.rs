@@ -4,6 +4,7 @@ mod instance_abi;
 #[allow(dead_code)]
 #[path = "../abi/installation.rs"]
 mod installation;
+mod protections_programmes;
 use std::{
     env,
     path::{Path, PathBuf},
@@ -204,6 +205,14 @@ fn main() {
         chemin
     };
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    // Pastilles BTI et retours signés dans tous les programmes ARM, `core` compris.
+    println!("cargo::rerun-if-changed=protections_programmes.rs");
+    let arm64 = target.starts_with("aarch64");
+    let options_arm: Vec<String> = if arm64 {
+        let racine = protections_programmes::racine_arm(&out, &target);
+        protections_programmes::ARM.iter().map(|o| o.to_string())
+            .chain([format!("--sysroot={}", racine.display())]).collect()
+    } else { Vec::new() };
     if env::var_os("CARGO_FEATURE_NOVAFS_TRANSACTIONS_T3_PROBE").is_some() {
         println!("cargo::rerun-if-changed=../tests/novafs_t3");
         println!("cargo::rerun-if-changed=../libs/nova-system");
@@ -211,11 +220,13 @@ fn main() {
             Command::new("python3")
                 .args(["-B", "../tests/novafs_t3/build_peer.py", &target])
                 .arg(&out)
+                .args(&options_arm)
                 .status()
                 .unwrap()
                 .success(),
             "T3 read-only SDK witness"
         );
+        if arm64 { protections_programmes::exiger_arm(&out.join("t3-reader.elf")); }
     }
     // Le banc Q35 double assemble les modules historiques dans une copie isolée.
     println!("cargo::rustc-check-cfg=cfg(feature, values(\"net-q35-duo\"))");
@@ -238,7 +249,7 @@ fn main() {
         println!("cargo::rerun-if-changed=../libs/nova-system/src");
         let mut sdk=Command::new(env::var_os("RUSTC").unwrap());
         if configurable {sdk.args(["--cfg","feature=\"network-v1\"","--cfg","feature=\"udp-v1-ffi\""]);}
-        let built=sdk
+        let built=sdk.args(&options_arm)
             .args(["--edition=2024","--crate-type=rlib","--crate-name","nova_system","--cfg",if tcp {"feature=\"tcp-v1-ffi\""} else {"feature=\"udp-v1-ffi\""},
                    "--target",&target,"-Cpanic=abort","-Copt-level=s","-Cno-redzone=yes","-Coverflow-checks=on",
                    &format!("-C{modele}"),"../libs/nova-system/src/lib.rs","-o"])
@@ -260,13 +271,17 @@ fn main() {
             }
             if tcp && active_v6 {cc.arg("-DTCP_ACTIVE_V6");}
             if target=="x86_64-unknown-none" {
-                cc.args(["--target=x86_64-none-elf","-mno-red-zone","-mno-sse","-mno-mmx"]);
-            }else{ cc.args(["--target=aarch64-none-elf","-mgeneral-regs-only"]); }
+                cc.args(["--target=x86_64-none-elf","-mno-red-zone","-mno-sse","-mno-mmx","-fPIE"]);
+            }else{ cc.args(["--target=aarch64-none-elf","-mgeneral-regs-only",protections_programmes::ARM_C]); }
             if compiler=="clang++" {cc.args(["-fno-exceptions","-fno-rtti"]);}
             let status=cc.args([std,"-Os","-ffreestanding","-fno-stack-protector","-fno-builtin",
                     "-Wall","-Wextra","-Werror","-I../libs/nova-system/include","-c"])
                 .arg(Path::new("../tests/ethernet_v1").join(source)).arg("-o").arg(out.join(object)).status().unwrap();
             assert!(status.success(),"construction de {source}");
+            // Côté ARM, l'éditeur de liens contrôle chaque objet (voir ARM).
+            if target=="x86_64-unknown-none" {
+                if let Err(raison)=protections_programmes::objet_x86(&std::fs::read(out.join(object)).unwrap()) {panic!("{source} : {raison}");}
+            }
         }
     }
     let auto = env::var_os("CARGO_FEATURE_NET_AUTO_LAB").is_some();
@@ -366,6 +381,7 @@ fn main() {
             continue;
         }
         let mut rust = Command::new(env::var_os("RUSTC").unwrap());
+        rust.args(&options_arm);
         rust.arg(format!("--remap-path-prefix={}/.rustup=/rustup", env::var("HOME").unwrap()));
         let linker = if nvme_rw {
             format!("link-arg=-T{}", script_service.display())
@@ -406,7 +422,7 @@ fn main() {
         let compact = name.starts_with("nvme_") || matches!(
             name,
             "instance_manager" | "instance_sample" | "devices" | "net_preparation" | "edu" | "edu_dma" | "storage/relay" | "storage/disk" | "storage/stream_disk" | "storage/requester" | "storage/control"
-        );
+        ) || (arm64 && name == "storage/service"); // une seule page, pastilles comprises
         if name == "devices" && env::var_os("CARGO_FEATURE_MATERIEL_LAB").is_some() {
             rust.arg("--cfg").arg("materiel_lab");
         }
@@ -493,10 +509,11 @@ fn main() {
                 &linker,
                 "-o",
             ])
-            .arg(output)
+            .arg(&output)
             .status()
             .expect("compilation du programme utilisateur");
         assert!(ok.success(), "édition de liens de {name}");
+        if arm64 { protections_programmes::exiger_arm(&output); }
     }
     println!("cargo::rerun-if-changed=../../novaFS/src");
     println!("cargo::rerun-if-changed=../../novaFS/Cargo.toml");
@@ -520,6 +537,7 @@ fn main() {
         "-Clink-arg=-zmax-page-size=4096",
         &format!("-Clink-arg=-T{}", linker.display()),
     ])
+    .chain(options_arm.iter().map(String::as_str))
     .collect::<Vec<_>>()
     .join("\x1f");
     let arm = env::var_os("CARGO_FEATURE_GESTIONNAIRE_4D").is_some();
@@ -554,6 +572,7 @@ fn main() {
         assert!(built.success(), "construction des acteurs 4D");
         for name in ["gestionnaire", "pair"] {
             std::fs::copy(work.join(&target).join("release").join(name), out.join(format!("{name}.elf"))).unwrap();
+            if arm64 { protections_programmes::exiger_arm(&out.join(format!("{name}.elf"))); }
         }
     }
     let mut cargo_service = Command::new(env::var_os("CARGO").unwrap());
@@ -610,6 +629,7 @@ fn main() {
         out.join("storage-media.bin"),
     )
     .unwrap();
+    if arm64 { protections_programmes::exiger_arm(&out.join("storage-media.bin")); }
 
     println!("cargo::rerun-if-env-changed=NOVA_DOC_TRACE");
     println!("cargo::rerun-if-env-changed=NOVA_HISTORY_ENTRIES");
@@ -665,6 +685,7 @@ fn main() {
     for &(name, installation) in installation::COMMANDS {
         let path = out.join(format!("{name}.elf"));
         std::fs::copy(work.join(&target).join("release").join(name), &path).unwrap();
+        if arm64 { protections_programmes::exiger_arm(&path); }
         if name != "nsh" {
             let documentation = matches!(name, "ls" | "rm" | "vi" | "pwd" | "cat" | "head" | "tail" | "wc" | "more" | "cp" | "mv" | "touch" | "mkdir" | "rmdir");
             catalog.push_str(&format!("(include_bytes!({path:?}),{installation},{},{documentation}),", name == "probe"));
@@ -683,6 +704,7 @@ fn main() {
         println!("cargo::rerun-if-changed={}", source.display());
         let admitted = out.join("thread-witness.elf");
         std::fs::copy(&source, &admitted).expect("admission du témoin externe");
+        if arm64 { protections_programmes::exiger_arm(&admitted); }
         catalog.push_str(&format!("(include_bytes!({admitted:?}),crate::instance_abi::WITNESS,true,false),"));
     } else {
         // L’indice 15 est réservé au profil SDK.

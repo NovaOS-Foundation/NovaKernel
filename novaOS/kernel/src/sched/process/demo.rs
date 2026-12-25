@@ -35,7 +35,7 @@ pub(super) enum Action {
     Owner,
     WriteReadOnly,
     UnknownEntry,
-    BadStack,
+    BadStack, #[cfg(target_arch = "aarch64")] Unmarked = 32,
 }
 use Action::*;
 
@@ -212,7 +212,7 @@ pub(crate) fn test() {
         if addr != 0 {
             assert_eq!(f.address, addr);
         }
-    }
+    } #[cfg(target_arch = "aarch64")] saut_sans_pastille();
     // Aucun join, reap ou spawn pendant cette attente. Les deux processus
     // de calcul restent toujours prêts et interdiraient une veille naturelle.
     PREEMPT_REAPER.store(true, Ordering::Relaxed);
@@ -274,4 +274,28 @@ pub(super) fn spawn_pinned(cpu: usize, seed: u64) -> Child {
     let mut data = [0u8; 24];
     data[8..16].copy_from_slice(&seed.to_le_bytes());
     prepare_and_publish(DEMO, &data, None, None, Some(1 << cpu)).unwrap()
+}
+
+// En fin de fichier, et appelée sans ligne de plus : les numéros de ligne des autres
+// architectures ne bougent pas, leur noyau reste identique octet pour octet.
+#[cfg(target_arch = "aarch64")]
+fn saut_sans_pastille() {
+    // Saut indirect vers une cible marquée, puis vers une cible sans pastille.
+    let victim = spawn_demo(Unmarked, 99, 0).unwrap();
+    let pid = victim.0.number;
+    let issue = victim.join();
+    let refus = crate::arch::cfi::bti();
+    if refus {
+        let Outcome::Fault(f) = issue else {
+            panic!("saut vers une cible sans pastille accepté");
+        };
+        // Classe 0x0d « Branch Target », BTYPE=3 : `br` depuis une page gardée.
+        assert_eq!(f.syndrome, 0x3600_0003);
+    } else {
+        assert_eq!(issue, Outcome::Exit(99));
+    }
+    hal::log(format_args!(
+        "PROC cible sans pastille pid={pid} {}",
+        if refus { "refusee" } else { "acceptee, BTI indisponible" }
+    ));
 }
