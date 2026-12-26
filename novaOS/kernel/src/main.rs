@@ -224,6 +224,8 @@ fn main_thread() {
     live_video::jalon(live_video::ORDONNANCEUR);
     smp_stage!(Bsp);
     boot_id::init();
+    #[cfg(garde_permanente)]
+    hardware::block::reserver_domaine();
     #[cfg(all(target_arch = "x86_64", feature = "admission-i219"))]
     hardware::i219::demarrer();
     #[cfg(feature = "ethernet-oem-amont-ram")]

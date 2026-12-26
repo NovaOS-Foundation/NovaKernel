@@ -66,14 +66,9 @@ impl Domaine {
         Some((t, (a >> 12) as usize & 511))
     }
 
-    /// Pose une page. Une place occupée est refusée : il faut la retirer.
-    pub fn poser(&mut self, c: &mut impl Cadres, n: usize, page: u64, droits: u64) -> Result<u64, Refus> {
-        if n >= PAGES_MAX || page == 0 || page & 4095 != 0 || page >> 52 != 0
-            || droits == 0 || droits & !(LECTURE | ECRITURE) != 0
-        {
-            return Err(Refus::Reservation);
-        }
-        let a = self.adresse(n);
+    /// Table qui portera l'adresse `a`, créée vide avec ses parentes si besoin.
+    /// Une table vide n'accorde aucune page.
+    fn descendre(&self, c: &mut impl Cadres, a: u64) -> Result<u64, Refus> {
         let mut t = self.sommet;
         for niveau in (1..4).rev() {
             let i = (a >> (12 + 9 * niveau)) as usize & 511;
@@ -84,6 +79,25 @@ impl Domaine {
                 neuf
             };
         }
+        Ok(t)
+    }
+
+    /// Construit d'avance les tables des premières pages et celle du bus. Rien
+    /// n'est ouvert : aucune page n'est posée et la fonction reste sans contexte.
+    pub fn preparer(&self, c: &mut impl Cadres, racine: u64) -> Result<(), Refus> {
+        self.descendre(c, self.adresse(0))?;
+        self.table_du_bus(c, racine).map(|_| ())
+    }
+
+    /// Pose une page. Une place occupée est refusée : il faut la retirer.
+    pub fn poser(&mut self, c: &mut impl Cadres, n: usize, page: u64, droits: u64) -> Result<u64, Refus> {
+        if n >= PAGES_MAX || page == 0 || page & 4095 != 0 || page >> 52 != 0
+            || droits == 0 || droits & !(LECTURE | ECRITURE) != 0
+        {
+            return Err(Refus::Reservation);
+        }
+        let a = self.adresse(n);
+        let t = self.descendre(c, a)?;
         let i = (a >> 12) as usize & 511;
         if c.lire(t, i) != 0 {
             return Err(Refus::Reservation);
@@ -115,15 +129,21 @@ impl Domaine {
         (self.sommet | 1, u64::from(self.numero) << 8 | 2)
     }
 
+    fn table_du_bus(&self, c: &mut impl Cadres, racine: u64) -> Result<u64, Refus> {
+        let bus = usize::from(self.rid >> 8) * 2;
+        let e = c.lire(racine, bus);
+        if e & 1 != 0 {
+            return Ok(e & !4095);
+        }
+        let t = c.nouveau().ok_or(Refus::Memoire)?;
+        c.ecrire(racine, bus, t | 1);
+        Ok(t)
+    }
+
     /// Ouvre le domaine à la fonction. Le mot de présence est écrit en dernier.
     pub fn ouvrir(&self, c: &mut impl Cadres, racine: u64) -> Result<(), Refus> {
-        let (bus, i) = (usize::from(self.rid >> 8) * 2, usize::from(self.rid & 255) * 2);
-        let e = c.lire(racine, bus);
-        let t = if e & 1 != 0 { e & !4095 } else {
-            let t = c.nouveau().ok_or(Refus::Memoire)?;
-            c.ecrire(racine, bus, t | 1);
-            t
-        };
+        let t = self.table_du_bus(c, racine)?;
+        let i = usize::from(self.rid & 255) * 2;
         if (c.lire(t, i), c.lire(t, i + 1)) != (0, 0) {
             return Err(Refus::Reservation);
         }

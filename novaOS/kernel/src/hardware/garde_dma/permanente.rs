@@ -61,6 +61,18 @@ impl Etat {
         }
         Some(())
     }
+    /// Rang du domaine de `rid`, construit fermé et vide au premier appel. Il
+    /// reste au noyau jusqu'à l'arrêt : seul son usage passe d'un pilote à l'autre.
+    fn inscrire(&mut self, t: &mut Tables, i: &Installee, unite: usize, rid: u16) -> Result<usize, Refus> {
+        if let Some(n) = self.places.iter().position(|p| p.d.rid() == rid) {
+            return Ok(n);
+        }
+        self.places.try_reserve(1).map_err(|_| Refus::Memoire)?;
+        let numero = u16::try_from(self.places.len()).map_err(|_| Refus::Capacite)? + PREMIER_NUMERO;
+        let d = Domaine::nouveau(t, i.regs.r64(regles::CAP), rid, numero, self.base)?;
+        self.places.push(Place { d, unite, pris: false, refus: 0, perdu: false });
+        Ok(self.places.len() - 1)
+    }
 }
 static ETAT: Reserve<Option<Etat>> = Reserve::new(None);
 static TABLES: Reserve<Tables> = Reserve::new(Tables(Vec::new()));
@@ -437,6 +449,26 @@ fn ouvrir_chemin(rid: u16) -> Result<(), Refus> {
     Ok(())
 }
 
+/// Construit au démarrage le domaine d'une carte que le noyau prêtera plus
+/// tard. Sa mémoire, gardée jusqu'à l'arrêt, compte alors dans l'état de repos
+/// et non dans la première session, qui rend ainsi tout ce qu'elle a pris. La
+/// carte reste coupée et son domaine fermé : aucun droit n'est accordé ici.
+/// Sans effet si la garde est absente.
+pub(crate) fn reserver(rid: u16) -> Result<(), Refus> {
+    let _v = VERROU.lock();
+    INSTALLEES.avec(|v| ETAT.avec(|e| TABLES.avec(|t| {
+        let Some(e) = e.as_mut() else { return Ok(()) };
+        let unite = e.table.unite(rid).ok_or(Refus::Table)?;
+        let i = v.get(unite).ok_or(Refus::Table)?;
+        let rang = e.inscrire(t, i, unite, rid)?;
+        // Avant comme après ces écritures, l'unité refuse tout à cette carte.
+        // `Titre::ouvrir` vide ses caches avant le premier accès permis.
+        let r = e.places[rang].d.preparer(t, i.racine);
+        t.vider();
+        r
+    })))
+}
+
 /// Prend le domaine de `rid`, vide et fermé. Une carte placée derrière un pont
 /// n'a pas été coupée par le noyau au démarrage : elle l'est ici.
 pub(crate) fn prendre(rid: u16) -> Result<Titre, Refus> {
@@ -456,16 +488,7 @@ pub(crate) fn prendre(rid: u16) -> Result<Titre, Refus> {
         // Les refus antérieurs sont rangés avant la prise : ceux de la session
         // à venir ne doivent pas s'y confondre.
         e.recolter(i, unite).ok_or(Refus::Protection)?;
-        let rang = match e.places.iter().position(|p| p.d.rid() == rid) {
-            Some(n) => n,
-            None => {
-                e.places.try_reserve(1).map_err(|_| Refus::Memoire)?;
-                let numero = u16::try_from(e.places.len()).map_err(|_| Refus::Capacite)? + PREMIER_NUMERO;
-                let d = Domaine::nouveau(t, i.regs.r64(regles::CAP), rid, numero, e.base)?;
-                e.places.push(Place { d, unite, pris: false, refus: 0, perdu: false });
-                e.places.len() - 1
-            }
-        };
+        let rang = e.inscrire(t, i, unite, rid)?;
         let p = &mut e.places[rang];
         if p.pris || p.d.posees() != 0 || p.d.ouvert(t, i.racine) {
             return Err(Refus::Reservation);

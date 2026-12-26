@@ -175,3 +175,32 @@ fn refus() {
         assert_eq!(d.posees(), 1);
     }
 }
+
+/// Préparé, le domaine ne donne aucun droit et sa session ne demande plus de
+/// mémoire : le bilan du noyau ne bouge plus entre deux ouvertures du disque.
+#[test]
+fn domaine_prepare_sans_droit_ni_memoire_ensuite() {
+    let mut t = Tables::neuves(5);
+    let mut d = Domaine::nouveau(&mut t, CAP, 0xa0, 3, BASE).unwrap();
+    d.preparer(&mut t, RACINE).unwrap();
+    assert_eq!(t.reste, 0);
+    assert!(!d.ouvert(&t, RACINE) && d.posees() == 0);
+    d.preparer(&mut t, RACINE).unwrap();
+    for _ in 0..3 {
+        (0..7).for_each(|n| drop(d.poser(&mut t, n, 0x5000_0000 + n as u64 * 4096, 3).unwrap()));
+        assert!(!t.ordre.iter().any(|&o| o), "aucun accès avant l'ouverture");
+        d.ouvrir(&mut t, RACINE).unwrap();
+        assert!(t.traduire(0xa0, d.adresse(6)).is_some());
+        d.fermer(&mut t, RACINE).unwrap();
+        d.tout_oter(&mut t);
+        t.ordre.clear();
+    }
+    for reste in 1..5 {
+        let mut t = Tables::neuves(reste);
+        let d = Domaine::nouveau(&mut t, CAP, 0xa0, 3, BASE).unwrap();
+        assert_eq!(d.preparer(&mut t, RACINE), Err(Refus::Memoire));
+        t.reste = 5;
+        d.preparer(&mut t, RACINE).unwrap();
+        assert_eq!(t.reste, reste, "les tables déjà faites sont reprises");
+    }
+}

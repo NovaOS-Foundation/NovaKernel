@@ -48,6 +48,17 @@ const IOVA: u64 = 0x0800_0000;
 #[cfg(garde_permanente)]
 static IOVA: AtomicU64 = AtomicU64::new(0);
 const SID: u16 = 6 << 3;
+/// Domaine DMA du disque, construit au démarrage si la carte est présente. Un
+/// refus n'est pas fatal : l'ouverture d'une session refait la même demande.
+#[cfg(garde_permanente)]
+pub(crate) fn reserver_domaine() {
+    use super::{garde_dma::permanente, pci_ports};
+    if pci_ports::port(SID, 0, 4, None) == 0x1042_1af4 {
+        if let Err(e) = permanente::reserver(SID) {
+            hal::log(format_args!("DMA domaine du disque non reserve {e:?}"));
+        }
+    }
+}
 const VIRTIO: u64 = (1 << 32) | (1 << 33) | (1 << 6) | (1 << 9);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Error {
