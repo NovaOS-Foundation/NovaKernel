@@ -148,7 +148,10 @@ pub(crate) fn saisie() -> Option<impl FnMut() -> char> {
     // Les contrôleurs d'abord : le firmware cesse alors d'imiter un clavier
     // interne avec un clavier USB.
     let mut superviseur = Superviseur::demarrer();
-    let mut interne = Keyboard::init().inspect_err(|e| hal::log(format_args!("Clavier interne absent : {e}"))).ok();
+    let mut interne = Keyboard::init()
+        .inspect(|_| hal::log(format_args!("Clavier PS/2 prêt (AZERTY).")))
+        .inspect_err(|e| hal::log(format_args!("Clavier interne absent : {e}")))
+        .ok();
     let mut usb = usb::clavier::Decodeur::neuf();
     let mut affiche = usb::message();
     Some(move || loop {
