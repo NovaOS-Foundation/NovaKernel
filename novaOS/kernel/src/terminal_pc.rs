@@ -43,7 +43,8 @@ struct Grille {
     colonnes: usize,
     lignes: usize,
     cases: Vec<Case>,
-    /// Page de l'invite pendant qu'un programme occupe tout l'écran.
+    /// L'autre page. Celle d'un programme en plein écran a plus de lignes que celle de
+    /// l'invite : elle prend aussi la place de l'en-tête.
     autre: Vec<Case>,
     plein: bool,
     x: usize,
@@ -71,15 +72,15 @@ fn avec<R>(f: impl FnOnce(&mut Grille) -> R) -> Option<R> {
 }
 
 impl Grille {
-    fn nouvelle(colonnes: usize, lignes: usize) -> Option<Self> {
-        let page = || {
+    fn nouvelle(colonnes: usize, lignes: usize, tout: usize) -> Option<Self> {
+        let page = |lignes: usize| {
             let mut v = Vec::new();
             v.try_reserve_exact(colonnes * lignes).ok()?;
             v.resize(colonnes * lignes, VIDE);
             Some(v)
         };
         Some(Self {
-            colonnes, lignes, cases: page()?, autre: page()?, plein: false, x: 0, y: 0, attente: false,
+            colonnes, lignes, cases: page(lignes)?, autre: page(tout)?, plein: false, x: 0, y: 0, attente: false,
             position: (0, 0), dossier: false, change: true, touches: [0; FILE], tete: 0, nombre: 0, dialogue: 0,
         })
     }
@@ -114,6 +115,11 @@ impl Grille {
             }
         }
     }
+    fn changer_de_page(&mut self, plein: bool) {
+        self.plein = plein;
+        core::mem::swap(&mut self.cases, &mut self.autre);
+        self.lignes = self.cases.len() / self.colonnes;
+    }
     /// Séquences composées par `syscall.rs`, et elles seules.
     fn controle(&mut self, s: &str) -> bool {
         match s {
@@ -129,16 +135,14 @@ impl Grille {
             }
             "\x1b[?1049h" => {
                 if !self.plein {
-                    self.plein = true;
                     self.position = (self.x, self.y);
-                    core::mem::swap(&mut self.cases, &mut self.autre);
+                    self.changer_de_page(true);
                     self.cases.fill(VIDE);
                 }
             }
             "\x1b[?1049l" => {
                 if self.plein {
-                    self.plein = false;
-                    core::mem::swap(&mut self.cases, &mut self.autre);
+                    self.changer_de_page(false);
                     self.aller(self.position.0, self.position.1);
                 }
             }
@@ -242,15 +246,24 @@ const ENTETE: usize = 4;
 #[cfg(not(feature = "etapes-ecran"))]
 const ENTETE: usize = 2;
 
+/// Durée d'un avis USB sans question par-dessus un programme en plein écran.
+const AVIS: u64 = 5 * crate::sched::HZ as u64;
+
+/// Le curseur n'est pas dessiné : il le sera au prochain passage.
+const NULLE_PART: (usize, usize) = (usize::MAX, usize::MAX);
+
 /// Copie de ce qui est à l'écran, au seul fil qui dessine.
 struct Affichage {
     ecran: Screen,
     police: Police,
     colonnes: usize,
-    lignes: usize,
     vu: Vec<Case>,
     ligne: Vec<Case>,
     curseur: (usize, usize),
+    /// Un programme occupe tout l'écran, en-tête compris.
+    plein: bool,
+    /// Un avis USB couvre la première ligne du programme, jusqu'à cet instant.
+    couvert: Option<u64>,
     message: Option<usb::Message>,
     #[cfg(feature = "etapes-ecran")]
     reussi: bool,
@@ -261,37 +274,73 @@ struct Affichage {
 }
 
 impl Affichage {
-    fn ouvrir(mut ecran: Screen) -> Result<Self, &'static str> {
+    fn ouvrir(ecran: Screen) -> Result<Self, &'static str> {
         let police = ecran.police();
         let colonnes = (ecran.width / police.colonne()).saturating_sub(2).min(crate::terminal::MAX_AXIS.into());
         // L'en-tête et une ligne vide restent au-dessus de la session.
-        let lignes = (ecran.height / police.ligne()).saturating_sub(ENTETE + 1).min(crate::terminal::MAX_AXIS.into());
+        let tout = (ecran.height / police.ligne()).min(crate::terminal::MAX_AXIS.into());
+        let lignes = tout.saturating_sub(ENTETE + 1);
         if colonnes < 40 || lignes < 8 {
             return Err("Erreur : écran trop petit pour la session.");
         }
-        let grille = Grille::nouvelle(colonnes, lignes).ok_or("Mémoire insuffisante pour l'écran de la session.")?;
+        let grille = Grille::nouvelle(colonnes, lignes, tout).ok_or("Mémoire insuffisante pour l'écran de la session.")?;
         let (vu, ligne) = (grille.autre.clone(), grille.autre[..colonnes].to_vec());
         let (papier, encre) = (ecran.rgb(5, 12, 22), ecran.rgb(255, 255, 255));
         let (dossier, avis) = (ecran.rgb(110, 180, 255), ecran.rgb(255, 210, 90));
-        ecran.fill(0, 0, ecran.width, ecran.height, papier);
         {
             let _garde = Guard::new();
             // Sûreté : seule publication, sous la garde, avant tout client.
             unsafe { *GRILLE.0.get() = Some(grille) };
         }
         let mut a = Self {
-            ecran, police, colonnes, lignes, vu, ligne, curseur: (0, 0), message: None,
+            ecran, police, colonnes, vu, ligne, curseur: NULLE_PART, plein: false, couvert: None, message: None,
             #[cfg(feature = "etapes-ecran")]
             reussi: false,
             papier, encre, dossier, avis,
         };
-        a.entete(0, crate::BANNER, a.encre);
+        a.page(false);
+        Ok(a)
+    }
+    /// Page de l'invite sous l'en-tête, ou programme sur tout l'écran.
+    fn page(&mut self, plein: bool) {
+        (self.plein, self.couvert) = (plein, None);
+        self.vu.fill(VIDE);
+        self.curseur = NULLE_PART;
+        self.ecran.fill(0, 0, self.ecran.width, self.ecran.height, self.papier);
+        if plein {
+            return;
+        }
+        self.entete(0, crate::BANNER, self.encre);
         #[cfg(feature = "etapes-ecran")]
         {
-            a.entete(1, crate::etapes::resume().as_str(), a.encre);
-            a.entete(2, crate::etapes::verdict(None), a.avis);
+            self.entete(1, crate::etapes::resume().as_str(), self.encre);
+            self.entete(2, crate::etapes::verdict(self.reussi.then_some(true)), self.avis);
         }
-        Ok(a)
+        if let Some(m) = self.message {
+            self.entete(ENTETE - 1, usb::phrase(m).as_str(), self.avis);
+        }
+    }
+    /// L'en-tête est caché pendant un programme en plein écran : un nouvel avis prend sa
+    /// première ligne, tant que la question est posée ou le temps de le lire.
+    fn avis_usb(&mut self) {
+        use usb::Message::*;
+        let m = usb::message();
+        if self.message != Some(m) {
+            self.message = Some(m);
+            self.entete(if self.plein { 0 } else { ENTETE - 1 }, usb::phrase(m).as_str(), self.avis);
+            self.couvert = self.plein.then(|| match m {
+                Code(..) | Question(..) | SupportBloque(_) | QuestionSupport(..) | Ecriture => u64::MAX,
+                _ => crate::sched::ticks() + AVIS,
+            });
+        }
+        if self.couvert.is_some_and(|fin| crate::sched::ticks() >= fin) {
+            self.couvert = None;
+            // La ligne effacée est redessinée par la suite du rafraîchissement.
+            self.entete(0, "", self.avis);
+            self.vu[..self.colonnes].fill(VIDE);
+            self.curseur = NULLE_PART;
+            avec(|g| g.change = true);
+        }
     }
     fn entete(&mut self, n: usize, texte: &str, encre: u32) {
         let (l, h) = (self.police.colonne(), self.police.ligne());
@@ -302,7 +351,7 @@ impl Affichage {
     }
     fn case(&mut self, x: usize, y: usize, c: Case, curseur: bool) {
         let (l, h) = (self.police.colonne(), self.police.ligne());
-        let (px, py) = ((x + 1) * l, (y + ENTETE + 1) * h);
+        let (px, py) = ((x + 1) * l, (y + if self.plein { 0 } else { ENTETE + 1 }) * h);
         self.ecran.fill(px, py, l, h, self.papier);
         if c.ch != ' ' {
             self.police.tracer(&mut self.ecran, px, py, c.ch, if c.dossier { self.dossier } else { self.encre });
@@ -312,25 +361,37 @@ impl Affichage {
         }
     }
     fn rafraichir(&mut self) {
-        let m = usb::message();
-        if self.message != Some(m) {
-            self.message = Some(m);
-            self.entete(ENTETE - 1, usb::phrase(m).as_str(), self.avis);
-        }
         #[cfg(feature = "etapes-ecran")]
         if !self.reussi && a_repondu() {
             self.reussi = crate::etapes::ligne_saisie();
-            self.entete(2, crate::etapes::verdict(Some(true)), self.avis);
+            if !self.plein {
+                self.entete(2, crate::etapes::verdict(Some(true)), self.avis);
+            }
             if !self.reussi {
                 avec(|g| g.dialogue = 0);
             }
         }
-        let Some(Some(curseur)) = avec(|g| core::mem::take(&mut g.change).then_some((g.x, g.y))) else { return };
+        let Some(Some((curseur, plein, lignes))) = avec(|g| core::mem::take(&mut g.change).then_some(((g.x, g.y), g.plein, g.lignes))) else {
+            return self.avis_usb();
+        };
+        if plein != self.plein {
+            self.page(plein);
+        }
+        self.avis_usb();
         let ancien = core::mem::replace(&mut self.curseur, curseur);
-        for y in 0..self.lignes {
+        for y in usize::from(self.couvert.is_some())..lignes {
             let debut = y * self.colonnes;
-            // Une ligne à la fois : la garde n'est jamais tenue pendant un dessin.
-            avec(|g| self.ligne.copy_from_slice(&g.cases[debut..debut + self.colonnes]));
+            // Une ligne à la fois : la garde n'est jamais tenue pendant un dessin. Si la page
+            // a changé entre-temps, le prochain passage la dessine en entier.
+            let lue = avec(|g| {
+                if g.plein == plein {
+                    self.ligne.copy_from_slice(&g.cases[debut..debut + self.colonnes]);
+                }
+                g.plein == plein
+            });
+            if lue != Some(true) {
+                return;
+            }
             for x in 0..self.colonnes {
                 let c = self.ligne[x];
                 let bouge = ancien != curseur && ((x, y) == ancien || (x, y) == curseur);
