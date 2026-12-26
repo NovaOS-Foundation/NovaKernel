@@ -23,8 +23,152 @@ enum Phase {
     Writing(u64, usize),
     Closed,
 }
+/// Ce que la session lit et écrit. Les contrôles du bail sont les mêmes.
+pub(super) enum Support {
+    Carte(Bail),
+    #[cfg(pile_usb)]
+    Memoire(memoire::Disque),
+}
+impl From<Bail> for Support {
+    fn from(b: Bail) -> Self {
+        Self::Carte(b)
+    }
+}
+#[cfg(pile_usb)]
+impl From<memoire::Disque> for Support {
+    fn from(d: memoire::Disque) -> Self {
+        Self::Memoire(d)
+    }
+}
+impl Support {
+    fn secteur(&self) -> usize {
+        match self {
+            Self::Carte(d) => d.size,
+            #[cfg(pile_usb)]
+            Self::Memoire(_) => PAGE,
+        }
+    }
+    fn nombre(&self) -> u64 {
+        match self {
+            Self::Carte(d) => d.count,
+            #[cfg(pile_usb)]
+            Self::Memoire(d) => d.secteurs(),
+        }
+    }
+    fn protege(&self) -> bool {
+        match self {
+            Self::Carte(d) => d.ro,
+            #[cfg(pile_usb)]
+            Self::Memoire(_) => false,
+        }
+    }
+    fn demander(&mut self, l: u64, admis: impl FnOnce() -> bool) -> Result<()> {
+        match self {
+            Self::Carte(d) => {
+                let d = &mut **d;
+                d.entree_autorisee(d.first + l, 0, d.size, admis)
+            }
+            #[cfg(pile_usb)]
+            Self::Memoire(d) => {
+                d.page(l)?;
+                admis().then_some(()).ok_or(Error::State)
+            }
+        }
+    }
+    fn recevoir(&mut self) -> Result<()> {
+        match self {
+            Self::Carte(d) => d.finish_read(),
+            #[cfg(pile_usb)]
+            Self::Memoire(_) => Ok(()),
+        }
+    }
+    fn extraire(&self, _l: u64, at: usize, out: &mut [u8]) {
+        match self {
+            Self::Carte(d) => d.p.0[20].mem.bytes(at, out),
+            #[cfg(pile_usb)]
+            Self::Memoire(d) => match d.page(_l) {
+                Ok(page) => out.copy_from_slice(&page[at..at + out.len()]),
+                Err(_) => out.fill(0),
+            },
+        }
+    }
+    fn deposer(&mut self, at: usize, octets: &[u8]) {
+        match self {
+            Self::Carte(d) => d.p.0[22].mem.put(at, octets),
+            #[cfg(pile_usb)]
+            Self::Memoire(d) => d.deposer(at, octets),
+        }
+    }
+    fn valider(&mut self, l: u64, admis: impl FnOnce() -> bool) -> Result<()> {
+        match self {
+            Self::Carte(d) => {
+                let d = &mut **d;
+                d.sortie_autorisee(d.first + l, false, d.size, admis)
+            }
+            #[cfg(pile_usb)]
+            Self::Memoire(d) => {
+                let _gate = crate::sched::Guard::new();
+                if !admis() {
+                    return Err(Error::State);
+                }
+                d.valider(l)
+            }
+        }
+    }
+    fn vider(&mut self, admis: impl FnOnce() -> bool) -> Result<()> {
+        match self {
+            Self::Carte(d) => {
+                let d = &mut **d;
+                d.sortie_autorisee(0, true, d.size, admis)
+            }
+            #[cfg(pile_usb)]
+            Self::Memoire(_) => admis().then_some(()).ok_or(Error::State),
+        }
+    }
+    fn page(&mut self, l: u64, page: &mut [u8; 4096], write: bool, admis: impl FnOnce() -> bool) -> Result<()> {
+        match self {
+            Self::Carte(d) => {
+                let start = d.first.checked_add(l).ok_or(Error::Geometry)?;
+                if write {
+                    d.p.0[22].mem.write_page(page);
+                    d.sortie_autorisee(start, false, 4096, admis)
+                } else {
+                    d.entree_autorisee(start, 0, 4096, admis)
+                        .and_then(|()| d.finish(4097))
+                        .map(|()| d.p.0[20].mem.read_page(page))
+                }
+            }
+            #[cfg(pile_usb)]
+            Self::Memoire(d) => {
+                let _gate = crate::sched::Guard::new();
+                if !admis() {
+                    return Err(Error::State);
+                }
+                if write { d.ecrire(l, page) } else { d.page(l).map(|p| *page = *p) }
+            }
+        }
+    }
+    fn fermer(self) -> Result<()> {
+        match self {
+            Self::Carte(d) => d.close(),
+            #[cfg(pile_usb)]
+            Self::Memoire(d) => {
+                memoire::ranger(d);
+                Ok(())
+            }
+        }
+    }
+    /// Le transport de la carte, absent pour un disque en mémoire.
+    fn carte(&self) -> Option<&Transport> {
+        match self {
+            Self::Carte(d) => Some(d),
+            #[cfg(pile_usb)]
+            Self::Memoire(_) => None,
+        }
+    }
+}
 struct Session {
-    device: Option<Bail>,
+    device: Option<Support>,
     quarantine: bool,
     rights: u8,
     phase: Phase,
@@ -32,7 +176,7 @@ struct Session {
 pub(crate) fn begin_session(rights: u8) -> Result<u64> {
     begin_with(rights, Transport::open)
 }
-pub(super) fn begin_with(rights: u8, open: impl FnOnce() -> Result<Bail>) -> Result<u64> {
+pub(super) fn begin_with<T: Into<Support>>(rights: u8, open: impl FnOnce() -> Result<T>) -> Result<u64> {
     let mut s = SESSION.lock();
     if s.quarantine || s.device.is_some() || OWNER.load(Ordering::Acquire) != 0 {
         return Err(Error::Quarantine);
@@ -43,14 +187,10 @@ pub(super) fn begin_with(rights: u8, open: impl FnOnce() -> Result<Bail>) -> Res
         + 1;
     match open() {
         Ok(d) => {
-            s.device = Some(d);
+            let d = d.into();
             s.phase = Phase::Empty;
-            s.rights = rights
-                & (if s.device.as_ref().unwrap().ro {
-                    !2
-                } else {
-                    255
-                });
+            s.rights = rights & if d.protege() { !2 } else { 255 };
+            s.device = Some(d);
             ACTIF.store(epoch, Ordering::Release);
             Ok(epoch)
         }
@@ -102,7 +242,7 @@ pub(crate) fn retire() -> Result<()> {
     #[cfg(feature = "nsh-novafs-6f")]
     if super::focus::pinned() { s.quarantine = true; return Err(Error::Quarantine); }
     let retrait = match s.device.take() {
-        Some(d) => d.close(),
+        Some(d) => d.fermer(),
         None => ownership::reprendre(),
     };
     if let Err(err) = retrait {
@@ -148,11 +288,11 @@ pub(crate) fn command(pid: u64, key: u64, w: &mut wire::Wire) -> core::result::R
     if phase == Phase::Closed {
         return Err(abi::CLOSED);
     }
-    let d = s.device.as_deref_mut().ok_or(abi::CLOSED)?;
+    let d = s.device.as_mut().ok_or(abi::CLOSED)?;
     let op = w[1];
     let l = lba(w);
     if hw {
-        if !descriptors(d.size, w) {
+        if !descriptors(d.secteur(), w) {
             return Err(abi::BAD_ARGUMENT);
         }
         metrics::record(3, before);
@@ -163,25 +303,23 @@ pub(crate) fn command(pid: u64, key: u64, w: &mut wire::Wire) -> core::result::R
             *w = discovery(number(w, 40) & IMPLEMENTED, true);
         }
         (INFO, BEGIN, Phase::Empty) => {
-            put(w, 4, d.size as u32);
+            put(w, 4, d.secteur() as u32);
             put(w, 16, u32::from(rights));
-            w[8..16].copy_from_slice(&d.count.to_le_bytes());
+            w[8..16].copy_from_slice(&d.nombre().to_le_bytes());
         }
         (READ, BEGIN, Phase::Empty) => {
-            if l >= d.count {
+            if l >= d.nombre() {
                 return Err(abi::BAD_ARGUMENT);
             }
             metrics::begin();
-            if d.entree_autorisee(d.first + l, 0, d.size, || admit(pid, key))
-                .is_err()
-            {
+            if d.demander(l, || admit(pid, key)).is_err() {
                 s.phase = Phase::Closed;
                 return Err(abi::REFUSED);
             }
             s.phase = Phase::Pending(l);
         }
         (READ, END, Phase::Pending(old)) if l == old => {
-            if d.finish_read().is_err() {
+            if d.recevoir().is_err() {
                 s.phase = Phase::Closed;
                 return Err(abi::REFUSED);
             }
@@ -189,22 +327,22 @@ pub(crate) fn command(pid: u64, key: u64, w: &mut wire::Wire) -> core::result::R
         }
         (READ, PIECE, Phase::Readable(old, at)) if l == old => {
             let n = number(w, 4) as usize;
-            if number(w, 16) as usize != at || at.checked_add(n).is_none_or(|end| end > d.size) {
+            if number(w, 16) as usize != at || at.checked_add(n).is_none_or(|end| end > d.secteur()) {
                 return Err(abi::BAD_ARGUMENT);
             }
             let mark = metrics::stamp();
-            d.p.0[20].mem.bytes(at, &mut w[32..32 + n]);
+            d.extraire(l, at, &mut w[32..32 + n]);
             metrics::record(4, mark);
             let next = at + n;
-            s.phase = if next == d.size {
-                metrics::end(d.size);
+            s.phase = if next == d.secteur() {
+                metrics::end(d.secteur());
                 Phase::Empty
             } else {
                 Phase::Readable(l, next)
             };
         }
         (WRITE, BEGIN, Phase::Empty) => {
-            if l >= d.count {
+            if l >= d.nombre() {
                 return Err(abi::BAD_ARGUMENT);
             }
             metrics::begin();
@@ -212,29 +350,25 @@ pub(crate) fn command(pid: u64, key: u64, w: &mut wire::Wire) -> core::result::R
         }
         (WRITE, PIECE, Phase::Writing(old, at)) if l == old => {
             let n = number(w, 4) as usize;
-            if number(w, 16) as usize != at || at.checked_add(n).is_none_or(|end| end > d.size) {
+            if number(w, 16) as usize != at || at.checked_add(n).is_none_or(|end| end > d.secteur()) {
                 return Err(abi::BAD_ARGUMENT);
             }
             let mark = metrics::stamp();
-            d.p.0[22].mem.put(at, &w[32..32 + n]);
+            d.deposer(at, &w[32..32 + n]);
             metrics::record(5, mark);
             w[32..].fill(0);
             s.phase = Phase::Writing(l, at + n);
         }
-        (WRITE, END, Phase::Writing(old, at)) if l == old && at == d.size => {
-            if d.sortie_autorisee(d.first + l, false, d.size, || admit(pid, key))
-                .is_err()
-            {
+        (WRITE, END, Phase::Writing(old, at)) if l == old && at == d.secteur() => {
+            if d.valider(l, || admit(pid, key)).is_err() {
                 s.phase = Phase::Closed;
                 return Err(abi::REFUSED);
             }
-            metrics::end(d.size);
+            metrics::end(d.secteur());
             s.phase = Phase::Empty;
         }
         (FLUSH, BEGIN, Phase::Empty) => {
-            if d.sortie_autorisee(0, true, d.size, || admit(pid, key))
-                .is_err()
-            {
+            if d.vider(|| admit(pid, key)).is_err() {
                 s.phase = Phase::Closed;
                 return Err(abi::REFUSED);
             }
@@ -266,22 +400,14 @@ pub(crate) fn page_command(
     if s.phase != Phase::Empty {
         return Err(abi::REFUSED);
     }
-    let d = s.device.as_deref_mut().ok_or(abi::CLOSED)?;
+    let d = s.device.as_mut().ok_or(abi::CLOSED)?;
     let lba = wire::lba(w);
-    let sectors = (4096 / d.size) as u64;
-    if lba.checked_add(sectors).is_none_or(|end| end > d.count) {
+    let sectors = (4096 / d.secteur()) as u64;
+    if lba.checked_add(sectors).is_none_or(|end| end > d.nombre()) {
         return Err(abi::BAD_ARGUMENT);
     }
-    let start = d.first.checked_add(lba).ok_or(abi::BAD_ARGUMENT)?;
     metrics::begin();
-    let result = if write {
-        d.p.0[22].mem.write_page(page);
-        d.sortie_autorisee(start, false, 4096, || admit(pid, key))
-    } else {
-        d.entree_autorisee(start, 0, 4096, || admit(pid, key))
-            .and_then(|()| d.finish(4097))
-            .map(|()| d.p.0[20].mem.read_page(page))
-    };
+    let result = d.page(lba, page, write, || admit(pid, key));
     if result.is_err() {
         s.phase = Phase::Closed;
         return Err(abi::REFUSED);
@@ -292,7 +418,10 @@ pub(crate) fn page_command(
 
 pub(crate) fn private_frames() -> Result<[u64; 24]> {
     let s = SESSION.lock();
-    let d = s.device.as_ref().ok_or(Error::State)?;
+    // Un disque en mémoire n'expose aucun cadre à une carte.
+    let Some(d) = s.device.as_ref().ok_or(Error::State)?.carte() else {
+        return Ok([0; 24]);
+    };
     let f = d.p.0.map(|f| f.pa);
     #[cfg(target_arch = "x86_64")]
     {
@@ -312,6 +441,7 @@ pub(crate) fn inflight() -> bool {
     let s = SESSION.lock();
     s.device
         .as_ref()
+        .and_then(Support::carte)
         .is_some_and(|d| d.pending.is_some() && d.q.pages[2].mem.r16(2) != d.q.index)
 }
 
@@ -362,5 +492,12 @@ pub(crate) fn publication_unique() -> bool {
     let s = SESSION.lock();
     s.device
         .as_ref()
+        .and_then(Support::carte)
         .is_some_and(|d| d.q.index == 1 && d.p.0[17].mem.r16(2) == 1)
+}
+
+/// La session en cours porte sur le disque en mémoire.
+#[cfg(pile_usb)]
+pub(crate) fn en_memoire() -> bool {
+    matches!(SESSION.lock().device, Some(Support::Memoire(_)))
 }

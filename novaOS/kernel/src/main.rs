@@ -78,6 +78,13 @@ mod smp;
 #[allow(dead_code)]
 #[path = "../../abi/terminal.rs"]
 mod terminal;
+// Entrée et sortie des programmes : l'écran et les claviers d'un PC, sinon le port série.
+#[cfg(pile_usb)]
+mod terminal_pc;
+#[cfg(pile_usb)]
+use terminal_pc as terminal_session;
+#[cfg(not(pile_usb))]
+use arch::serial as terminal_session;
 
 use core::panic::PanicInfo;
 use hal::log;
@@ -660,6 +667,14 @@ fn interactive(
     let Some(mut next_char) = keyboard else {
         return Ok(());
     };
+    #[cfg(pile_usb)]
+    if scenario.is_empty() {
+        #[cfg(feature = "etapes-ecran")]
+        etapes::ceder();
+        return terminal_pc::servir(console.ecran(), next_char);
+    }
+    #[cfg(pile_usb)]
+    let mut next_char = sched::process::pilote_usb::attendre(next_char);
     loop {
         let _line = input::read_line(&mut next_char, &mut console)?;
         #[cfg(feature = "etapes-ecran")]

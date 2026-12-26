@@ -141,9 +141,9 @@ impl Superviseur {
     }
 }
 
-/// Saisie de la console : clavier interne et claviers USB admis. Rend `\0`
-/// quand la ligne d'état de l'USB a changé.
-pub(crate) fn saisie() -> Option<impl FnMut() -> char> {
+/// Saisie : clavier interne et claviers USB admis. Chaque appel surveille aussi
+/// les pilotes et rend la frappe déjà arrivée, sans attendre.
+pub(crate) fn saisie() -> Option<impl FnMut() -> Option<char>> {
     use crate::arch::keyboard::Keyboard;
     // Les contrôleurs d'abord : le firmware cesse alors d'imiter un clavier
     // interne avec un clavier USB.
@@ -153,14 +153,8 @@ pub(crate) fn saisie() -> Option<impl FnMut() -> char> {
         .inspect_err(|e| hal::log(format_args!("Clavier interne absent : {e}")))
         .ok();
     let mut usb = usb::clavier::Decodeur::neuf();
-    let mut affiche = usb::message();
     Some(move || loop {
         superviseur.passer(true);
-        let m = usb::message();
-        if m != affiche {
-            affiche = m;
-            return '\0';
-        }
         let frappe = if let Some(c) = interne.as_mut().and_then(Keyboard::try_char) {
             usb::interne();
             Some(c)
@@ -171,10 +165,26 @@ pub(crate) fn saisie() -> Option<impl FnMut() -> char> {
             Some('\u{f}') => drop(usb::repondre(true)),
             Some('\u{e}') => drop(usb::repondre(false)),
             Some('\u{c}') => usb::verrouiller(!usb::verrouillee()),
-            Some(c) => return c,
-            None => sleep(1),
+            frappe => return frappe,
         }
     })
+}
+
+/// La même saisie pour l'invite du noyau : elle attend une frappe, et rend `\0`
+/// quand la ligne d'état de l'USB a changé.
+pub(crate) fn attendre(mut saisie: impl FnMut() -> Option<char>) -> impl FnMut() -> char {
+    let mut affiche = usb::message();
+    move || loop {
+        if let Some(c) = saisie() {
+            return c;
+        }
+        let m = usb::message();
+        if m != affiche {
+            affiche = m;
+            return '\0';
+        }
+        sleep(1);
+    }
 }
 
 /// Banc : ordres reçus sur le port série, un caractère chacun.

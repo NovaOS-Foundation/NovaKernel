@@ -162,10 +162,13 @@ impl Keyboard {
     fn decode(&mut self, byte: u8) -> Option<char> {
         let event = self.decoder.add_byte(byte).ok()??;
         let accent_key = event.code == KeyCode::Oem4;
-        let DecodedKey::Unicode(ch) = self.decoder.process_keyevent(event)? else {
-            return None;
-        };
-        self.composeur.composer(ch, accent_key)
+        match self.decoder.process_keyevent(event)? {
+            DecodedKey::Unicode(ch) => self.composeur.composer(ch, accent_key),
+            #[cfg(pile_usb)]
+            DecodedKey::RawKey(k) => crate::terminal_pc::speciale(k),
+            #[cfg(not(pile_usb))]
+            DecodedKey::RawKey(_) => None,
+        }
     }
 
     /// Une frappe déjà arrivée, sans attendre.

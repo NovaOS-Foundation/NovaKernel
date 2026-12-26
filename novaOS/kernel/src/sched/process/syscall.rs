@@ -400,7 +400,7 @@ static ALTERNATE: AtomicBool = AtomicBool::new(false);
 
 /// Chaque contrôle est construit ici. Aucune chaîne de contrôle ne provient d’un client.
 fn present(action: u64, argument: u64) -> Result<u64, u64> {
-    use crate::arch::serial;
+    use crate::terminal_session as serial;
     use crate::terminal::*;
     if action == READ_TIMED && (1..=500).contains(&argument) {
         let start = crate::sched::ticks();
@@ -544,7 +544,7 @@ fn console_io(port: u64, address: u64, len: u64) -> Result<u64, u64> {
         }
         loop {
             with(|s| threads::status(s))?;
-            if let Some(b) = crate::arch::serial::input() {
+            if let Some(b) = crate::terminal_session::input() {
                 return Ok(b.into());
             }
             sleep(1)
@@ -578,7 +578,7 @@ fn console_io(port: u64, address: u64, len: u64) -> Result<u64, u64> {
                 display.move_column(address == 0);
             }
         });
-        crate::arch::serial::output(text).map_err(|_| REFUSED)?;
+        crate::terminal_session::output(text).map_err(|_| REFUSED)?;
         return Ok(0);
     }
     let mut buffer = [0; DEBUG_MAX];
@@ -623,19 +623,19 @@ fn console_io(port: u64, address: u64, len: u64) -> Result<u64, u64> {
         });
     }
     if color {
-        crate::arch::serial::output("\x1b[34m").map_err(|_| REFUSED)?;
+        crate::terminal_session::output("\x1b[34m").map_err(|_| REFUSED)?;
     }
     for piece in text.split_inclusive('\n') {
         if let Some(line) = piece.strip_suffix('\n') {
-            crate::arch::serial::output(line)
-                .and_then(|_| crate::arch::serial::output("\r\n"))
+            crate::terminal_session::output(line)
+                .and_then(|_| crate::terminal_session::output("\r\n"))
                 .map_err(|_| REFUSED)?;
         } else {
-            crate::arch::serial::output(piece).map_err(|_| REFUSED)?;
+            crate::terminal_session::output(piece).map_err(|_| REFUSED)?;
         }
     }
     if color {
-        crate::arch::serial::output("\x1b[0m").map_err(|_| REFUSED)?;
+        crate::terminal_session::output("\x1b[0m").map_err(|_| REFUSED)?;
     }
     LINE_OPEN.store(!text.ends_with('\n'), Ordering::Relaxed);
     Ok(len)

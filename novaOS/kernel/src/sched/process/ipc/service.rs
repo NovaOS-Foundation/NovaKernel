@@ -16,6 +16,10 @@ fn journal_profile(profile: u64) -> bool {
 }
 const INSTALLATION: u64 = 0x5345_5256_0000_0000;
 const STOP_LIMIT: u64 = 15_000;
+/// Disque en mémoire : NovaFS formate lui-même un support entièrement vierge.
+/// Même valeur dans `user/novafs/files.rs`.
+#[cfg(pile_usb)]
+const VOLATILE: u64 = u64::from_le_bytes(*b"NOVARAM1");
 
 #[derive(Clone, Copy)]
 pub(in crate::sched::process) struct Session {
@@ -91,6 +95,8 @@ pub(in crate::sched::process) fn launch_session(
     early_ms: [u64; 2],
 ) -> Res<([Child; 4], Child)> {
     let private = crate::hardware::block::private_frames().map_err(|_| DENIED)?;
+    #[cfg(pile_usb)]
+    let memoire = profile == 41 && crate::hardware::block::en_memoire();
     let guard = Guard::new();
     if with(|s| s.processes.manager.is_some()) {
         return Err(REFUSED);
@@ -109,6 +115,10 @@ pub(in crate::sched::process) fn launch_session(
     let setup = with(|s| {
         if matches!(profile, 78..=86) {
             config(s, group[1].0, 13, &[profile]);
+        }
+        #[cfg(pile_usb)]
+        if memoire {
+            config(s, group[1].0, 13, &[VOLATILE]);
         }
         let admin = (lab || matches!(profile, 77..=89)).then_some(client);
         let (rx, admin_tx) = channel(s, owner, admin, RECEIVE)?;

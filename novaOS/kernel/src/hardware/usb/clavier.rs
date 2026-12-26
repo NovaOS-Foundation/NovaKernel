@@ -36,7 +36,7 @@ impl Decodeur {
         };
         match Azerty.map_keycode(touche, &modificateurs, HandleControl::MapLettersToUnicode) {
             DecodedKey::Unicode(c) => self.composeur.composer(c, touche == KeyCode::Oem4),
-            DecodedKey::RawKey(_) => None,
+            DecodedKey::RawKey(k) => crate::terminal_pc::speciale(k),
         }
     }
 }
@@ -56,7 +56,13 @@ fn touche(usage: u8) -> Option<KeyCode> {
     match usage {
         4..0x1e => dans(&LETTRES, 4),
         0x1e..0x3a => dans(&SUITE, 0x1e),
+        0x4a => Some(Home),
         0x4c => Some(Delete),
+        0x4d => Some(End),
+        0x4f => Some(ArrowRight),
+        0x50 => Some(ArrowLeft),
+        0x51 => Some(ArrowDown),
+        0x52 => Some(ArrowUp),
         0x53..0x65 => dans(&PAVE, 0x53),
         _ => None,
     }

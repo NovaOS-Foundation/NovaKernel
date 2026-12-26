@@ -198,7 +198,12 @@ pub(crate) fn cause_pose(args: fmt::Arguments<'_>) {
     }
     // Un arrêt après le bilan doit rester visible, sans l'ancien verdict.
     if CLOS.swap(false, Ordering::Relaxed) {
-        page(|p| if let Some(p) = p { p.vider() });
+        page(|p| if let Some(p) = p {
+            if p.lignes == 0 {
+                p.lignes = p.ecran.height / p.ecran.police().ligne();
+            }
+            p.vider()
+        });
     }
     for morceau in texte.octets().chunks(57) {
         pose(false, format_args!("{}", core::str::from_utf8(morceau).unwrap_or("?")));
@@ -229,10 +234,35 @@ pub(crate) fn attendre_saisie() {
 
 /// Une ligne non vide vient d'être tapée puis validée. Tant que la réussite n'est
 /// pas acquise, chaque ligne recalcule le bilan : un service peut répondre tard.
-pub(crate) fn ligne_saisie() {
+pub(crate) fn ligne_saisie() -> bool {
     static FAIT: AtomicBool = AtomicBool::new(false);
     if !FAIT.load(Ordering::Relaxed) {
         FAIT.store(afficher("texte recu", Some(true)), Ordering::Relaxed);
+    }
+    FAIT.load(Ordering::Relaxed)
+}
+
+/// La session prend tout l'écran : plus aucun dessin d'ici, sauf un arrêt du noyau.
+pub(crate) fn ceder() {
+    page(|p| if let Some(p) = p { p.lignes = 0 });
+}
+/// Faits du démarrage en une ligne, pour l'en-tête de la session.
+pub(crate) fn resume() -> alloc::string::String {
+    let (active, _) = crate::hardware::garde_dma::permanente::constat();
+    let (apic, source, hz) = arch::resume_horloge();
+    alloc::format!("Protection DMA {} | processeurs {}/{} | horloge {apic} {source} {} MHz",
+        if active { "active" } else { "ABSENTE" }, smp::ONLINE.load(Ordering::Acquire).count_ones(), smp::count(), hz / 1_000_000)
+}
+/// Résultat de l'essai. `saisie` : une commande a-t-elle reçu sa réponse ?
+pub(crate) fn verdict(saisie: Option<bool>) -> &'static str {
+    let (active, _) = crate::hardware::garde_dma::permanente::constat();
+    let complet = smp::ONLINE.load(Ordering::Acquire).count_ones() as usize == smp::count()
+        && DEMONSTRATION.load(Ordering::Acquire) && STOCKAGE.load(Ordering::Acquire);
+    match (active, complet, saisie) {
+        (true, true, Some(true)) => "ESSAI REUSSI : noyau ordinaire et session nsh, protection DMA active",
+        (true, _, None) => "ESSAI EN ATTENTE : tape une commande, par exemple ls, puis Entree",
+        (true, ..) => "ESSAI PARTIEL : protection DMA active, demarrage incomplet",
+        _ => "ESSAI NON REUSSI : protection DMA absente ou perdue",
     }
 }
 
@@ -249,12 +279,7 @@ fn afficher(console: &str, saisie: Option<bool>) -> bool {
     let (apic, source, hz) = arch::resume_horloge();
     let etat = |b: bool| if b { "oui" } else if saisie == Some(false) { "non lance" } else { "NON" };
     let complet = en_ligne == smp::count() && demo && stockage;
-    let verdict: &[u8] = match (active, complet, saisie) {
-        (true, true, Some(true)) => b"ESSAI REUSSI : noyau ordinaire demarre, protection DMA active",
-        (true, _, None) => b"ESSAI EN ATTENTE : tape bonjour puis Entree",
-        (true, ..) => b"ESSAI PARTIEL : protection DMA active, demarrage incomplet",
-        _ => b"ESSAI NON REUSSI : protection DMA absente ou perdue",
-    };
+    let verdict = verdict(saisie);
     page(|p| {
         let Some(p) = p else { return };
         p.vider();
@@ -264,11 +289,11 @@ fn afficher(console: &str, saisie: Option<bool>) -> bool {
         let n = paragraphe(p, n, Texte::<240>::composer(format_args!(
             "Processus de demonstration : {} | service de stockage : {}", etat(demo), etat(stockage))).octets());
         let n = paragraphe(p, n, Texte::<240>::composer(format_args!("Console et clavier : {console}")).octets());
-        paragraphe(p, n + 1, verdict);
+        paragraphe(p, n + 1, verdict.as_bytes());
         #[cfg(pile_usb)]
         p.faits_usb();
     });
     CLOS.store(true, Ordering::Relaxed);
-    hal::log(format_args!("ETAPES {}", core::str::from_utf8(verdict).unwrap_or("?")));
+    hal::log(format_args!("ETAPES {}", verdict));
     active && complet && saisie == Some(true)
 }

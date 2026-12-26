@@ -18,6 +18,8 @@ impl Line {
             '\u{8}' => {
                 self.chars.pop();
             }
+            // Les touches sans caractère arrivent en usage privé.
+            '\u{f700}'..='\u{f7ff}' => {}
             ch if !ch.is_control() && self.chars.len() < MAX_CHARS => self.chars.push(ch),
             _ => {}
         }

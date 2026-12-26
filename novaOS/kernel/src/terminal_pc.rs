@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: MIT
+//! Terminal de la session nsh d'un PC : écran et claviers à la place du port série.
+//! Les programmes écrivent dans une grille en mémoire, sous la garde. Un seul fil
+//! dessine ce qui a changé et lit les claviers ; la mémoire vidéo n'est jamais relue.
+//! Aucun client n'envoie de contrôle : ceux reconnus ici viennent du noyau.
+use crate::{
+    hardware::{framebuffer::{Police, Screen}, usb},
+    sched::Guard,
+};
+use alloc::vec::Vec;
+use core::{cell::UnsafeCell, fmt};
+
+/// Touches sans caractère, rendues par les décodeurs de clavier.
+pub(crate) const HAUT: char = '\u{f700}';
+pub(crate) const BAS: char = '\u{f701}';
+pub(crate) const GAUCHE: char = '\u{f702}';
+pub(crate) const DROITE: char = '\u{f703}';
+pub(crate) const DEBUT: char = '\u{f704}';
+pub(crate) const FIN: char = '\u{f705}';
+
+pub(crate) fn speciale(k: pc_keyboard::KeyCode) -> Option<char> {
+    use pc_keyboard::KeyCode::*;
+    Some(match k {
+        ArrowUp => HAUT,
+        ArrowDown => BAS,
+        ArrowLeft => GAUCHE,
+        ArrowRight => DROITE,
+        Home => DEBUT,
+        End => FIN,
+        _ => return None,
+    })
+}
+
+const FILE: usize = 256;
+#[derive(Clone, Copy, PartialEq)]
+struct Case {
+    ch: char,
+    dossier: bool,
+}
+const VIDE: Case = Case { ch: ' ', dossier: false };
+
+struct Grille {
+    colonnes: usize,
+    lignes: usize,
+    cases: Vec<Case>,
+    /// Page de l'invite pendant qu'un programme occupe tout l'écran.
+    autre: Vec<Case>,
+    plein: bool,
+    x: usize,
+    y: usize,
+    /// Dernière colonne écrite : le caractère suivant passe à la ligne.
+    attente: bool,
+    position: (usize, usize),
+    dossier: bool,
+    change: bool,
+    touches: [u8; FILE],
+    tete: usize,
+    nombre: usize,
+    /// 1 : un texte est lu par la session, 2 : sa ligne est validée, 3 : une réponse a suivi.
+    dialogue: u8,
+}
+struct Partage(UnsafeCell<Option<Grille>>);
+// Sûreté : chaque accès se fait sous la garde de l'ordonnanceur, commune aux processeurs.
+unsafe impl Sync for Partage {}
+static GRILLE: Partage = Partage(UnsafeCell::new(None));
+
+fn avec<R>(f: impl FnOnce(&mut Grille) -> R) -> Option<R> {
+    let _garde = Guard::new();
+    // Sûreté : la garde exclut tout autre lecteur, et `f` ne rappelle pas ce module.
+    unsafe { (*GRILLE.0.get()).as_mut().map(f) }
+}
+
+impl Grille {
+    fn nouvelle(colonnes: usize, lignes: usize) -> Option<Self> {
+        let page = || {
+            let mut v = Vec::new();
+            v.try_reserve_exact(colonnes * lignes).ok()?;
+            v.resize(colonnes * lignes, VIDE);
+            Some(v)
+        };
+        Some(Self {
+            colonnes, lignes, cases: page()?, autre: page()?, plein: false, x: 0, y: 0, attente: false,
+            position: (0, 0), dossier: false, change: true, touches: [0; FILE], tete: 0, nombre: 0, dialogue: 0,
+        })
+    }
+    fn aller(&mut self, x: usize, y: usize) {
+        (self.x, self.y, self.attente) = (x.min(self.colonnes - 1), y.min(self.lignes - 1), false);
+    }
+    fn descendre(&mut self) {
+        self.attente = false;
+        if self.y + 1 < self.lignes {
+            self.y += 1;
+        } else {
+            self.cases.copy_within(self.colonnes.., 0);
+            let fin = self.cases.len() - self.colonnes;
+            self.cases[fin..].fill(VIDE);
+        }
+    }
+    fn texte(&mut self, texte: &str) {
+        for ch in texte.chars() {
+            match ch {
+                '\r' => self.aller(0, self.y),
+                '\n' => self.descendre(),
+                '\u{8}' => self.aller(self.x.saturating_sub(1), self.y),
+                _ => {
+                    if self.attente {
+                        self.descendre();
+                        self.x = 0;
+                    }
+                    self.cases[self.y * self.colonnes + self.x] = Case { ch, dossier: self.dossier };
+                    self.attente = self.x + 1 == self.colonnes;
+                    self.x += usize::from(!self.attente);
+                }
+            }
+        }
+    }
+    /// Séquences composées par `syscall.rs`, et elles seules.
+    fn controle(&mut self, s: &str) -> bool {
+        match s {
+            "\x1b[34m" => self.dossier = true,
+            "\x1b[0m" => self.dossier = false,
+            "\x1b[2J\x1b[H" => {
+                self.cases.fill(VIDE);
+                self.aller(0, 0);
+            }
+            "\x1b[K" => {
+                let debut = self.y * self.colonnes;
+                self.cases[debut + self.x..debut + self.colonnes].fill(VIDE);
+            }
+            "\x1b[?1049h" => {
+                if !self.plein {
+                    self.plein = true;
+                    self.position = (self.x, self.y);
+                    core::mem::swap(&mut self.cases, &mut self.autre);
+                    self.cases.fill(VIDE);
+                }
+            }
+            "\x1b[?1049l" => {
+                if self.plein {
+                    self.plein = false;
+                    core::mem::swap(&mut self.cases, &mut self.autre);
+                    self.aller(self.position.0, self.position.1);
+                }
+            }
+            "\x1b7\x1b[999;999H\x1b[6n\x1b8" => {
+                let mut r = Reponse([0; 12], 0);
+                let _ = fmt::Write::write_fmt(&mut r, format_args!("\x1b[{};{}R", self.lignes, self.colonnes));
+                return self.frapper(&r.0[..r.1]);
+            }
+            _ => {
+                let nombre = |s: &str| s.parse::<usize>().ok()?.checked_sub(1);
+                let Some((y, x)) = s.strip_prefix("\x1b[").and_then(|s| s.strip_suffix('H')).and_then(|s| s.split_once(';'))
+                else { return false };
+                let (Some(y), Some(x)) = (nombre(y), nombre(x)) else { return false };
+                self.aller(x, y);
+            }
+        }
+        true
+    }
+    /// Une touche entière, ou rien si la session ne lit plus.
+    fn frapper(&mut self, octets: &[u8]) -> bool {
+        if self.nombre + octets.len() > FILE {
+            return false;
+        }
+        for &o in octets {
+            self.touches[(self.tete + self.nombre) % FILE] = o;
+            self.nombre += 1;
+        }
+        true
+    }
+}
+struct Reponse([u8; 12], usize);
+impl fmt::Write for Reponse {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0.get_mut(self.1..self.1 + s.len()).ok_or(fmt::Error)?.copy_from_slice(s.as_bytes());
+        self.1 += s.len();
+        Ok(())
+    }
+}
+
+/// Octet suivant de la session. Sans terminal PC, le port série sert comme avant.
+pub(crate) fn input() -> Option<u8> {
+    avec(|g| {
+        if g.nombre == 0 {
+            return None;
+        }
+        let o = g.touches[g.tete];
+        g.tete = (g.tete + 1) % FILE;
+        g.nombre -= 1;
+        g.dialogue = match (g.dialogue, o) {
+            (0, b'!'..=b'~') => 1,
+            (1, b'\r') => 2,
+            (d, _) => d,
+        };
+        Some(o)
+    })
+    .unwrap_or_else(crate::arch::serial::input)
+}
+
+pub(crate) fn output(texte: &str) -> fmt::Result {
+    avec(|g| {
+        g.change = true;
+        if texte.starts_with('\x1b') {
+            return g.controle(texte).then_some(()).ok_or(fmt::Error);
+        }
+        g.texte(texte);
+        if g.dialogue == 2 && texte.contains(|c: char| c > ' ') {
+            g.dialogue = 3;
+        }
+        Ok(())
+    })
+    .unwrap_or_else(|| crate::arch::serial::output(texte))
+}
+
+/// Une ligne a été tapée puis lue par la session en cours.
+pub(crate) fn a_servi() -> bool {
+    avec(|g| g.dialogue >= 2).unwrap_or(false)
+}
+/// Une commande a reçu une réponse.
+#[cfg(feature = "etapes-ecran")]
+fn a_repondu() -> bool {
+    avec(|g| g.dialogue == 3).unwrap_or(false)
+}
+
+/// Message du noyau entre deux sessions, sur une page propre à l'invite.
+pub(crate) fn annoncer(texte: &str) {
+    avec(|g| {
+        g.controle("\x1b[?1049l");
+        g.controle("\x1b[0m");
+        if g.x != 0 {
+            g.texte("\r\n");
+        }
+        g.texte(texte);
+        g.texte("\r\n");
+        g.dialogue = 0;
+        g.change = true;
+    });
+}
+
+#[cfg(feature = "etapes-ecran")]
+const ENTETE: usize = 4;
+#[cfg(not(feature = "etapes-ecran"))]
+const ENTETE: usize = 2;
+
+/// Copie de ce qui est à l'écran, au seul fil qui dessine.
+struct Affichage {
+    ecran: Screen,
+    police: Police,
+    colonnes: usize,
+    lignes: usize,
+    vu: Vec<Case>,
+    ligne: Vec<Case>,
+    curseur: (usize, usize),
+    message: Option<usb::Message>,
+    #[cfg(feature = "etapes-ecran")]
+    reussi: bool,
+    papier: u32,
+    encre: u32,
+    dossier: u32,
+    avis: u32,
+}
+
+impl Affichage {
+    fn ouvrir(mut ecran: Screen) -> Result<Self, &'static str> {
+        let police = ecran.police();
+        let colonnes = (ecran.width / police.colonne()).saturating_sub(2).min(crate::terminal::MAX_AXIS.into());
+        // L'en-tête et une ligne vide restent au-dessus de la session.
+        let lignes = (ecran.height / police.ligne()).saturating_sub(ENTETE + 1).min(crate::terminal::MAX_AXIS.into());
+        if colonnes < 40 || lignes < 8 {
+            return Err("Erreur : écran trop petit pour la session.");
+        }
+        let grille = Grille::nouvelle(colonnes, lignes).ok_or("Mémoire insuffisante pour l'écran de la session.")?;
+        let (vu, ligne) = (grille.autre.clone(), grille.autre[..colonnes].to_vec());
+        let (papier, encre) = (ecran.rgb(5, 12, 22), ecran.rgb(255, 255, 255));
+        let (dossier, avis) = (ecran.rgb(110, 180, 255), ecran.rgb(255, 210, 90));
+        ecran.fill(0, 0, ecran.width, ecran.height, papier);
+        {
+            let _garde = Guard::new();
+            // Sûreté : seule publication, sous la garde, avant tout client.
+            unsafe { *GRILLE.0.get() = Some(grille) };
+        }
+        let mut a = Self {
+            ecran, police, colonnes, lignes, vu, ligne, curseur: (0, 0), message: None,
+            #[cfg(feature = "etapes-ecran")]
+            reussi: false,
+            papier, encre, dossier, avis,
+        };
+        a.entete(0, crate::BANNER, a.encre);
+        #[cfg(feature = "etapes-ecran")]
+        {
+            a.entete(1, crate::etapes::resume().as_str(), a.encre);
+            a.entete(2, crate::etapes::verdict(None), a.avis);
+        }
+        Ok(a)
+    }
+    fn entete(&mut self, n: usize, texte: &str, encre: u32) {
+        let (l, h) = (self.police.colonne(), self.police.ligne());
+        self.ecran.fill(0, n * h, self.ecran.width, h, self.papier);
+        for (i, ch) in texte.chars().take(self.colonnes).enumerate() {
+            self.police.tracer(&mut self.ecran, (i + 1) * l, n * h, ch, encre);
+        }
+    }
+    fn case(&mut self, x: usize, y: usize, c: Case, curseur: bool) {
+        let (l, h) = (self.police.colonne(), self.police.ligne());
+        let (px, py) = ((x + 1) * l, (y + ENTETE + 1) * h);
+        self.ecran.fill(px, py, l, h, self.papier);
+        if c.ch != ' ' {
+            self.police.tracer(&mut self.ecran, px, py, c.ch, if c.dossier { self.dossier } else { self.encre });
+        }
+        if curseur {
+            self.ecran.fill(px, py + h - 3, l - 1, 3, self.encre);
+        }
+    }
+    fn rafraichir(&mut self) {
+        let m = usb::message();
+        if self.message != Some(m) {
+            self.message = Some(m);
+            self.entete(ENTETE - 1, usb::phrase(m).as_str(), self.avis);
+        }
+        #[cfg(feature = "etapes-ecran")]
+        if !self.reussi && a_repondu() {
+            self.reussi = crate::etapes::ligne_saisie();
+            self.entete(2, crate::etapes::verdict(Some(true)), self.avis);
+            if !self.reussi {
+                avec(|g| g.dialogue = 0);
+            }
+        }
+        let Some(Some(curseur)) = avec(|g| core::mem::take(&mut g.change).then_some((g.x, g.y))) else { return };
+        let ancien = core::mem::replace(&mut self.curseur, curseur);
+        for y in 0..self.lignes {
+            let debut = y * self.colonnes;
+            // Une ligne à la fois : la garde n'est jamais tenue pendant un dessin.
+            avec(|g| self.ligne.copy_from_slice(&g.cases[debut..debut + self.colonnes]));
+            for x in 0..self.colonnes {
+                let c = self.ligne[x];
+                let bouge = ancien != curseur && ((x, y) == ancien || (x, y) == curseur);
+                if c != self.vu[debut + x] || bouge {
+                    self.vu[debut + x] = c;
+                    self.case(x, y, c, (x, y) == curseur);
+                }
+            }
+        }
+    }
+}
+
+/// Frappe d'un clavier admis, telle qu'un terminal l'enverrait.
+fn transmettre(ch: char) {
+    let mut octets = [0; 4];
+    let suite: &[u8] = match ch {
+        HAUT => b"\x1b[A",
+        BAS => b"\x1b[B",
+        DROITE => b"\x1b[C",
+        GAUCHE => b"\x1b[D",
+        DEBUT => b"\x1b[H",
+        FIN => b"\x1b[F",
+        '\u{7f}' => b"\x1b[3~",
+        '\n' => b"\r",
+        c => c.encode_utf8(&mut octets).as_bytes(),
+    };
+    avec(|g| g.frapper(suite));
+}
+
+/// Tient l'écran et les claviers jusqu'à l'arrêt. `suivante` ne bloque pas.
+pub(crate) fn servir(ecran: Screen, mut suivante: impl FnMut() -> Option<char>) -> Result<(), &'static str> {
+    let mut affichage = Affichage::ouvrir(ecran)?;
+    crate::sched::process::session_pc::lancer()?;
+    loop {
+        // Toutes les frappes arrivées, puis un seul dessin.
+        while let Some(ch) = suivante() {
+            transmettre(ch);
+        }
+        affichage.rafraichir();
+        crate::sched::sleep(1);
+    }
+}

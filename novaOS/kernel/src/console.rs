@@ -46,6 +46,11 @@ impl Console {
         })
     }
 
+    #[cfg(pile_usb)]
+    pub(crate) fn ecran(self) -> Screen {
+        self.screen
+    }
+
     /// Met à jour la ligne de l'USB, juste au-dessus de la saisie.
     #[cfg(pile_usb)]
     pub fn avis(&mut self) {
