@@ -8,6 +8,7 @@
 extern crate alloc;
 
 mod admission;
+mod journal;
 pub(crate) mod clavier;
 mod mediation;
 #[allow(dead_code)]
@@ -19,6 +20,7 @@ use crate::{hal::{log, timer}, memory, sched::{self, sync::Mutex}};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub(crate) use admission::Message;
+pub(crate) use journal::{ajouter as journaliser, noter_disque};
 use admission::{Admission, Tirage};
 use mediation::{Ecriture, Lecture, Registres};
 
@@ -413,6 +415,14 @@ pub(crate) fn phrase(m: Message) -> alloc::string::String {
         Message::Pret => "USB prêt.".into(),
         Message::Accepte => "Clavier USB accepté.".into(),
         Message::Refuse => "Clavier USB refusé.".into(),
+        Message::SupportBloque(p) => format!("Clé USB bloquée, port {p}. Tape sur le clavier du PC pour décider."),
+        Message::QuestionSupport(p, ancien) => format!("Clé USB port {p}, {}. Ctrl+O : y écrire le journal. Ctrl+N : refuser.",
+            if ancien { "présente au démarrage" } else { "vient d'être branchée" }),
+        Message::SupportRefuse => "Clé USB refusée.".into(),
+        Message::Ecriture => "Écriture du journal sur la clé USB. Ne la retire pas.".into(),
+        Message::Journal(n, true) => format!("Journal écrit et relu dans BOOT{n:04}. La clé peut être retirée."),
+        Message::Journal(n, false) => format!("Journal relu dans BOOT{n:04}, mais la clé ne confirme pas ses écritures."),
+        Message::JournalRefuse(m) => format!("Journal non écrit : {}.", journal::motif(m)),
         Message::Verrouille => "Nouveaux appareils USB interdits. Ctrl+L : autoriser.".into(),
         Message::Deverrouille => "Nouveaux appareils USB examinés à nouveau.".into(),
         Message::Appareil(c) => format!("Appareil USB refusé (classe {c:02x})."),
@@ -514,6 +524,9 @@ pub(crate) fn servir(i: usize, demande: u64, valeur: u64) -> Resultat<u64> {
             consigner(detail, valeur);
             Ok(0)
         }
+        // Lu mot à mot : aucune adresse du pilote n'entre dans le noyau.
+        fil::JOURNAL if ADMISSION.lock().depose(i) => journal::lire(detail as usize).ok_or(Erreur::Argument),
+        fil::HEURE => Ok(sched::ticks() * 1000 / u64::from(sched::HZ)),
         fil::RAPPORT if (1..256).contains(&detail) => {
             // Ni la touche ni le code : seulement que ce clavier est bien lu.
             if admettre(|a, t| a.rapport(i, detail as u8, valeur.to_le_bytes(), t)) {
@@ -550,6 +563,15 @@ fn pause(us: u64) {
 fn apprendre(i: usize, nature: u8, slot: u8, port: u8, v: u64) -> bool {
     match nature {
         fil::A_DEMANDE => admettre(|a, t| a.demander(i, slot, port, v, t)),
+        fil::A_DEMANDE_SUPPORT => admettre(|a, t| a.demander_support(i, slot, port, v, t)),
+        fil::A_JOURNAL => {
+            let issue = match (v as u8, v >> 8 & 1 != 0, (v >> 16) as u8) {
+                (n @ 1..=8, durable, 0) => Ok((n, durable)),
+                (_, _, m) => Err(m),
+            };
+            admettre(|a, t| a.conclure(i, slot, issue, t));
+            true
+        }
         fil::A_DEPART => {
             admettre(|a, t| a.partir(i, slot, t));
             true
@@ -586,8 +608,11 @@ fn consigner(detail: u32, v: u64) {
     match detail as u8 {
         fil::A_PRET => noter(format_args!("USB pret ports={port} version={v:x}")),
         fil::A_ARRIVEE => noter(format_args!("USB arrivee slot={slot} port={port} fonction={} classe={:06x}",
-            match v >> 24 { 1 => "hub", 2 => "clavier", _ => "autre" }, v & 0xff_ffff)),
+            match v >> 24 { 1 => "hub", 2 => "clavier", 3 => "support", 4 => "support-uas", _ => "autre" }, v & 0xff_ffff)),
         fil::A_DEMANDE => noter(format_args!("USB clavier bloque slot={slot} port={port} : a accepter")),
+        fil::A_DEMANDE_SUPPORT => noter(format_args!("USB support bloque slot={slot} port={port} : a accepter")),
+        fil::A_JOURNAL => noter(format_args!("USB journal slot={slot} emplacement={} vidage={} motif={}", v & 0xff, v >> 8 & 1, v >> 16 & 0xff)),
+        fil::A_SUPPORT => noter(format_args!("USB support ouvert slot={slot} blocs={v}")),
         fil::A_REFUS => noter(format_args!("USB refuse port={port} classe={:06x}", v & 0xff_ffff)),
         fil::A_ECHEC => noter(format_args!("USB echec port={port} cause={v:x}")),
         fil::A_DEPART => noter(format_args!("USB depart slot={slot}")),

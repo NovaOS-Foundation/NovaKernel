@@ -190,3 +190,122 @@ fn ordres_bornes() {
     a.ordonner(0, fil::O_BILAN);
     assert!(a.sourd(0));
 }
+
+// --- Clés et disques ---------------------------------------------------------------
+
+const ISSUE: Result<(u8, bool), u8> = Ok((3, true));
+/// Un clavier interne, puis une clé dont la question est affichée depuis assez longtemps.
+fn cle() -> Admission {
+    let mut a = Admission::neuve();
+    a.interne(&mut code);
+    assert!(a.demander_support(1, 2, 6, 9, &mut code));
+    assert_eq!((a.message(), a.ordre(1), a.depose(1)), (Message::QuestionSupport(6, true), 0, false));
+    a.heure(LECTURE_MS, &mut code);
+    a
+}
+
+#[test]
+fn support_ouvert_par_un_accord_et_pour_un_seul_depot() {
+    let mut a = cle();
+    assert!(a.repondre(true, &mut code));
+    assert_eq!((a.message(), a.ordre(1)), (Message::Ecriture, ordre(fil::O_ACCEPTER, 2, 9)));
+    // Seul le pilote de ce contrôleur lit le journal, et seulement maintenant.
+    assert_eq!((a.depose(0), a.depose(1), a.depose(9)), (false, true, false));
+    a.conclure(1, 2, ISSUE, &mut code);
+    assert_eq!((a.message(), a.depose(1)), (Message::Journal(3, true), false));
+    a.conclure(1, 2, Err(4), &mut code);
+    assert_eq!(a.message(), Message::Journal(3, true));
+    // Rebranchée, la même clé redevient inconnue.
+    assert!(a.demander_support(1, 2, 6, 10, &mut code));
+    assert_eq!((a.message(), a.depose(1)), (Message::QuestionSupport(6, true), false));
+}
+
+#[test]
+fn support_refuse_ou_reponse_trop_rapide() {
+    let mut a = Admission::neuve();
+    a.interne(&mut code);
+    a.demander_support(0, 1, 6, 9, &mut code);
+    assert!(!a.repondre(true, &mut code));
+    assert_eq!((a.depose(0), a.ordre(0)), (false, 0));
+    let mut a = cle();
+    assert!(a.repondre(false, &mut code));
+    assert_eq!((a.message(), a.ordre(1), a.depose(1)), (Message::SupportRefuse, ordre(fil::O_REFUSER, 2, 9), false));
+    assert!(!a.repondre(true, &mut code));
+}
+
+#[test]
+fn support_sans_clavier_reste_ferme_et_ne_recoit_aucun_code() {
+    let mut a = Admission::neuve();
+    a.demander_support(0, 1, 6, 9, &mut code);
+    a.heure(60_000, &mut code);
+    assert_eq!((a.message(), a.ordre(0), a.repondre(true, &mut code)), (Message::SupportBloque(6), 0, false));
+    // Une clé qui se dit clavier plus tard ne tape rien, même le bon code.
+    taper(&mut a, 0, 1, CODE);
+    assert_eq!((a.frappe(), a.depose(0), a.message()), (None, false, Message::SupportBloque(6)));
+    // Un clavier en attente reçoit son code malgré la clé.
+    a.demander(0, 2, 4, 10, &mut code);
+    assert_eq!(a.message(), Message::Code(CODE, false, 0));
+    taper(&mut a, 0, 2, CODE);
+    assert_eq!(a.message(), Message::QuestionSupport(6, true));
+}
+
+#[test]
+fn clavier_avant_support_et_delai_repris() {
+    let mut a = cle();
+    a.demander(0, 1, 4, 7, &mut code);
+    assert_eq!((a.message(), a.repondre(true, &mut code)), (Message::Question(4, true), false));
+    a.heure(2 * LECTURE_MS, &mut code);
+    assert!(a.repondre(true, &mut code));
+    // L'accord valait pour le clavier : la clé attend sa propre réponse.
+    assert_eq!((a.message(), a.depose(1), a.repondre(true, &mut code)), (Message::QuestionSupport(6, true), false, false));
+}
+
+#[test]
+fn un_seul_support_ouvert() {
+    let mut a = cle();
+    a.demander_support(0, 3, 8, 11, &mut code);
+    a.repondre(true, &mut code);
+    a.heure(5 * LECTURE_MS, &mut code);
+    assert_eq!((a.message(), a.repondre(true, &mut code), a.depose(0)), (Message::Ecriture, false, false));
+    a.conclure(1, 2, Err(4), &mut code);
+    assert_eq!(a.message(), Message::QuestionSupport(8, true));
+}
+
+#[test]
+fn retrait_pendant_la_question_ou_le_depot() {
+    let mut a = cle();
+    a.partir(1, 2, &mut code);
+    assert!(!a.repondre(true, &mut code));
+    // Un autre appareil au même slot n'hérite de rien.
+    a.demander_support(1, 2, 6, 12, &mut code);
+    assert!(!a.repondre(true, &mut code));
+    a.heure(3 * LECTURE_MS, &mut code);
+    a.repondre(true, &mut code);
+    assert_eq!(a.ordre(1), ordre(fil::O_ACCEPTER, 2, 12));
+    a.partir(1, 2, &mut code);
+    assert_eq!((a.message(), a.depose(1)), (Message::JournalRefuse(RETIRE), false));
+    a.conclure(1, 2, ISSUE, &mut code);
+    assert_eq!(a.message(), Message::JournalRefuse(RETIRE));
+}
+
+#[test]
+fn verrou_et_pilote_tombe_referment_les_supports() {
+    let mut a = cle();
+    a.verrouiller(true, &mut code);
+    assert_eq!((a.message(), a.repondre(true, &mut code), a.ordre(1)), (Message::Verrouille, false, fil::O_VERROUILLER));
+    a.demander_support(1, 3, 6, 13, &mut code);
+    assert_eq!((a.message(), a.ordre(1)), (Message::Verrouille, ordre(fil::O_REFUSER, 3, 13)));
+    let mut a = cle();
+    a.repondre(true, &mut code);
+    a.oublier(1, &mut code);
+    assert_eq!((a.message(), a.depose(1), a.ordre(1)), (Message::JournalRefuse(0), false, 0));
+}
+
+#[test]
+fn conclusion_sans_accord_ignoree() {
+    let mut a = cle();
+    a.conclure(1, 2, ISSUE, &mut code);
+    a.conclure(1, 40, ISSUE, &mut code);
+    a.conclure(7, 2, ISSUE, &mut code);
+    assert_eq!((a.message(), a.depose(1)), (Message::QuestionSupport(6, true), false));
+}

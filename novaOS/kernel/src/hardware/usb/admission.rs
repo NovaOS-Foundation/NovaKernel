@@ -25,6 +25,8 @@ const PAUSE_MAX_MS: u64 = 64_000;
 /// Une question reste affichée ce temps avant qu'une réponse compte : une
 /// frappe destinée à la précédente ne décide pas de la suivante.
 const LECTURE_MS: u64 = 1000;
+/// Motif d'un support retiré pendant le dépôt (`xhci::stockage::Motif`).
+const RETIRE: u8 = 1;
 /// Au-delà de ce délai après le départ du pilote, l'appareil vient d'être branché.
 const DEMARRAGE_MS: u64 = 5000;
 
@@ -37,6 +39,11 @@ enum Etat {
     Demande,
     Epreuve(Epreuve),
     Admis,
+    /// Clé ou disque, à accepter. Jamais par un code : seul un clavier autorisé
+    /// ouvre un support.
+    Support,
+    /// Ouvert pour un seul dépôt du journal.
+    Ouvert,
 }
 #[derive(Clone, Copy)]
 struct Place {
@@ -66,6 +73,17 @@ pub enum Message {
     Pause,
     Accepte,
     Refuse,
+    /// Une clé ou un disque attend sur ce port, sans clavier pour décider.
+    SupportBloque(u8),
+    /// Même question que pour un clavier, pour écrire le journal.
+    QuestionSupport(u8, bool),
+    SupportRefuse,
+    /// Dépôt en cours.
+    Ecriture,
+    /// Dossier BOOT écrit ; faux si le support ne confirme pas ses écritures.
+    Journal(u8, bool),
+    /// Motif d'abandon donné par le pilote.
+    JournalRefuse(u8),
     Verrouille,
     Deverrouille,
     /// Classe de l'appareil écarté.
@@ -166,7 +184,7 @@ impl Admission {
     fn revoir(&mut self, tirer: Tirage) {
         if self.verrou || self.autorise() {
             self.oublier_code();
-        } else if self.trouver(|e| !matches!(e, Etat::Libre)).is_none() {
+        } else if self.trouver(|e| matches!(e, Etat::Demande | Etat::Epreuve(_))).is_none() {
             self.code = None;
         } else {
             if self.code.is_none() && self.maintenant >= self.reprise {
@@ -181,8 +199,16 @@ impl Admission {
         }
         if self.verrou || !self.autorise() {
             self.question = None;
-        } else if self.question.is_none() {
-            self.question = self.trouver(|e| matches!(e, Etat::Demande)).map(|(i, s)| (i, s, self.maintenant));
+            return;
+        }
+        // Un clavier passe avant une clé : la question d'une clé peut rester
+        // longtemps sans réponse. Un seul support est ouvert à la fois.
+        let clavier = self.trouver(|e| matches!(e, Etat::Demande));
+        let posee = self.question.map(|(i, s, _)| self.places[i][s as usize].etat);
+        if posee.is_none() || matches!(posee, Some(Etat::Support)) && clavier.is_some() {
+            let libre = self.trouver(|e| matches!(e, Etat::Ouvert)).is_none();
+            let support = || self.trouver(|e| matches!(e, Etat::Support)).filter(|_| libre);
+            self.question = clavier.or_else(support).map(|(i, s)| (i, s, self.maintenant));
         }
     }
     /// Le code ne vaut plus : ceux qui le recopiaient attendent à nouveau.
@@ -209,13 +235,20 @@ impl Admission {
 
     /// Clavier nouveau, bloqué. Faux si le pilote dit une chose impossible.
     pub fn demander(&mut self, i: usize, slot: u8, port: u8, date: u64, tirer: Tirage) -> bool {
+        self.inscrire(i, slot, port, date, Etat::Demande, tirer)
+    }
+    /// Clé ou disque nouveau, bloqué.
+    pub fn demander_support(&mut self, i: usize, slot: u8, port: u8, date: u64, tirer: Tirage) -> bool {
+        self.inscrire(i, slot, port, date, Etat::Support, tirer)
+    }
+    fn inscrire(&mut self, i: usize, slot: u8, port: u8, date: u64, etat: Etat, tirer: Tirage) -> bool {
         let verrou = self.verrou;
         let ancien = self.prets.get(i).is_some_and(|t| self.maintenant - t < DEMARRAGE_MS);
         let Some(p) = self.place(i, slot) else { return false };
         if date >> 48 != 0 || !matches!(p.etat, Etat::Libre) {
             return false;
         }
-        *p = Place { etat: if verrou { Etat::Libre } else { Etat::Demande }, date, port, ancien, lu: false, avant: [0; 6] };
+        *p = Place { etat: if verrou { Etat::Libre } else { etat }, date, port, ancien, lu: false, avant: [0; 6] };
         if verrou {
             self.viser(i, slot, fil::O_REFUSER);
         } else {
@@ -225,9 +258,31 @@ impl Admission {
     }
 
     pub fn partir(&mut self, i: usize, slot: u8, tirer: Tirage) {
-        if self.place(i, slot).is_some() {
+        if let Some(p) = self.place(i, slot) {
+            if matches!(p.etat, Etat::Ouvert) {
+                self.fait = Message::JournalRefuse(RETIRE);
+            }
             self.liberer(i, slot);
         }
+        self.revoir(tirer);
+    }
+
+    /// Le pilote sert un support que l'utilisateur vient d'ouvrir : lui seul
+    /// peut lire le journal du noyau.
+    pub fn depose(&self, i: usize) -> bool {
+        self.places.get(i).is_some_and(|p| p.iter().any(|p| matches!(p.etat, Etat::Ouvert)))
+    }
+    /// Fin du dépôt : l'accord est consommé, réussite ou non. Un nouveau dépôt
+    /// demande un nouveau branchement et un nouvel accord.
+    pub fn conclure(&mut self, i: usize, slot: u8, issue: Result<(u8, bool), u8>, tirer: Tirage) {
+        if !self.place(i, slot).is_some_and(|p| matches!(p.etat, Etat::Ouvert)) {
+            return;
+        }
+        self.liberer(i, slot);
+        self.fait = match issue {
+            Ok((n, durable)) => Message::Journal(n, durable),
+            Err(motif) => Message::JournalRefuse(motif),
+        };
         self.revoir(tirer);
     }
 
@@ -277,6 +332,9 @@ impl Admission {
 
     /// Le pilote est parti : tout ce qu'il servait redevient inconnu.
     pub fn oublier(&mut self, i: usize, tirer: Tirage) {
+        if self.depose(i) {
+            self.fait = Message::JournalRefuse(0);
+        }
         (0..SLOTS as u8).for_each(|s| self.liberer(i, s));
         self.ordres[i] = Anneau::neuf(0);
         self.sourds[i] = false;
@@ -288,16 +346,18 @@ impl Admission {
     }
 
     fn admettre(&mut self, i: usize, slot: u8, tirer: Tirage) {
+        let support = matches!(self.places[i][slot as usize].etat, Etat::Support);
         self.liberer(i, slot);
-        self.places[i][slot as usize].etat = Etat::Admis;
+        self.places[i][slot as usize].etat = if support { Etat::Ouvert } else { Etat::Admis };
         self.viser(i, slot, fil::O_ACCEPTER);
-        self.fait = Message::Accepte;
+        self.fait = if support { Message::Ecriture } else { Message::Accepte };
         self.revoir(tirer);
     }
     fn ecarter(&mut self, i: usize, slot: u8, tirer: Tirage) {
+        let support = matches!(self.places[i][slot as usize].etat, Etat::Support);
         self.liberer(i, slot);
         self.viser(i, slot, fil::O_REFUSER);
-        self.fait = Message::Refuse;
+        self.fait = if support { Message::SupportRefuse } else { Message::Refuse };
         self.revoir(tirer);
     }
 
@@ -331,7 +391,7 @@ impl Admission {
         }
         self.verrou = oui;
         if oui {
-            for p in self.places.iter_mut().flatten().filter(|p| !matches!(p.etat, Etat::Admis)) {
+            for p in self.places.iter_mut().flatten().filter(|p| !matches!(p.etat, Etat::Admis | Etat::Ouvert)) {
                 p.etat = Etat::Libre;
             }
         }
@@ -372,9 +432,11 @@ impl Admission {
             Message::Code(code, faux != 0, recus.unwrap_or(0))
         } else if let Some((i, slot, _)) = self.question {
             let p = &self.places[i][slot as usize];
-            Message::Question(p.port, p.ancien)
+            if matches!(p.etat, Etat::Support) { Message::QuestionSupport(p.port, p.ancien) } else { Message::Question(p.port, p.ancien) }
         } else if self.trouver(|e| matches!(e, Etat::Demande)).is_some() {
             Message::Pause
+        } else if let Some((i, s)) = self.trouver(|e| matches!(e, Etat::Support)).filter(|_| !self.autorise()) {
+            Message::SupportBloque(self.places[i][s as usize].port)
         } else {
             self.fait
         }

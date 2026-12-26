@@ -251,8 +251,9 @@ impl Registres {
             return Ok(Ecriture::Simple);
         }
         if o >= self.db && o < self.db + 4 * (self.slots + 1) {
-            // Sonnette : commande pour le slot 0, sinon un endpoint sans flux.
-            let bon = if o == self.db { v == 0 } else { (1..=31).contains(&v) };
+            // Sonnette : commande pour le slot 0, sinon un endpoint, sans flux
+            // ou sur le premier (UAS).
+            let bon = if o == self.db { v == 0 } else { (1..=31).contains(&(v & 0xffff)) && v >> 16 <= 1 };
             return si(bon, Refus::Valeur).map(|()| Ecriture::Simple);
         }
         // IMOD compris : le noyau garde l'espacement des interruptions.

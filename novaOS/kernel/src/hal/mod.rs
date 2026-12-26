@@ -17,6 +17,8 @@ pub(crate) fn log(args: core::fmt::Arguments<'_>) {
         crate::arch::poll_translation();
         core::hint::spin_loop();
     }
+    #[cfg(pile_usb)]
+    crate::hardware::usb::journaliser(args);
     if let Some(write) = crate::arch::DIAGNOSTIC {
         write(args);
     }

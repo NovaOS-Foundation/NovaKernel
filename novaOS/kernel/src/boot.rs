@@ -188,6 +188,21 @@ pub(crate) fn processors() -> Option<&'static limine::response::MpResponse> {
     { None }
 }
 
+#[cfg(pile_usb)]
+request!(FICHIER: limine::request::ExecutableFileRequest = limine::request::ExecutableFileRequest::new());
+/// Identité GPT du disque d'où vient ce noyau, telle qu'inscrite sur le disque.
+/// À lire avant de rendre la mémoire du chargeur. Absente d'un CD.
+#[cfg(pile_usb)]
+pub(crate) fn disque_de_demarrage() -> Option<[u8; 16]> {
+    let u = FICHIER.get_response()?.file().gpt_disk_id()?;
+    let mut o = [0; 16];
+    o[..4].copy_from_slice(&u.a.to_le_bytes());
+    o[4..6].copy_from_slice(&u.b.to_le_bytes());
+    o[6..8].copy_from_slice(&u.c.to_le_bytes());
+    o[8..].copy_from_slice(&u.d);
+    Some(o)
+}
+
 request!(CMDLINE: ExecutableCmdlineRequest = ExecutableCmdlineRequest::new());
 
 pub struct MemoryInfo {

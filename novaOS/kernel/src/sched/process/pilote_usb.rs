@@ -203,7 +203,7 @@ pub(crate) fn banc() {
                 finir = true;
                 tous(fil::O_FINIR)
             }
-            Some(c @ b'1'..=b'9') => tous(fil::O_HOSTILE | u64::from(c - b'0') << 8),
+            Some(c @ b'0'..=b'9') => tous(fil::O_HOSTILE | u64::from(c - b'0') << 8),
             _ => {}
         }
         while let Some((touche, modif)) = usb::frappe() {

@@ -312,6 +312,8 @@ fn main_thread() {
     smp_stage!(Handoff);
     etape_pose("Reprise de la memoire du chargeur");
     let (args, screen) = boot::handoff();
+    #[cfg(pile_usb)]
+    hardware::usb::noter_disque(boot::disque_de_demarrage());
     // Sûreté : tous les CPU exécutent leur pile privée et leurs propres tables, GDT/TSS
     // ou VBAR. Les réponses ont été copiées ; aucun lecteur Limine ne subsiste.
     // Tant que le profil expérimental conserve la responsabilité du remappage,
