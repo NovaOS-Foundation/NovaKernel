@@ -117,6 +117,7 @@ impl Superviseur {
 
     /// À appeler souvent. `relancer` : un pilote tombé est remplacé.
     fn passer(&mut self, relancer: bool) {
+        usb::heure();
         for place in &mut self.pilotes {
             let Some(p) = place else { continue };
             // Fin lue d'abord : un refus qui l'a causée reste le motif rendu.

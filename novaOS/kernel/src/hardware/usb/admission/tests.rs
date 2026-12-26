@@ -17,11 +17,21 @@ fn ordre(nature: u64, slot: u64, date: u64) -> u64 {
 }
 fn premier() -> Admission {
     let mut a = Admission::neuve();
-    assert!(a.demander(0, 1, 7, &mut code));
-    assert_eq!((a.message(), a.ordre(0)), (Message::Code(CODE, false), ordre(fil::O_EPROUVER, 1, 7)));
+    assert!(a.demander(0, 1, 4, 7, &mut code));
+    assert_eq!((a.message(), a.ordre(0)), (Message::Code(CODE, false, 0), ordre(fil::O_EPROUVER, 1, 7)));
     taper(&mut a, 0, 1, CODE);
     assert_eq!((a.message(), a.ordre(0), a.frappe()), (Message::Accepte, ordre(fil::O_ACCEPTER, 1, 7), None));
     a
+}
+
+#[test]
+fn chiffres_recus_affiches() {
+    let mut a = Admission::neuve();
+    a.demander(0, 1, 4, 1, &mut code);
+    a.demander(0, 2, 5, 2, &mut code);
+    assert!(a.rapport(0, 2, [0, 0, 0x1e, 0, 0, 0, 0, 0], &mut code));
+    assert!(!a.rapport(0, 2, [0; 8], &mut code));
+    assert_eq!(a.message(), Message::Code(CODE, false, 1));
 }
 
 #[test]
@@ -35,9 +45,9 @@ fn premier_clavier_par_le_code() {
 fn frappes_sans_accord_ignorees() {
     let mut a = Admission::neuve();
     touche(&mut a, 0, 30, 4);
-    a.demander(0, 1, 1, &mut code);
+    a.demander(0, 1, 4, 1, &mut code);
     touche(&mut a, 0, 1, 4);
-    a.demander(1, 2, 1, &mut code);
+    a.demander(1, 2, 4, 1, &mut code);
     touche(&mut a, 1, 2, 4);
     touche(&mut a, 9, 1, 4);
     touche(&mut a, 0, 0, 4);
@@ -48,10 +58,12 @@ fn frappes_sans_accord_ignorees() {
 #[test]
 fn second_clavier_sur_un_autre_controleur_demande_l_accord() {
     let mut a = premier();
-    a.demander(2, 5, 3, &mut code);
-    assert_eq!((a.message(), a.ordre(2)), (Message::Question, 0));
+    a.demander(2, 5, 4, 3, &mut code);
+    assert_eq!((a.message(), a.ordre(2)), (Message::Question(4, true), 0));
     taper(&mut a, 2, 5, CODE);
-    assert_eq!(a.message(), Message::Question, "le code ne sert plus une fois un clavier autorisé");
+    assert_eq!(a.message(), Message::Question(4, true), "le code ne sert plus une fois un clavier autorisé");
+    assert!(!a.repondre(true, &mut code), "trop tôt pour avoir lu la question");
+    a.heure(1000, &mut code);
     assert!(a.repondre(true, &mut code));
     assert_eq!(a.ordre(2), ordre(fil::O_ACCEPTER, 5, 3));
     assert!(!a.repondre(true, &mut code));
@@ -60,60 +72,105 @@ fn second_clavier_sur_un_autre_controleur_demande_l_accord() {
 #[test]
 fn personne_ne_repond_sans_clavier_autorise() {
     let mut a = Admission::neuve();
-    a.demander(0, 1, 1, &mut code);
+    a.demander(0, 1, 4, 1, &mut code);
     assert!(!a.repondre(true, &mut code));
-    a.interne();
+    a.interne(&mut code);
+    a.heure(1000, &mut code);
     assert!(a.repondre(true, &mut code));
 }
 
 #[test]
-fn trois_codes_faux_puis_clavier_suivant() {
+fn un_appareil_interne_muet_ne_vole_pas_le_code() {
     let mut a = Admission::neuve();
-    a.demander(0, 1, 1, &mut code);
-    a.demander(0, 2, 2, &mut code);
-    a.ordre(0);
-    taper(&mut a, 0, 1, [1; 6].map(|_| 5));
-    assert_eq!(a.message(), Message::Code(CODE, true));
-    taper(&mut a, 0, 1, [5; 6]);
-    taper(&mut a, 0, 1, [5; 6]);
-    assert_eq!(a.ordre(0), ordre(fil::O_REFUSER, 1, 1));
-    assert_eq!((a.ordre(0), a.message()), (ordre(fil::O_EPROUVER, 2, 2), Message::Code(CODE, false)));
-    taper(&mut a, 0, 1, CODE);
-    assert_eq!(a.message(), Message::Code(CODE, false), "un clavier écarté ne répond plus");
+    a.demander(0, 5, 8, 1, &mut code);
+    a.heure(9000, &mut code);
+    a.demander(0, 6, 4, 2, &mut code);
+    assert_eq!([a.ordre(0), a.ordre(0)], [ordre(fil::O_EPROUVER, 5, 1), ordre(fil::O_EPROUVER, 6, 2)]);
+    taper(&mut a, 0, 6, CODE);
+    assert_eq!(a.ordre(0), ordre(fil::O_ACCEPTER, 6, 2));
+    // L'autre reste bloqué, et l'écran le nomme.
+    assert_eq!(a.message(), Message::Question(8, true));
+    touche(&mut a, 0, 5, 4);
+    assert_eq!(a.frappe(), None);
+    a.heure(9500, &mut code);
+    assert!(!a.repondre(true, &mut code));
+    a.heure(10_000, &mut code);
+    assert!(a.repondre(false, &mut code));
+    assert_eq!((a.ordre(0), a.message()), (ordre(fil::O_REFUSER, 5, 1), Message::Refuse));
+}
+
+#[test]
+fn une_question_ne_change_pas_sous_les_yeux() {
+    let mut a = premier();
+    a.heure(9000, &mut code);
+    a.demander(1, 1, 7, 1, &mut code);
+    a.heure(10_000, &mut code);
+    a.demander(0, 2, 3, 1, &mut code);
+    assert_eq!(a.message(), Message::Question(7, false));
+    a.partir(1, 1, &mut code);
+    assert_eq!(a.message(), Message::Question(3, false));
+    assert!(!a.repondre(true, &mut code), "la nouvelle question doit être lue");
+}
+
+#[test]
+fn codes_faux_communs_et_pause_croissante() {
+    let mut a = Admission::neuve();
+    let mut t = 0;
+    let mut attentes = [0; 8];
+    for (n, attente) in attentes.iter_mut().enumerate() {
+        a.demander(0, 1, 4, 2 * n as u64, &mut code);
+        a.demander(0, 2, 5, 2 * n as u64 + 1, &mut code);
+        taper(&mut a, 0, 1, [5; 6]);
+        assert_eq!(a.message(), Message::Code(CODE, true, 0));
+        taper(&mut a, 0, 2, [5; 6]);
+        taper(&mut a, 0, 1, [5; 6]);
+        assert_eq!(a.message(), Message::Pause);
+        taper(&mut a, 0, 2, CODE);
+        assert_eq!(a.message(), Message::Pause, "l'ancien code ne vaut plus");
+        let debut = t;
+        while a.message() == Message::Pause {
+            t += 500;
+            a.heure(t, &mut code);
+        }
+        *attente = t - debut;
+        a.partir(0, 2, &mut code);
+        while a.ordre(0) != 0 {}
+    }
+    assert_eq!(attentes, [1000, 2000, 4000, 8000, 16_000, 32_000, 64_000, 64_000]);
 }
 
 #[test]
 fn verrou_ferme_les_demandes_et_garde_les_admis() {
     let mut a = premier();
-    a.demander(0, 2, 8, &mut code);
-    a.verrouiller(true);
+    a.demander(0, 2, 4, 8, &mut code);
+    a.verrouiller(true, &mut code);
     assert!(!a.repondre(true, &mut code));
     assert_eq!(a.ordre(0), fil::O_VERROUILLER);
-    assert!(a.demander(0, 3, 9, &mut code));
+    assert!(a.demander(0, 3, 4, 9, &mut code));
     assert_eq!((a.ordre(0), a.message()), (ordre(fil::O_REFUSER, 3, 9), Message::Verrouille));
     touche(&mut a, 0, 1, 5);
     assert_eq!(a.frappe(), Some((5, 0)));
     // Un pilote relancé naît verrouillé, et rien n'est éprouvé.
     a.oublier(0, &mut code);
     assert_eq!((a.ordre(0), a.ordre(0)), (fil::O_VERROUILLER, 0));
-    a.demander(0, 1, 1, &mut code);
+    a.demander(0, 1, 4, 1, &mut code);
     assert_eq!(a.ordre(0), ordre(fil::O_REFUSER, 1, 1));
 }
 
 #[test]
 fn dernier_clavier_parti_un_code_est_exige() {
     let mut a = premier();
-    a.demander(1, 1, 1, &mut code);
+    a.demander(1, 1, 4, 1, &mut code);
     a.partir(0, 1, &mut code);
-    assert_eq!((a.message(), a.ordre(1)), (Message::Code(CODE, false), ordre(fil::O_EPROUVER, 1, 1)));
+    assert_eq!((a.message(), a.ordre(1)), (Message::Code(CODE, false, 0), ordre(fil::O_EPROUVER, 1, 1)));
 }
 
 #[test]
 fn faits_impossibles_refuses() {
     let mut a = premier();
-    assert!(!a.demander(0, 1, 9, &mut code), "slot déjà tenu");
-    assert!(!a.demander(0, 0, 9, &mut code) && !a.demander(0, 33, 9, &mut code) && !a.demander(4, 1, 9, &mut code));
-    assert!(!a.demander(0, 2, 1 << 48, &mut code));
+    assert!(!a.demander(0, 1, 4, 9, &mut code), "slot déjà tenu");
+    assert!(!a.demander(0, 0, 4, 9, &mut code) && !a.demander(0, 33, 4, 9, &mut code) && !a.demander(4, 1, 4, 9, &mut code));
+    assert!(!a.demander(0, 2, 4, 1 << 48, &mut code));
 }
 
 #[test]

@@ -16,6 +16,17 @@ pub const CONTROLEURS: usize = 4;
 const SLOTS: usize = 33;
 const ORDRES: usize = 16;
 const FRAPPES: usize = 64;
+/// Codes faux permis pour un code affiché, tous claviers confondus.
+const FAUX: u8 = 3;
+/// Attente après un code perdu, doublée à chaque fois jusqu'au plafond : un
+/// appareil qui essaie des codes au hasard n'aboutit pas en un temps utile.
+const PAUSE_MS: u64 = 1000;
+const PAUSE_MAX_MS: u64 = 64_000;
+/// Une question reste affichée ce temps avant qu'une réponse compte : une
+/// frappe destinée à la précédente ne décide pas de la suivante.
+const LECTURE_MS: u64 = 1000;
+/// Au-delà de ce délai après le départ du pilote, l'appareil vient d'être branché.
+const DEMARRAGE_MS: u64 = 5000;
 
 /// Rend un code neuf, tiré du générateur du noyau.
 pub type Tirage<'a> = &'a mut dyn FnMut() -> [u8; CHIFFRES];
@@ -31,6 +42,11 @@ enum Etat {
 struct Place {
     etat: Etat,
     date: u64,
+    port: u8,
+    /// Déjà là au démarrage du pilote.
+    ancien: bool,
+    /// Un premier rapport est arrivé pendant l'épreuve.
+    lu: bool,
     avant: [u8; 6],
 }
 
@@ -40,10 +56,14 @@ pub enum Message {
     Rien,
     /// Un pilote sert au moins un contrôleur.
     Pret,
-    /// Recopier ce code sur le clavier branché ; vrai après un code faux.
-    Code([u8; CHIFFRES], bool),
-    /// Un clavier attend l'accord d'un clavier déjà autorisé.
-    Question,
+    /// Recopier ce code sur le clavier branché ; vrai après un code faux ;
+    /// chiffres déjà reçus.
+    Code([u8; CHIFFRES], bool, u8),
+    /// Le clavier de ce port attend l'accord d'un clavier déjà autorisé. Vrai
+    /// s'il était branché dès le démarrage.
+    Question(u8, bool),
+    /// Trop de codes faux : le prochain code se fait attendre.
+    Pause,
     Accepte,
     Refuse,
     Verrouille,
@@ -90,14 +110,20 @@ pub struct Admission {
     frappes: Anneau<(u8, u8), FRAPPES>,
     interne: bool,
     verrou: bool,
-    code: [u8; CHIFFRES],
-    faux: bool,
+    /// Code affiché et codes faux déjà reçus.
+    code: Option<([u8; CHIFFRES], u8)>,
+    /// Clavier de la question affichée, et depuis quand.
+    question: Option<(usize, u8, u64)>,
+    maintenant: u64,
+    reprise: u64,
+    pause: u64,
+    prets: [u64; CONTROLEURS],
     fait: Message,
 }
 
 impl Admission {
     pub const fn neuve() -> Self {
-        const LIBRE: Place = Place { etat: Etat::Libre, date: 0, avant: [0; 6] };
+        const LIBRE: Place = Place { etat: Etat::Libre, date: 0, port: 0, ancien: false, lu: false, avant: [0; 6] };
         Self {
             places: [[LIBRE; SLOTS]; CONTROLEURS],
             ordres: [const { Anneau::neuf(0) }; CONTROLEURS],
@@ -105,8 +131,12 @@ impl Admission {
             frappes: Anneau::neuf((0, 0)),
             interne: false,
             verrou: false,
-            code: [0; CHIFFRES],
-            faux: false,
+            code: None,
+            question: None,
+            maintenant: 0,
+            reprise: 0,
+            pause: PAUSE_MS,
+            prets: [0; CONTROLEURS],
             fait: Message::Rien,
         }
     }
@@ -116,12 +146,6 @@ impl Admission {
     }
     fn trouver(&self, g: fn(&Etat) -> bool) -> Option<(usize, u8)> {
         self.places.iter().enumerate().find_map(|(i, p)| p.iter().position(|p| g(&p.etat)).map(|s| (i, s as u8)))
-    }
-    fn eprouve(&self) -> Option<(usize, u8)> {
-        self.trouver(|e| matches!(e, Etat::Epreuve(_)))
-    }
-    fn attend(&self) -> Option<(usize, u8)> {
-        self.trouver(|e| matches!(e, Etat::Demande))
     }
     /// Un clavier autorisé peut répondre à une question.
     fn autorise(&self) -> bool {
@@ -136,29 +160,62 @@ impl Admission {
         let date = self.places[i][slot as usize].date;
         self.commander(i, nature | u64::from(slot) << 8 | date << 16);
     }
-    /// Aucun clavier autorisé et aucun code affiché : éprouver le suivant.
+    /// Remet d'accord les places, le code et la question. Sans clavier autorisé,
+    /// un seul code pour tous : celui qui le recopie est admis, quel que soit
+    /// l'appareil interne qui se dit aussi clavier. Sinon, une question à la fois.
     fn revoir(&mut self, tirer: Tirage) {
-        if self.verrou || self.autorise() || self.eprouve().is_some() {
-            return;
+        if self.verrou || self.autorise() {
+            self.oublier_code();
+        } else if self.trouver(|e| !matches!(e, Etat::Libre)).is_none() {
+            self.code = None;
+        } else {
+            if self.code.is_none() && self.maintenant >= self.reprise {
+                self.code = Some((tirer(), 0));
+            }
+            if let Some(e) = self.code.and_then(|(c, _)| Epreuve::neuve(c)) {
+                while let Some((i, slot)) = self.trouver(|e| matches!(e, Etat::Demande)) {
+                    self.places[i][slot as usize].etat = Etat::Epreuve(e);
+                    self.viser(i, slot, fil::O_EPROUVER);
+                }
+            }
         }
-        let Some((i, slot)) = self.attend() else { return };
-        let code = tirer();
-        let Some(e) = Epreuve::neuve(code) else { return };
-        (self.code, self.faux) = (code, false);
-        self.places[i][slot as usize].etat = Etat::Epreuve(e);
-        self.viser(i, slot, fil::O_EPROUVER);
+        if self.verrou || !self.autorise() {
+            self.question = None;
+        } else if self.question.is_none() {
+            self.question = self.trouver(|e| matches!(e, Etat::Demande)).map(|(i, s)| (i, s, self.maintenant));
+        }
+    }
+    /// Le code ne vaut plus : ceux qui le recopiaient attendent à nouveau.
+    fn oublier_code(&mut self) {
+        self.code = None;
+        for p in self.places.iter_mut().flatten().filter(|p| matches!(p.etat, Etat::Epreuve(_))) {
+            p.etat = Etat::Demande;
+        }
+    }
+    fn liberer(&mut self, i: usize, slot: u8) {
+        self.places[i][slot as usize].etat = Etat::Libre;
+        self.question = self.question.filter(|q| (q.0, q.1) != (i, slot));
     }
 
     // --- Faits rapportés par le pilote --------------------------------------------
 
+    /// Un pilote sert ce contrôleur.
+    pub fn pret(&mut self, i: usize) {
+        self.prets[i] = self.maintenant;
+        if self.fait == Message::Rien {
+            self.fait = Message::Pret;
+        }
+    }
+
     /// Clavier nouveau, bloqué. Faux si le pilote dit une chose impossible.
-    pub fn demander(&mut self, i: usize, slot: u8, date: u64, tirer: Tirage) -> bool {
+    pub fn demander(&mut self, i: usize, slot: u8, port: u8, date: u64, tirer: Tirage) -> bool {
         let verrou = self.verrou;
+        let ancien = self.prets.get(i).is_some_and(|t| self.maintenant - t < DEMARRAGE_MS);
         let Some(p) = self.place(i, slot) else { return false };
         if date >> 48 != 0 || !matches!(p.etat, Etat::Libre) {
             return false;
         }
-        *p = Place { etat: if verrou { Etat::Libre } else { Etat::Demande }, date, avant: [0; 6] };
+        *p = Place { etat: if verrou { Etat::Libre } else { Etat::Demande }, date, port, ancien, lu: false, avant: [0; 6] };
         if verrou {
             self.viser(i, slot, fil::O_REFUSER);
         } else {
@@ -168,15 +225,17 @@ impl Admission {
     }
 
     pub fn partir(&mut self, i: usize, slot: u8, tirer: Tirage) {
-        if let Some(p) = self.place(i, slot) {
-            p.etat = Etat::Libre;
+        if self.place(i, slot).is_some() {
+            self.liberer(i, slot);
         }
         self.revoir(tirer);
     }
 
-    /// Rapport Boot. Celui d'un clavier ni admis ni éprouvé ne compte pas.
-    pub fn rapport(&mut self, i: usize, slot: u8, r: [u8; 8], tirer: Tirage) {
-        let Some(p) = self.place(i, slot) else { return };
+    /// Rapport Boot. Celui d'un clavier ni admis ni éprouvé ne compte pas. Rend
+    /// vrai au premier rapport d'un clavier éprouvé.
+    pub fn rapport(&mut self, i: usize, slot: u8, r: [u8; 8], tirer: Tirage) -> bool {
+        let Some(p) = self.place(i, slot) else { return false };
+        let premier = matches!(p.etat, Etat::Epreuve(_)) && !core::mem::replace(&mut p.lu, true);
         let touches = [r[2], r[3], r[4], r[5], r[6], r[7]];
         match &mut p.etat {
             Etat::Admis if !touches.contains(&1) => {
@@ -190,21 +249,35 @@ impl Admission {
             }
             Etat::Epreuve(e) => match e.suivre(&r) {
                 Etape::EnCours => {}
-                Etape::Recommencer => self.faux = true,
+                Etape::Recommencer => self.compter_faux(i, slot, false, tirer),
                 Etape::Reussie => {
                     // Les touches encore enfoncées du code ne sont pas une saisie.
                     p.avant = touches;
-                    self.admettre(i, slot);
+                    self.pause = PAUSE_MS;
+                    self.admettre(i, slot, tirer);
                 }
-                Etape::Echouee => self.ecarter(i, slot, tirer),
+                Etape::Echouee => self.compter_faux(i, slot, true, tirer),
             },
             _ => {}
+        }
+        premier
+    }
+
+    /// Le compte est commun : dix appareils n'ont pas dix fois plus d'essais.
+    fn compter_faux(&mut self, i: usize, slot: u8, dernier: bool, tirer: Tirage) {
+        let Some((_, n)) = self.code.as_mut() else { return };
+        *n += 1;
+        if dernier || *n >= FAUX {
+            self.oublier_code();
+            self.reprise = self.maintenant.saturating_add(self.pause);
+            self.pause = (self.pause * 2).min(PAUSE_MAX_MS);
+            self.ecarter(i, slot, tirer);
         }
     }
 
     /// Le pilote est parti : tout ce qu'il servait redevient inconnu.
     pub fn oublier(&mut self, i: usize, tirer: Tirage) {
-        self.places[i].iter_mut().for_each(|p| p.etat = Etat::Libre);
+        (0..SLOTS as u8).for_each(|s| self.liberer(i, s));
         self.ordres[i] = Anneau::neuf(0);
         self.sourds[i] = false;
         if self.verrou {
@@ -214,13 +287,15 @@ impl Admission {
         self.revoir(tirer);
     }
 
-    fn admettre(&mut self, i: usize, slot: u8) {
+    fn admettre(&mut self, i: usize, slot: u8, tirer: Tirage) {
+        self.liberer(i, slot);
         self.places[i][slot as usize].etat = Etat::Admis;
         self.viser(i, slot, fil::O_ACCEPTER);
         self.fait = Message::Accepte;
+        self.revoir(tirer);
     }
     fn ecarter(&mut self, i: usize, slot: u8, tirer: Tirage) {
-        self.places[i][slot as usize].etat = Etat::Libre;
+        self.liberer(i, slot);
         self.viser(i, slot, fil::O_REFUSER);
         self.fait = Message::Refuse;
         self.revoir(tirer);
@@ -228,21 +303,29 @@ impl Admission {
 
     // --- Décisions de l'utilisateur ------------------------------------------------
 
-    /// Le clavier interne vient de servir : il existe, et il est autorisé.
-    pub fn interne(&mut self) {
-        self.interne = true;
+    /// Fait passer le temps, en millisecondes depuis le démarrage.
+    pub fn heure(&mut self, ms: u64, tirer: Tirage) {
+        self.maintenant = self.maintenant.max(ms);
+        self.revoir(tirer);
     }
-    /// Réponse venue d'un clavier autorisé. Vrai si une question était posée.
+    /// Le clavier interne vient de servir : il existe, et il est autorisé.
+    pub fn interne(&mut self, tirer: Tirage) {
+        if !self.interne {
+            self.interne = true;
+            self.revoir(tirer);
+        }
+    }
+    /// Réponse d'un clavier autorisé à la question affichée, et à elle seule.
     pub fn repondre(&mut self, oui: bool, tirer: Tirage) -> bool {
-        if self.verrou || !self.autorise() {
+        let Some((i, slot, depuis)) = self.question else { return false };
+        if self.maintenant - depuis < LECTURE_MS {
             return false;
         }
-        let Some((i, slot)) = self.eprouve().or(self.attend()) else { return false };
-        if oui { self.admettre(i, slot) } else { self.ecarter(i, slot, tirer) }
+        if oui { self.admettre(i, slot, tirer) } else { self.ecarter(i, slot, tirer) }
         true
     }
     /// Plus aucun nouvel appareil. Les claviers admis continuent.
-    pub fn verrouiller(&mut self, oui: bool) {
+    pub fn verrouiller(&mut self, oui: bool, tirer: Tirage) {
         if self.verrou == oui {
             return;
         }
@@ -256,6 +339,7 @@ impl Admission {
         for i in 0..CONTROLEURS {
             self.commander(i, if oui { fil::O_VERROUILLER } else { fil::O_DEVERROUILLER });
         }
+        self.revoir(tirer);
     }
     pub fn verrouillee(&self) -> bool {
         self.verrou
@@ -278,20 +362,19 @@ impl Admission {
     pub fn frappe(&mut self) -> Option<(u8, u8)> {
         self.frappes.prendre()
     }
-    pub fn pret(&mut self) {
-        if self.fait == Message::Rien {
-            self.fait = Message::Pret;
-        }
-    }
     pub fn dire(&mut self, m: Message) {
         self.fait = m;
     }
     /// Une décision à prendre passe avant le dernier fait.
     pub fn message(&self) -> Message {
-        if self.eprouve().is_some() {
-            Message::Code(self.code, self.faux)
-        } else if self.attend().is_some() && self.autorise() {
-            Message::Question
+        if let Some((code, faux)) = self.code {
+            let recus = self.places.iter().flatten().map(|p| if let Etat::Epreuve(e) = &p.etat { e.recus() } else { 0 }).max();
+            Message::Code(code, faux != 0, recus.unwrap_or(0))
+        } else if let Some((i, slot, _)) = self.question {
+            let p = &self.places[i][slot as usize];
+            Message::Question(p.port, p.ancien)
+        } else if self.trouver(|e| matches!(e, Etat::Demande)).is_some() {
+            Message::Pause
         } else {
             self.fait
         }

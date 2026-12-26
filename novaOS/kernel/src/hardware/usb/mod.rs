@@ -369,15 +369,20 @@ fn admettre<R>(f: impl FnOnce(&mut Admission, Tirage) -> R) -> R {
     }
     r
 }
+/// À appeler souvent : les délais de l'admission en dépendent.
+pub(crate) fn heure() {
+    let ms = sched::ticks() * 1000 / u64::from(sched::HZ);
+    admettre(|a, t| a.heure(ms, t));
+}
 pub(crate) fn interne() {
-    admettre(|a, _| a.interne());
+    admettre(|a, t| a.interne(t));
 }
 pub(crate) fn repondre(oui: bool) -> bool {
     admettre(|a, t| a.repondre(oui, t))
 }
 /// Session verrouillée ou non. À relier au verrouillage de session.
 pub(crate) fn verrouiller(oui: bool) {
-    admettre(|a, _| a.verrouiller(oui));
+    admettre(|a, t| a.verrouiller(oui, t));
 }
 pub(crate) fn verrouillee() -> bool {
     ADMISSION.lock().verrouillee()
@@ -400,9 +405,11 @@ pub(crate) fn phrase(m: Message) -> alloc::string::String {
     let code = |c: [u8; 6]| c.map(|c| char::from(b'0' + c)).iter().collect::<String>();
     match m {
         Message::Rien => String::new(),
-        Message::Code(c, false) => format!("Nouveau clavier USB. Tape ce code dessus : {}", code(c)),
-        Message::Code(c, true) => format!("Code faux. Tape ce code sur le clavier USB : {}", code(c)),
-        Message::Question => "Nouveau clavier USB bloqué. Ctrl+O : accepter. Ctrl+N : refuser.".into(),
+        Message::Code(c, faux, n) => format!("{} Tape sur le clavier USB : {} ({n}/6 reçus)",
+            if faux { "Code faux." } else { "Clavier USB bloqué." }, code(c)),
+        Message::Question(p, ancien) => format!("Clavier USB bloqué, port {p}, {}. Ctrl+O : accepter. Ctrl+N : refuser.",
+            if ancien { "présent au démarrage" } else { "vient d'être branché" }),
+        Message::Pause => "Trop de codes faux. Un nouveau code va s'afficher.".into(),
         Message::Pret => "USB prêt.".into(),
         Message::Accepte => "Clavier USB accepté.".into(),
         Message::Refuse => "Clavier USB refusé.".into(),
@@ -500,7 +507,7 @@ pub(crate) fn servir(i: usize, demande: u64, valeur: u64) -> Resultat<u64> {
         }
         fil::ORDRE => Ok(ADMISSION.lock().ordre(i)),
         fil::AVIS => {
-            if !apprendre(i, detail as u8, (detail >> 8) as u8, valeur) {
+            if !apprendre(i, detail as u8, (detail >> 8) as u8, (detail >> 16) as u8, valeur) {
                 revoquer(i);
                 return Err(Erreur::Argument);
             }
@@ -508,7 +515,10 @@ pub(crate) fn servir(i: usize, demande: u64, valeur: u64) -> Resultat<u64> {
             Ok(0)
         }
         fil::RAPPORT if (1..256).contains(&detail) => {
-            admettre(|a, t| a.rapport(i, detail as u8, valeur.to_le_bytes(), t));
+            // Ni la touche ni le code : seulement que ce clavier est bien lu.
+            if admettre(|a, t| a.rapport(i, detail as u8, valeur.to_le_bytes(), t)) {
+                noter(format_args!("USB premiere lecture slot={detail}"));
+            }
             Ok(0)
         }
         _ => {
@@ -537,15 +547,15 @@ fn pause(us: u64) {
 }
 
 /// Faits qui changent l'admission. Faux : le pilote dit une chose impossible.
-fn apprendre(i: usize, nature: u8, slot: u8, v: u64) -> bool {
+fn apprendre(i: usize, nature: u8, slot: u8, port: u8, v: u64) -> bool {
     match nature {
-        fil::A_DEMANDE => admettre(|a, t| a.demander(i, slot, v, t)),
+        fil::A_DEMANDE => admettre(|a, t| a.demander(i, slot, port, v, t)),
         fil::A_DEPART => {
             admettre(|a, t| a.partir(i, slot, t));
             true
         }
         fil::A_PRET => {
-            admettre(|a, _| a.pret());
+            admettre(|a, _| a.pret(i));
             true
         }
         fil::A_REFUS => {
@@ -584,6 +594,8 @@ fn consigner(detail: u32, v: u64) {
         fil::A_VERROU => noter(format_args!("USB verrou={v}")),
         fil::A_ACCORD => noter(format_args!("USB accord slot={slot} suivi={v}")),
         fil::A_FAUTE => noter(format_args!("USB pilote abandonne cause={v:x}")),
+        fil::A_INCIDENT => noter(format_args!("USB lecture manquee slot={slot} cause={v:x}")),
+        fil::A_IDENTITE => noter(format_args!("USB clavier annonce port={port} modele={:04x}:{:04x}", v >> 16 & 0xffff, v & 0xffff)),
         fil::A_BILAN => noter(format_args!("USB bilan hors_anneau={} orphelins={} inconnus={} perdus={}", v & 0xffff, v >> 16 & 0xffff, v >> 32 & 0xffff, v >> 48)),
         n => noter(format_args!("USB avis inconnu {n}")),
     }

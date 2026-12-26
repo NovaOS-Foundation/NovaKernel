@@ -22,7 +22,7 @@ struct Page {
     usb: ([Texte<COLONNES>; FAITS_USB], usize),
 }
 #[cfg(feature = "pile-usb")]
-const FAITS_USB: usize = 7;
+const FAITS_USB: usize = 14;
 struct Affichage(UnsafeCell<Option<Page>>);
 // Sûreté : chaque accès à la page est exclusif, y compris en cas de panique.
 unsafe impl Sync for Affichage {}
@@ -99,9 +99,11 @@ impl Page {
     }
     #[cfg(feature = "pile-usb")]
     fn faits_usb(&mut self) {
-        let haut = self.lignes.saturating_sub(FAITS_USB).max(8);
-        for k in 0..FAITS_USB {
-            let t = self.usb.0[(self.usb.1 + k) % FAITS_USB];
+        // Les plus récents seulement, sur un petit écran.
+        let n = self.lignes.saturating_sub(8).min(FAITS_USB);
+        let haut = self.lignes - n;
+        for k in 0..n {
+            let t = self.usb.0[(self.usb.1 + FAITS_USB - n + k) % FAITS_USB];
             self.ligne(haut + k, t.octets());
         }
     }
