@@ -24,7 +24,7 @@ pub(crate) use pci_inventory::attribution_pci;
 pub(crate) mod block;
 #[cfg(dma_ferme)]
 pub(crate) mod dma_ferme;
-#[cfg(feature = "pile-usb")]
+#[cfg(pile_usb)]
 pub(crate) mod usb;
 pub mod framebuffer;
 #[cfg(target_arch = "x86_64")]

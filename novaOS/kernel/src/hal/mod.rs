@@ -3,7 +3,7 @@ pub mod memory;
 
 pub(crate) use crate::arch::{context, init, paging, timer};
 // Avec la pile USB, la saisie réunit tous les claviers.
-#[cfg(not(feature = "pile-usb"))]
+#[cfg(not(pile_usb))]
 pub(crate) use crate::arch::keyboard;
 
 pub(crate) fn log(args: core::fmt::Arguments<'_>) {

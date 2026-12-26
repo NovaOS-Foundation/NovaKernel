@@ -48,7 +48,7 @@ mod aslr {
     const CODE_FLOOR: u64 = 1 << 32;
     const CODE_SPAN: u64 = 1 << 40;
 
-    #[cfg(feature = "pile-usb")]
+    #[cfg(pile_usb)]
     pub(super) const PARTAGE_SPAN: u64 = 1 << 40;
 
     /// Base d'un ET_DYN, multiple de l'alignement exigé par ses segments.
@@ -76,7 +76,7 @@ fn code_base(image: &[u8]) -> u64 {
 }
 
 /// Pages partagées avec une carte : entre le code et le tas, à l'écart de tout.
-#[cfg(feature = "pile-usb")]
+#[cfg(pile_usb)]
 const PARTAGE: u64 = 1 << 45;
 
 pub const STACK: u64 = 0x800000;
@@ -101,7 +101,7 @@ pub(crate) struct UserSpace {
     /// Pages partagées avec une carte : elles appartiennent au courtier du
     /// contrôleur, jamais à ce processus. Hors de `owns`, donc refusées comme
     /// tampon de tout appel système.
-    #[cfg(feature = "pile-usb")]
+    #[cfg(pile_usb)]
     partagees: (u64, usize),
 }
 
@@ -260,13 +260,13 @@ impl UserSpace {
         )
     }
 
-    #[cfg(feature = "pile-usb")]
+    #[cfg(pile_usb)]
     pub(crate) fn base_partagee(&self) -> u64 {
         self.partagees.0
     }
     /// Projette la page partagée suivante, inscriptible et non exécutable. Le
     /// cadre vient de `pin_dma`, qui l'a mis à zéro et le garde hors de l'allocateur.
-    #[cfg(feature = "pile-usb")]
+    #[cfg(pile_usb)]
     pub(crate) fn projeter_partagee(&mut self, m: &mut Memory, n: usize, pa: u64) -> Result<()> {
         if n != self.partagees.1 {
             return Err(Error::Geometry);
@@ -401,7 +401,7 @@ impl UserSpace {
             main_tls: 0,
             thread_stacks: [0; MAX_SECONDARY_THREADS],
             thread_pages: [0; MAX_SECONDARY_THREADS],
-            #[cfg(feature = "pile-usb")]
+            #[cfg(pile_usb)]
             partagees: (PARTAGE + aslr::pages(aslr::PARTAGE_SPAN), 0),
         };
         let result = (|| {
@@ -766,7 +766,7 @@ impl UserSpace {
                 return;
             }
         }
-        #[cfg(feature = "pile-usb")]
+        #[cfg(pile_usb)]
         for n in 0..self.partagees.1 {
             // La feuille seule : le courtier rendra le cadre.
             self.tables.remove(&mut m.frames, self.partagees.0 + n as u64 * PAGE).expect("page partagée absente");

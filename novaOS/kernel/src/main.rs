@@ -623,9 +623,9 @@ fn interactive(
         etape_pose("Clavier");
         let console = console::Console::new(screen, bottom)?;
         // Avec l'USB, un PC sans clavier interne reste utilisable.
-        #[cfg(feature = "pile-usb")]
+        #[cfg(pile_usb)]
         let clavier = sched::process::pilote_usb::saisie();
-        #[cfg(not(feature = "pile-usb"))]
+        #[cfg(not(pile_usb))]
         let clavier = hal::keyboard()?;
         Ok((console, clavier))
     })();

@@ -347,7 +347,7 @@ fn device(key: u64, addr: u64, size: u64) -> Result<u64, u64> {
             heap::with_pages(|m| Ok(espace.copy_to_user(m,addr,wire))).unwrap().then_some(size).ok_or(BAD_ADDRESS)
         });
     }
-    #[cfg(feature = "pile-usb")]
+    #[cfg(pile_usb)]
     if let Some(i) = crate::hardware::usb::titulaire(pid.number, key) {
         return pilote_usb::appel(pid, i, addr, size);
     }

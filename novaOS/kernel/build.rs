@@ -46,7 +46,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(dma_ferme)");
     let ordinaire = env::vars_os().all(|(nom, _)| {
         nom.to_str().and_then(|n| n.strip_prefix("CARGO_FEATURE_")).is_none_or(|f| {
-            matches!(f, "PAN_LOGICIEL" | "USER_FPU" | "THREAD_PROBE" | "ETAPES_ECRAN" | "PILE_USB" | "PILE_USB_HOSTILE")
+            matches!(f, "PAN_LOGICIEL" | "USER_FPU" | "THREAD_PROBE" | "ETAPES_ECRAN" | "PILE_USB_HOSTILE")
         })
     });
     // Protection DMA permanente : VT-d en refus par défaut à chaque démarrage du
@@ -61,10 +61,14 @@ fn main() {
     }
     // Les étapes à l'écran ne changent rien d'autre au noyau ordinaire du PC.
     assert!(!actif("ETAPES_ECRAN") || (ordinaire && permanente), "etapes-ecran : noyau ordinaire x86_64 seulement");
-    assert!(!actif("PILE_USB") || (ordinaire && permanente), "pile-usb : noyau ordinaire x86_64, sans autre pilote USB");
+    // Pile USB hors du noyau (v0.26.0), dans tout noyau ordinaire du PC. Le journal
+    // sur clé et le clavier 6D prennent le même contrôleur : leurs noyaux ne l'ont pas.
+    let pile_usb = ordinaire && permanente;
+    assert!(!actif("PILE_USB_HOSTILE") || pile_usb, "pile-usb-hostile : noyau ordinaire x86_64 seulement");
     let x86 = env::var("TARGET").unwrap() == "x86_64-unknown-none";
     for (nom, pose) in [
         ("garde_permanente", permanente),
+        ("pile_usb", pile_usb),
         ("garde_dma", permanente || actif("GARDE_DMA_PMR")),
         ("garde_irq", permanente || actif("ADMISSION_I219")),
         // Horloge du LAPIC sur le premier processeur aussi : sur un PC récent, le
@@ -516,7 +520,7 @@ fn main() {
         assert!(ok.success(), "édition de liens de {name}");
         if arm64 { protections_programmes::exiger_arm(&output); }
     }
-    if actif("PILE_USB") {
+    if pile_usb {
         println!("cargo::rerun-if-changed=../libs/xhci/src");
         let communs = ["--edition=2024", "--target", &target, "-Cpanic=abort", "-Copt-level=s", "-Cno-redzone=yes",
             "-Coverflow-checks=on", "-Ccodegen-units=1", &format!("-C{modele}")].map(String::from);

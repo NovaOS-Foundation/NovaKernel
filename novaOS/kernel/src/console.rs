@@ -16,7 +16,7 @@ pub struct Console {
     columns: usize,
     paper: u32,
     ink: u32,
-    #[cfg(feature = "pile-usb")]
+    #[cfg(pile_usb)]
     affiche: crate::hardware::usb::Message,
 }
 
@@ -25,7 +25,7 @@ impl Console {
         let police=screen.police();
         let first_y = banner_bottom + police.colonne();
         // Première ligne réservée à l'USB : la saisie n'y écrit jamais.
-        #[cfg(feature = "pile-usb")]
+        #[cfg(pile_usb)]
         let first_y = first_y + police.ligne();
         let columns = screen.width.saturating_sub(2 * police.colonne()) / police.colonne();
         if columns < PROMPT.len() + 2 || screen.height.saturating_sub(first_y) < police.ligne() {
@@ -41,13 +41,13 @@ impl Console {
             columns,
             paper,
             ink,
-            #[cfg(feature = "pile-usb")]
+            #[cfg(pile_usb)]
             affiche: crate::hardware::usb::Message::Rien,
         })
     }
 
     /// Met à jour la ligne de l'USB, juste au-dessus de la saisie.
-    #[cfg(feature = "pile-usb")]
+    #[cfg(pile_usb)]
     pub fn avis(&mut self) {
         use crate::hardware::usb;
         let m = usb::message();

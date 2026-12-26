@@ -322,7 +322,7 @@ pub(super) extern "C" fn carte() {
 }
 
 /// Interruption d'un contrôleur USB, routée pour lui seul par la garde.
-#[cfg(feature = "pile-usb")]
+#[cfg(pile_usb)]
 pub(super) extern "C" fn usb() {
     crate::hardware::usb::signaler();
     write(0xb0, 0);

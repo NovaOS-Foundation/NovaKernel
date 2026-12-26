@@ -18,10 +18,10 @@ struct Page {
     lignes: usize,
     numero: usize,
     /// Derniers faits de l'USB, sous le bilan.
-    #[cfg(feature = "pile-usb")]
+    #[cfg(pile_usb)]
     usb: ([Texte<COLONNES>; FAITS_USB], usize),
 }
-#[cfg(feature = "pile-usb")]
+#[cfg(pile_usb)]
 const FAITS_USB: usize = 14;
 struct Affichage(UnsafeCell<Option<Page>>);
 // Sûreté : chaque accès à la page est exclusif, y compris en cas de panique.
@@ -97,7 +97,7 @@ impl Page {
         (0..self.lignes).for_each(|n| self.ligne(n, b""));
         self.ligne(0, TITRE);
     }
-    #[cfg(feature = "pile-usb")]
+    #[cfg(pile_usb)]
     fn faits_usb(&mut self) {
         // Les plus récents seulement, sur un petit écran.
         let n = self.lignes.saturating_sub(8).min(FAITS_USB);
@@ -122,7 +122,7 @@ pub(crate) fn debut() {
                 ecran,
                 lignes,
                 numero: 0,
-                #[cfg(feature = "pile-usb")]
+                #[cfg(pile_usb)]
                 usb: ([Texte([0; COLONNES], 0); FAITS_USB], 0),
             };
             nouvelle.vider();
@@ -170,7 +170,7 @@ pub(crate) fn pose(sur_place: bool, args: fmt::Arguments<'_>) {
 }
 
 /// Un fait de l'USB : gardé, et visible dès que le bilan est affiché.
-#[cfg(feature = "pile-usb")]
+#[cfg(pile_usb)]
 pub(crate) fn fait_usb(args: fmt::Arguments<'_>) {
     page(|p| if let Some(p) = p {
         p.usb.0[p.usb.1] = Texte::composer(args);
@@ -265,7 +265,7 @@ fn afficher(console: &str, saisie: Option<bool>) -> bool {
             "Processus de demonstration : {} | service de stockage : {}", etat(demo), etat(stockage))).octets());
         let n = paragraphe(p, n, Texte::<240>::composer(format_args!("Console et clavier : {console}")).octets());
         paragraphe(p, n + 1, verdict);
-        #[cfg(feature = "pile-usb")]
+        #[cfg(pile_usb)]
         p.faits_usb();
     });
     CLOS.store(true, Ordering::Relaxed);

@@ -310,7 +310,7 @@ pub(super) fn install() {
     {
         table.0[usize::from(crate::hardware::i219::VECTEUR)] = Gate::new(carte_entry as *const () as usize, cs);
     }
-    #[cfg(feature = "pile-usb")]
+    #[cfg(pile_usb)]
     { table.0[usize::from(crate::hardware::usb::VECTEUR)] = Gate::new(usb_entry as *const () as usize, cs); }
     #[cfg(feature = "suite-pcie")]
     { table.0[227] = Gate::new(relais_entry as *const () as usize, cs); }
@@ -639,7 +639,7 @@ irq_entry!(local_ipi_entry, super::lapic::ipi);
 irq_entry!(wake_entry, super::lapic::wake);
 #[cfg(feature = "admission-i219")]
 irq_entry!(carte_entry, super::lapic::carte);
-#[cfg(feature = "pile-usb")]
+#[cfg(pile_usb)]
 irq_entry!(usb_entry, super::lapic::usb);
 
 #[cfg(garde_irq)]

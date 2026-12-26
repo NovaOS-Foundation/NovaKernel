@@ -169,7 +169,7 @@ impl Keyboard {
     }
 
     /// Une frappe déjà arrivée, sans attendre.
-    #[cfg(feature = "pile-usb")]
+    #[cfg(pile_usb)]
     pub(crate) fn try_char(&mut self) -> Option<char> {
         if let Some(ch) = self.composeur.suivant() {
             return Some(ch);
@@ -188,7 +188,7 @@ impl Keyboard {
         }
     }
 
-    #[cfg_attr(feature = "pile-usb", allow(dead_code))]
+    #[cfg_attr(pile_usb, allow(dead_code))]
     pub fn next_char(&mut self) -> char {
         if let Some(ch) = self.composeur.suivant() {
             return ch;
