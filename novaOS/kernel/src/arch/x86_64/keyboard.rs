@@ -106,6 +106,41 @@ impl Composeur {
 pub struct Keyboard {
     decoder: PS2Keyboard<Azerty, ScancodeSet2>,
     composeur: Composeur,
+    #[cfg(pile_usb)]
+    raccourci: Raccourci,
+}
+
+/// Touches tenues de Windows+L et de Ctrl+Alt+L.
+#[cfg(pile_usb)]
+#[derive(Default)]
+struct Raccourci {
+    windows: [bool; 2],
+    ctrl: [bool; 2],
+    alt: bool,
+    l: bool,
+}
+#[cfg(pile_usb)]
+impl Raccourci {
+    /// Vrai au premier appui du raccourci, faux quand la touche tenue se répète, rien pour
+    /// toute autre frappe.
+    fn suivre(&mut self, event: &pc_keyboard::KeyEvent) -> Option<bool> {
+        let bas = event.state != pc_keyboard::KeyState::Up;
+        match event.code {
+            KeyCode::LWin => self.windows[0] = bas,
+            KeyCode::RWin => self.windows[1] = bas,
+            KeyCode::LControl => self.ctrl[0] = bas,
+            KeyCode::RControl => self.ctrl[1] = bas,
+            // Alt à gauche seulement : AltGr sert à écrire.
+            KeyCode::LAlt => self.alt = bas,
+            KeyCode::L => {
+                let neuf = !core::mem::replace(&mut self.l, bas);
+                let tenu = self.windows.contains(&true) || self.alt && self.ctrl.contains(&true);
+                return (bas && tenu).then_some(neuf);
+            }
+            _ => {}
+        }
+        None
+    }
 }
 
 impl Keyboard {
@@ -146,6 +181,8 @@ impl Keyboard {
                 HandleControl::MapLettersToUnicode,
             ),
             composeur: Composeur::neuf(),
+            #[cfg(pile_usb)]
+            raccourci: Raccourci::default(),
         })
     }
 
@@ -161,6 +198,10 @@ impl Keyboard {
 
     fn decode(&mut self, byte: u8) -> Option<char> {
         let event = self.decoder.add_byte(byte).ok()??;
+        #[cfg(pile_usb)]
+        if let Some(neuf) = self.raccourci.suivre(&event) {
+            return neuf.then_some(crate::terminal_pc::VERROU);
+        }
         let accent_key = event.code == KeyCode::Oem4;
         match self.decoder.process_keyevent(event)? {
             DecodedKey::Unicode(ch) => self.composeur.composer(ch, accent_key),

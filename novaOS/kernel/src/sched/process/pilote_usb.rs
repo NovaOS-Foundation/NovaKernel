@@ -144,7 +144,7 @@ impl Superviseur {
 /// Saisie : clavier interne et claviers USB admis. Chaque appel surveille aussi
 /// les pilotes et rend la frappe déjà arrivée, sans attendre.
 pub(crate) fn saisie() -> Option<impl FnMut() -> Option<char>> {
-    use crate::arch::keyboard::Keyboard;
+    use crate::{arch::keyboard::Keyboard, terminal_pc::VERROU};
     // Les contrôleurs d'abord : le firmware cesse alors d'imiter un clavier
     // interne avec un clavier USB.
     let mut superviseur = Superviseur::demarrer();
@@ -163,11 +163,11 @@ pub(crate) fn saisie() -> Option<impl FnMut() -> Option<char>> {
         };
         match frappe {
             // Session verrouillée : aucune décision avant le mot de passe.
-            Some('\u{f}' | '\u{e}' | '\u{c}') if comptes::verrouillee() => {}
+            Some('\u{f}' | '\u{e}' | VERROU) if comptes::verrouillee() => {}
             Some('\u{f}') => drop(usb::repondre(true)),
             Some('\u{e}') => drop(usb::repondre(false)),
             // Quelqu'un est connecté : la session entière. Sinon, les seuls appareils.
-            Some('\u{c}') => if !comptes::verrouiller() { usb::verrouiller(!usb::verrouillee()) },
+            Some(VERROU) => if !comptes::verrouiller() { usb::verrouiller(!usb::verrouillee()) },
             frappe => return frappe,
         }
     })

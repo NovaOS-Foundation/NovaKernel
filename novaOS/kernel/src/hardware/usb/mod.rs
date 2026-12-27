@@ -429,7 +429,7 @@ pub(crate) fn phrase(m: Message) -> alloc::string::String {
         Message::Journal(n, true) => format!("Journal écrit et relu dans BOOT{n:04}. La clé peut être retirée."),
         Message::Journal(n, false) => format!("Journal relu dans BOOT{n:04}, mais la clé ne confirme pas ses écritures."),
         Message::JournalRefuse(m) => format!("Journal non écrit : {}.", journal::motif(m)),
-        Message::Verrouille => "Nouveaux appareils USB interdits. Ctrl+L : autoriser.".into(),
+        Message::Verrouille => "Nouveaux appareils USB interdits. Windows+L : autoriser.".into(),
         Message::Deverrouille => "Nouveaux appareils USB examinés à nouveau.".into(),
         Message::Appareil(c) => format!("Appareil USB refusé (classe {c:02x})."),
         Message::Panne => "USB arrêté après plusieurs pannes.".into(),

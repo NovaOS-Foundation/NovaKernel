@@ -23,6 +23,10 @@ impl Decodeur {
             _ => {}
         }
         let b = |n: u8| m >> n & 1 != 0;
+        // Windows+L et Ctrl+Alt+L, avec Alt à gauche : AltGr sert à écrire.
+        if touche == KeyCode::L && (b(3) || b(7) || (b(0) || b(4)) && b(2)) {
+            return Some(crate::terminal_pc::VERROU);
+        }
         let modificateurs = Modifiers {
             lctrl: b(0),
             lshift: b(1),

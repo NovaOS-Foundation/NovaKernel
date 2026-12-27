@@ -17,6 +17,8 @@ pub(crate) const GAUCHE: char = '\u{f702}';
 pub(crate) const DROITE: char = '\u{f703}';
 pub(crate) const DEBUT: char = '\u{f704}';
 pub(crate) const FIN: char = '\u{f705}';
+/// Windows+L ou Ctrl+Alt+L. La session ne reçoit jamais ce signe.
+pub(crate) const VERROU: char = '\u{f706}';
 
 pub(crate) fn speciale(k: pc_keyboard::KeyCode) -> Option<char> {
     use pc_keyboard::KeyCode::*;
