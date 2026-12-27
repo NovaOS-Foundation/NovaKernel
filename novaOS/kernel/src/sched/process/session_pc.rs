@@ -70,6 +70,7 @@ fn superviser() {
         *IDENTITE.lock() = if sur_cle { qui } else { Vec::new() };
         let ok = session(sur_cle);
         IDENTITE.lock().clear();
+        comptes::fermer_fichiers();
         if compte != 0 {
             terminal_pc::effacer();
         }

@@ -110,6 +110,13 @@ pub(in crate::sched::process) fn launch_session(
         // Jamais de fichiers d'utilisateurs sans savoir pour qui.
         return Err(DENIED);
     }
+    #[cfg(pile_usb)]
+    let mut cles = if ecran == Some(true) {
+        // Sans ses clés, un compte n'a pas de fichiers : rien ne s'ouvre en clair à la place.
+        Some(super::super::comptes::ouvrir_fichiers(&identite).ok_or(DENIED)?)
+    } else {
+        None
+    };
     let guard = Guard::new();
     if with(|s| s.processes.manager.is_some()) {
         return Err(REFUSED);
@@ -137,6 +144,12 @@ pub(in crate::sched::process) fn launch_session(
                 config(s, group[0].0, 13, &[PERSISTANT]);
                 for (i, mot) in identite.chunks_exact(8).enumerate() {
                     config(s, group[1].0, IDENTITE + i, &[u64::from_le_bytes(mot.try_into().unwrap())]);
+                }
+                if let Some(cles) = &mut cles {
+                    config(s, group[1].0, super::super::comptes::C_FICHIERS, cles);
+                    cles.fill(0);
+                    core::hint::black_box(cles);
+                    super::super::comptes::servir_fichiers(group[1].0.number);
                 }
             }
             // Cette session s'affiche à l'écran : nsh y choisit son invite.

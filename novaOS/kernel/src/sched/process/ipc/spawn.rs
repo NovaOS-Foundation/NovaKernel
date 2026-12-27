@@ -235,6 +235,8 @@ pub(in crate::sched::process) fn spawn_program(number: u64, addr: u64, len: u64)
             }).unwrap();
         }
         s.processes.get_mut(pid).terminal = ports as u8 | (authority & tty::QUALIFY);
+        #[cfg(pile_usb)]
+        super::super::comptes::lance(number, pid.number, input != 0);
         let right = WaitRight { target: pid };
         if stream == Some(true) {
             s.processes.get_mut(parent).pipe_reader_wait = Some(right);

@@ -7,7 +7,7 @@
 //! service n'a pas rendu la main.
 use super::*;
 use crate::{
-    abi::{BAD_ADDRESS, BAD_ARGUMENT, CANCELLED, REFUSED, REVOKED},
+    abi::{BAD_ADDRESS, BAD_ARGUMENT, CANCELLED, DENIED, REFUSED, REVOKED},
     hardware::usb::{self, comptes as support},
     sched::sync::Mutex,
 };
@@ -65,6 +65,8 @@ enum Saisie {
 struct Garde {
     saisie: Saisie,
     question: String,
+    /// La réponse n'est pas secrète : elle s'affiche.
+    visible: bool,
     secret: [u8; fil::SECRET],
     n: usize,
     /// Remise du secret, en tics.
@@ -79,16 +81,26 @@ struct Garde {
     nom: String,
     /// Le même, tel que le service l'atteste (`fil::IDENTITE`), pour le service de fichiers.
     identite: Vec<u8>,
+    /// Clés de ses fichiers (`fil::CLES_OCTETS`), pour le même service.
+    cles: [u8; fil::CLES_OCTETS],
 }
 static GARDE: Mutex<Garde> = Mutex::new(Garde {
-    saisie: Saisie::Repos, question: String::new(), secret: [0; fil::SECRET], n: 0, remis: 0, verrou: false, a_traiter: false,
-    usb: false, nom: String::new(), identite: Vec::new(),
+    saisie: Saisie::Repos, question: String::new(), visible: false, secret: [0; fil::SECRET], n: 0, remis: 0, verrou: false, a_traiter: false,
+    usb: false, nom: String::new(), identite: Vec::new(), cles: [0; fil::CLES_OCTETS],
 });
 
 impl Garde {
     fn effacer(&mut self) {
         effacer(&mut self.secret);
         self.n = 0;
+        // Une question peut porter un code de secours.
+        let mut q = core::mem::take(&mut self.question).into_bytes();
+        effacer(&mut q);
+    }
+    fn oublier(&mut self) {
+        self.nom.clear();
+        self.identite.clear();
+        effacer(&mut self.cles);
     }
 }
 
@@ -130,8 +142,7 @@ fn superviser() {
             g.effacer();
             g.a_traiter = g.verrou;
             if !g.verrou {
-                g.nom.clear();
-                g.identite.clear();
+                g.oublier();
             }
         }
         effacer(&mut ECHANGE.lock().octets);
@@ -166,6 +177,158 @@ pub(super) fn compte(identite: &[u8]) -> u128 {
 static OUVERTE_POUR: Mutex<u128> = Mutex::new(0);
 pub(super) fn debut_de_session(identite: &[u8]) {
     *OUVERTE_POUR.lock() = compte(identite);
+}
+
+// --- Service de fichiers --------------------------------------------------------------
+
+/// Demande d'accès à une donnée surprotégée, et son accord. Le service de fichiers dit de
+/// quoi il s'agit, le service des comptes demande le mot de passe : la session nsh ne
+/// voit passer ni la clé, ni le mot de passe, et ne choisit pas le chemin affiché.
+struct Coffre {
+    demande: Vec<u8>,
+    /// Le service des comptes a lu cette demande-ci, pour la montrer.
+    lue: bool,
+    accord: Option<[u8; fil::ACCORD]>,
+    durables: [Durable; DURABLES],
+}
+/// Accord qui évite de redemander, à un seul programme et pour une seule racine.
+#[derive(Clone, Copy)]
+struct Durable {
+    programme: u8,
+    accord: [u8; fil::ACCORD],
+    /// Millisecondes depuis le démarrage. Zéro : place libre.
+    fin: u64,
+}
+const DURABLES: usize = 8;
+impl Durable {
+    const VIDE: Self = Self { programme: 0, accord: [0; fil::ACCORD], fin: 0 };
+    fn vider(&mut self) {
+        effacer(&mut self.accord);
+        self.fin = 0;
+    }
+}
+static COFFRE: Mutex<Coffre> = Mutex::new(Coffre { demande: Vec::new(), lue: false, accord: None, durables: [Durable::VIDE; DURABLES] });
+static FICHIERS: AtomicU64 = AtomicU64::new(0);
+static FICHIERS_CLE: AtomicU64 = AtomicU64::new(0);
+/// Fermetures : le service de fichiers oublie alors ses clés de données surprotégées.
+static VERROUS: AtomicU64 = AtomicU64::new(0);
+/// Un seul lancement du programme accordé : `ARME | rang` avant, son processus pendant.
+static BAIL: AtomicU64 = AtomicU64::new(0);
+const ARME: u64 = 1 << 63;
+
+fn maintenant() -> u64 {
+    ticks() * 1000 / u64::from(HZ)
+}
+fn finir_bail() {
+    if BAIL.swap(0, Ordering::AcqRel) != 0 {
+        VERROUS.fetch_add(1, Ordering::AcqRel);
+    }
+}
+/// La session a créé un processus, qui n'a pas encore tourné. Tout autre que le programme
+/// accordé, ou un second, met fin à l'accord.
+pub(super) fn lance(rang: u64, pid: u64, fichiers: bool) {
+    if fichiers && BAIL.compare_exchange(ARME | rang, pid, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        return;
+    }
+    finir_bail();
+}
+/// Le programme accordé est fini, qu'on l'ait attendu ou non.
+fn suivre_bail() {
+    let pid = BAIL.load(Ordering::Acquire);
+    if pid != 0 && pid & ARME == 0 && !with(|s| s.processes.slots.iter().flatten().any(|p| p.pid.number == pid && p.outcome.is_none())) {
+        finir_bail();
+    }
+}
+
+impl Coffre {
+    fn vider(&mut self) {
+        self.demande.clear();
+        self.lue = false;
+        if let Some(a) = &mut self.accord {
+            effacer(a);
+        }
+        self.accord = None;
+    }
+    fn tout_vider(&mut self) {
+        self.vider();
+        self.durables.iter_mut().for_each(Durable::vider);
+    }
+    fn perimer(&mut self) {
+        let t = maintenant();
+        self.durables.iter_mut().filter(|d| d.fin != 0 && d.fin <= t).for_each(Durable::vider);
+    }
+}
+/// Clés du compte que porte `identite`, et la clé de portail du service qui les reçoit.
+/// `None` : le compte n'a pas donné ses clés, ses fichiers restent fermés.
+pub(super) fn ouvrir_fichiers(identite: &[u8]) -> Option<[u64; 6]> {
+    let g = GARDE.lock();
+    if identite.is_empty() || identite.get(8..24) != Some(&g.cles[..16]) || g.identite != identite {
+        return None;
+    }
+    let mut mots = [0; 6];
+    mots.iter_mut().zip(g.cles[16..].chunks_exact(8)).for_each(|(m, o)| *m = u64::from_le_bytes(o.try_into().unwrap()));
+    drop(g);
+    mots[5] = crate::alea::u64() | 1;
+    COFFRE.lock().tout_vider();
+    FICHIERS_CLE.store(mots[5], Ordering::Relaxed);
+    Some(mots)
+}
+pub(super) const C_FICHIERS: usize = fil::C_FICHIERS;
+pub(super) fn servir_fichiers(pid: u64) {
+    FICHIERS.store(pid, Ordering::Release);
+}
+/// La session est finie : plus de service de fichiers, plus d'accord.
+pub(super) fn fermer_fichiers() {
+    FICHIERS.store(0, Ordering::Release);
+    finir_bail();
+    COFFRE.lock().tout_vider();
+}
+pub(super) fn fichiers(pid: u64, cle: u64) -> bool {
+    pid != 0 && cle != 0 && FICHIERS.load(Ordering::Acquire) == pid && FICHIERS_CLE.load(Ordering::Relaxed) == cle
+}
+/// Appel du service de fichiers sur son portail.
+pub(super) fn appel_fichiers(pid: Pid, demande: u64, adresse: u64) -> Result<u64, u64> {
+    match ((demande >> 32) as u32, demande as u32 as usize) {
+        (fil::F_DEMANDER, n) if n > fil::DEMANDE_TETE && n <= fil::DEMANDE_MAX => {
+            let mut b = Vec::new();
+            b.try_reserve_exact(n).map_err(|_| REFUSED)?;
+            b.resize(n, 0);
+            recevoir(pid, adresse, &mut b)?;
+            if !(fil::A_PROTEGER..=fil::A_PARTAGER).contains(&b[0]) || b[0] != fil::A_OUVRIR && b[1] != 0 || b[2..8] != [0; 6] {
+                return Err(BAD_ARGUMENT);
+            }
+            // Un même lancement peut ouvrir plusieurs objets.
+            if b[0] != fil::A_OUVRIR || BAIL.load(Ordering::Acquire) != ARME | u64::from(b[1]) {
+                finir_bail();
+            }
+            let mut c = COFFRE.lock();
+            c.vider();
+            c.perimer();
+            if b[0] == fil::A_OUVRIR {
+                c.accord = c.durables.iter().find(|d| d.fin != 0 && d.programme == b[1] && d.accord[..8] == b[8..16]).map(|d| d.accord);
+            }
+            c.demande = b;
+            Ok(c.accord.is_some().into())
+        }
+        (fil::F_PRENDRE, 0) => {
+            let mut c = COFFRE.lock();
+            let mut a = c.accord.ok_or(DENIED)?;
+            if c.demande[0] == fil::A_OUVRIR {
+                BAIL.store(ARME | u64::from(c.demande[1]), Ordering::Release);
+            }
+            c.vider();
+            drop(c);
+            let r = livrer(pid, adresse, &a);
+            effacer(&mut a);
+            r.map(|()| 0)
+        }
+        (fil::F_VERROUS, 0) if adresse == 0 => {
+            suivre_bail();
+            COFFRE.lock().perimer();
+            Ok(VERROUS.load(Ordering::Acquire))
+        }
+        _ => Err(BAD_ARGUMENT),
+    }
 }
 
 fn recevoir(pid: Pid, adresse: u64, b: &mut [u8]) -> Result<(), u64> {
@@ -206,7 +369,56 @@ pub(super) fn appel(pid: Pid, demande: u64, adresse: u64) -> Result<u64, u64> {
             reposer();
             Ok(0)
         }
-        fil::SAISIR if detail != 0 && detail <= fil::QUESTION_MAX => saisir(pid, adresse, detail),
+        fil::SAISIR => {
+            let n = detail & !(fil::VISIBLE as usize);
+            if n == 0 || n > fil::QUESTION_MAX {
+                return Err(BAD_ARGUMENT);
+            }
+            saisir(pid, adresse, n, n != detail)
+        }
+        fil::CLES if detail == fil::CLES_OCTETS => {
+            let mut b = [0; fil::CLES_OCTETS];
+            recevoir(pid, adresse, &mut b)?;
+            let mut g = GARDE.lock();
+            // Écran masqué : seul le compte à prouver peut redonner ses clés.
+            let admis = !g.verrou || g.identite.get(8..24) == Some(&b[..16]);
+            if admis {
+                g.cles = b;
+            }
+            effacer(&mut b);
+            if admis { Ok(0) } else { Err(REFUSED) }
+        }
+        fil::DEMANDE if detail == 0 => {
+            let mut c = COFFRE.lock();
+            let demande = c.demande.clone();
+            c.lue = !demande.is_empty();
+            drop(c);
+            livrer(pid, adresse, &demande)?;
+            Ok(demande.len() as u64)
+        }
+        fil::ACCORDER if detail == fil::ACCORD_DUREE => {
+            let mut b = [0; fil::ACCORD_DUREE];
+            recevoir(pid, adresse, &mut b)?;
+            let mut c = COFFRE.lock();
+            // Une autre demande posée pendant la saisie n'a pas été montrée.
+            let admis = c.lue && c.demande.get(8..16) == Some(&b[..8]);
+            let duree = u64::from_le_bytes(b[fil::ACCORD..].try_into().unwrap());
+            let admis = admis && duree <= fil::DUREE_MAX;
+            if admis {
+                let mut accord = b[..fil::ACCORD].try_into().unwrap();
+                c.accord = Some(accord);
+                if duree != 0 && c.demande[0] == fil::A_OUVRIR {
+                    // Le plus proche de sa fin laisse sa place.
+                    let programme = c.demande[1];
+                    let d = c.durables.iter_mut().min_by_key(|d| d.fin).unwrap();
+                    d.vider();
+                    *d = Durable { programme, accord, fin: maintenant() + duree * 60_000 };
+                }
+                effacer(&mut accord);
+            }
+            effacer(&mut b);
+            if admis { Ok(0) } else { Err(REFUSED) }
+        }
         fil::VERROU if adresse == 0 && detail <= 1 => {
             if detail == 1 {
                 return if verrouiller() { Ok(0) } else { Err(REFUSED) };
@@ -235,6 +447,10 @@ pub(super) fn appel(pid: Pid, demande: u64, adresse: u64) -> Result<u64, u64> {
             if g.verrou && nom != g.nom {
                 return Err(REFUSED);
             }
+            if b.is_empty() || g.cles[..16] != b[8..24] {
+                // Les clés d'un compte ne survivent pas à son départ.
+                g.oublier();
+            }
             (g.nom, g.identite) = (nom, b);
             Ok(0)
         }
@@ -253,7 +469,7 @@ pub(super) fn appel(pid: Pid, demande: u64, adresse: u64) -> Result<u64, u64> {
             if support::preparer(page()?, &b) { Ok(0) } else { Err(BAD_ARGUMENT) }
         }
         fil::PUBLIER => if support::publier(detail) { Ok(0) } else { Err(REFUSED) },
-        fil::HEURE => Ok(ticks() * 1000 / u64::from(HZ)),
+        fil::HEURE => Ok(maintenant()),
         _ => Err(BAD_ARGUMENT),
     }
 }
@@ -297,7 +513,7 @@ fn attendre(pid: Pid, adresse: u64) -> Result<u64, u64> {
     }
 }
 
-fn saisir(pid: Pid, adresse: u64, n: usize) -> Result<u64, u64> {
+fn saisir(pid: Pid, adresse: u64, n: usize, visible: bool) -> Result<u64, u64> {
     let mut b = [0; fil::SECRET];
     // Contrôlé avant la saisie : le secret doit pouvoir être remis ensuite.
     recevoir(pid, adresse, &mut b)?;
@@ -309,8 +525,9 @@ fn saisir(pid: Pid, adresse: u64, n: usize) -> Result<u64, u64> {
             return Err(CANCELLED);
         }
         g.effacer();
-        g.question = String::from(question);
+        (g.question, g.visible) = (String::from(question), visible);
         g.saisie = Saisie::Ouverte;
+        effacer(&mut b);
     }
     loop {
         let fini = with(|s| threads::status(s)).is_err();
@@ -395,8 +612,7 @@ pub(super) fn fin_de_session() {
     let mut g = GARDE.lock();
     // Un écran masqué garde le nom à prouver.
     if !g.verrou {
-        g.nom.clear();
-        g.identite.clear();
+        g.oublier();
     }
     drop(g);
     FIN.store(true, Ordering::Release);
@@ -414,6 +630,13 @@ pub(crate) fn verrouiller() -> bool {
         return true;
     }
     (g.verrou, g.a_traiter, g.usb) = (true, true, usb::verrouillee());
+    // Ce qui est surprotégé se referme avec l'écran. Sous la garde du coffre : une clé prise
+    // juste avant est refermée, et il n'y en a plus à prendre juste après.
+    let mut c = COFFRE.lock();
+    BAIL.store(0, Ordering::Release);
+    VERROUS.fetch_add(1, Ordering::AcqRel);
+    c.tout_vider();
+    drop(c);
     // Une saisie en cours est abandonnée : son secret n'est remis à personne.
     g.effacer();
     if g.saisie == Saisie::Ouverte || g.saisie == Saisie::Validee {
@@ -473,10 +696,10 @@ pub(crate) fn ligne() -> String {
     let g = GARDE.lock();
     match g.saisie {
         Saisie::Ouverte | Saisie::Validee => {
-            let n = core::str::from_utf8(&g.secret[..g.n]).map_or(0, |s| s.chars().count());
+            let tape = core::str::from_utf8(&g.secret[..g.n]).unwrap_or("");
             let mut t = g.question.clone();
             t.push(' ');
-            (0..n).for_each(|_| t.push('*'));
+            tape.chars().for_each(|c| t.push(if g.visible { c } else { '*' }));
             t
         }
         Saisie::Examen => String::from("Vérification..."),

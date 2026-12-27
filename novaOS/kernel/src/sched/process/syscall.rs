@@ -355,6 +355,10 @@ fn device(key: u64, addr: u64, size: u64) -> Result<u64, u64> {
     if comptes::titulaire(pid.number, key) {
         return comptes::appel(pid, addr, size);
     }
+    #[cfg(pile_usb)]
+    if comptes::fichiers(pid.number, key) {
+        return comptes::appel_fichiers(pid, addr, size);
+    }
     if !block::admit(pid.number, key) {
         return Err(DENIED);
     }
