@@ -155,6 +155,7 @@ pub(crate) fn saisie() -> Option<impl FnMut() -> Option<char>> {
     let mut usb = usb::clavier::Decodeur::neuf();
     Some(move || loop {
         superviseur.passer(true);
+        comptes::surveiller_cle();
         let frappe = if let Some(c) = interne.as_mut().and_then(Keyboard::try_char) {
             usb::interne();
             Some(c)

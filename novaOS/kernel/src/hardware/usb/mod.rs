@@ -8,6 +8,7 @@
 extern crate alloc;
 
 mod admission;
+pub(crate) mod cle;
 mod journal;
 pub(crate) mod clavier;
 pub(crate) mod comptes;
@@ -392,6 +393,7 @@ pub(crate) fn verrouillee() -> bool {
     ADMISSION.lock().verrouillee()
 }
 pub(crate) fn oublier(i: usize) {
+    cle::partir(i, 0);
     admettre(|a, t| a.oublier(i, t));
 }
 pub(crate) fn en_panne() {
@@ -432,6 +434,8 @@ pub(crate) fn phrase(m: Message) -> alloc::string::String {
         Message::Verrouille => "Nouveaux appareils USB interdits. Windows+L : autoriser.".into(),
         Message::Deverrouille => "Nouveaux appareils USB examinés à nouveau.".into(),
         Message::Appareil(c) => format!("Appareil USB refusé (classe {c:02x})."),
+        Message::Cle => "Clé de sécurité prête.".into(),
+        Message::ClePartie => "Clé de sécurité retirée.".into(),
         Message::Panne => "USB arrêté après plusieurs pannes.".into(),
     }
 }
@@ -544,6 +548,8 @@ pub(crate) fn servir(i: usize, demande: u64, valeur: u64) -> Resultat<u64> {
         fil::JOURNAL if journal_permis(i, detail as usize) => journal::lire(detail as usize).ok_or(Erreur::Argument),
         fil::COMPTES_POSER if ouvre(i) && comptes::poser(i, detail as usize, valeur) => Ok(0),
         fil::COMPTES_LIRE => comptes::lire(i, detail as usize).ok_or(Erreur::Argument),
+        fil::CLE_LIRE => cle::lire(i, detail as usize).ok_or(Erreur::Argument),
+        fil::CLE_POSER if cle::poser(i, detail as usize, valeur) => Ok(0),
         fil::FICHIERS_LIRE => fichiers::lire(i, detail as usize).ok_or(Erreur::Argument),
         fil::FICHIERS_POSER if fichiers::poser(i, detail as usize, valeur) => Ok(0),
         fil::HEURE => Ok(sched::ticks() * 1000 / u64::from(sched::HZ)),
@@ -602,7 +608,10 @@ fn apprendre(i: usize, nature: u8, slot: u8, port: u8, v: u64) -> bool {
             fichiers::faits(i, slot, v as u8 == 1 && v >> 16 == 0);
             true
         }
+        fil::A_CLE => cle::arriver(i, slot),
+        fil::A_CLE_FAITE => cle::faite(i, slot, v),
         fil::A_DEPART => {
+            cle::partir(i, slot);
             admettre(|a, t| a.partir(i, slot, t));
             true
         }
@@ -642,7 +651,7 @@ fn consigner(detail: u32, v: u64) {
     match detail as u8 {
         fil::A_PRET => noter(format_args!("USB pret ports={port} version={v:x}")),
         fil::A_ARRIVEE => noter(format_args!("USB arrivee slot={slot} port={port} fonction={} classe={:06x}",
-            match v >> 24 { 1 => "hub", 2 => "clavier", 3 => "support", 4 => "support-uas", _ => "autre" }, v & 0xff_ffff)),
+            match v >> 24 { 1 => "hub", 2 => "clavier", 3 => "support", 4 => "support-uas", 5 => "cle-de-securite", _ => "autre" }, v & 0xff_ffff)),
         fil::A_DEMANDE => noter(format_args!("USB clavier bloque slot={slot} port={port} : a accepter")),
         fil::A_DEMANDE_SUPPORT => noter(format_args!("USB support bloque slot={slot} port={port} : a accepter")),
         fil::A_JOURNAL => noter(format_args!("USB journal slot={slot} emplacement={} vidage={} motif={}", v & 0xff, v >> 8 & 1, v >> 16 & 0xff)),
@@ -651,6 +660,8 @@ fn consigner(detail: u32, v: u64) {
         fil::A_COMPTES_ECRITS => noter(format_args!("USB comptes ecrits={} vidage={} motif={}", v & 1, v >> 8 & 1, v >> 16 & 0xff)),
         fil::A_FICHIERS => noter(format_args!("USB fichiers slot={slot} pages={v}")),
         fil::A_FICHIERS_FAITS => noter(format_args!("USB fichiers perdus slot={slot} motif={}", v >> 16 & 0xff)),
+        fil::A_CLE => noter(format_args!("USB cle de securite prete slot={slot} port={port}")),
+        fil::A_CLE_FAITE => noter(format_args!("USB cle de securite echange octets={} motif={}", v as u32, v >> 32)),
         fil::A_REFUS => noter(format_args!("USB refuse port={port} classe={:06x}", v & 0xff_ffff)),
         fil::A_ECHEC => noter(format_args!("USB echec port={port} cause={v:x}")),
         fil::A_DEPART => noter(format_args!("USB depart slot={slot}")),

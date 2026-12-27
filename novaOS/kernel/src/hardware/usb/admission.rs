@@ -97,6 +97,9 @@ pub enum Message {
     /// Classe de l'appareil écarté.
     Appareil(u8),
     Panne,
+    /// Clé de sécurité branchée, puis retirée. Elle ne demande aucun accord.
+    Cle,
+    ClePartie,
 }
 
 struct Anneau<T, const N: usize> {

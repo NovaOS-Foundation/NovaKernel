@@ -561,6 +561,9 @@ fn main() {
         "chacha20_backend=\"soft\"",
         "--cfg",
         "poly1305_backend=\"soft\"",
+        // Clés de sécurité : AES en logiciel, comme le reste.
+        "--cfg",
+        "aes_force_soft",
         "-Clink-arg=-zmax-page-size=4096",
         &format!("-Clink-arg=-T{}", linker.display()),
     ])

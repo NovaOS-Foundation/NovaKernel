@@ -59,6 +59,8 @@ enum Saisie {
     Repos,
     Ouverte,
     Validee,
+    /// Clé de sécurité attendue, ou à toucher. Vrai si Entrée vaut une réponse.
+    Cle(bool),
     Annulee,
     /// Secret remis, réponse attendue : les frappes sont perdues, pour qu'un mot
     /// de passe tapé trop tôt ne s'affiche pas dans nsh.
@@ -85,10 +87,12 @@ struct Garde {
     identite: Vec<u8>,
     /// Clés de ses fichiers (`fil::CLES_OCTETS`), pour le même service.
     cles: [u8; fil::CLES_OCTETS],
+    /// Branchement de la clé de sécurité qui tient la session. Zéro : aucune.
+    cle: u64,
 }
 static GARDE: Mutex<Garde> = Mutex::new(Garde {
     saisie: Saisie::Repos, question: String::new(), visible: false, secret: [0; fil::SECRET], n: 0, remis: 0, verrou: false, a_traiter: false,
-    usb: false, nom: String::new(), identite: Vec::new(), cles: [0; fil::CLES_OCTETS],
+    usb: false, nom: String::new(), identite: Vec::new(), cles: [0; fil::CLES_OCTETS], cle: 0,
 });
 
 impl Garde {
@@ -102,6 +106,7 @@ impl Garde {
     fn oublier(&mut self) {
         self.nom.clear();
         self.identite.clear();
+        self.cle = 0;
         effacer(&mut self.cles);
     }
 }
@@ -487,6 +492,25 @@ pub(super) fn appel(pid: Pid, demande: u64, adresse: u64) -> Result<u64, u64> {
             if support::preparer(page()?, &b) { Ok(0) } else { Err(BAD_ARGUMENT) }
         }
         fil::PUBLIER => if support::publier(detail) { Ok(0) } else { Err(REFUSED) },
+        fil::CLE_ATTENDRE => {
+            let n = detail & !(fil::VISIBLE as usize);
+            if n == 0 || n > fil::QUESTION_MAX {
+                return Err(BAD_ARGUMENT);
+            }
+            attendre_cle(pid, adresse, n, n != detail)
+        }
+        fil::CLE_ECHANGER => {
+            let (question, demande) = (detail & 0xff, detail >> 8);
+            if question == 0 || question > fil::QUESTION_MAX || demande == 0 || demande > usb::fil::CLE_DEMANDE_MAX {
+                return Err(BAD_ARGUMENT);
+            }
+            echanger_cle(pid, adresse, question, demande)
+        }
+        fil::CLE_TENIR if detail == 0 => {
+            // Suivi par `surveiller_cle` : une clé déjà partie verrouille aussitôt.
+            GARDE.lock().cle = adresse;
+            Ok(0)
+        }
         fil::HEURE => Ok(maintenant()),
         fil::PLANIFIER => taches::planifier(pid, detail, adresse),
         _ => Err(BAD_ARGUMENT),
@@ -538,11 +562,89 @@ fn attendre(pid: Pid, adresse: u64) -> Result<u64, u64> {
     }
 }
 
+fn question(b: &[u8]) -> Result<String, u64> {
+    core::str::from_utf8(b).ok().filter(|q| !q.contains(|c: char| !crate::terminal::printable(c))).map(String::from).ok_or(BAD_ARGUMENT)
+}
+/// Montre une question à laquelle répond une clé de sécurité.
+fn montrer_cle(question: String, entree: bool) -> Result<(), u64> {
+    let mut g = GARDE.lock();
+    if g.a_traiter {
+        return Err(CANCELLED);
+    }
+    g.effacer();
+    g.question = question;
+    g.saisie = Saisie::Cle(entree);
+    Ok(())
+}
+/// Vrai tant que la question posée à la clé vaut encore.
+fn cle_attendue() -> bool {
+    let fini = with(|s| threads::status(s)).is_err();
+    let orphelin = ECHANGE.lock().tour == Tour::Abandonnee;
+    let g = GARDE.lock();
+    matches!(g.saisie, Saisie::Cle(_)) && !fini && (g.verrou || !orphelin)
+}
+/// La question est finie, le service a la main. Rend l'état où elle s'est arrêtée.
+fn finir_cle() -> Saisie {
+    let mut g = GARDE.lock();
+    g.effacer();
+    g.remis = ticks();
+    core::mem::replace(&mut g.saisie, Saisie::Examen)
+}
+/// Attend une clé branchée, autre que celle du tampon. Rend son branchement, ou zéro pour
+/// Entrée. Écran masqué, c'est le seul moment où un appareil nouveau est regardé.
+fn attendre_cle(pid: Pid, adresse: u64, n: usize, entree: bool) -> Result<u64, u64> {
+    let mut b = [0; 8 + fil::QUESTION_MAX];
+    recevoir(pid, adresse, &mut b[..8 + n])?;
+    let sauf = u64::from_le_bytes(b[..8].try_into().unwrap());
+    montrer_cle(question(&b[8..8 + n])?, entree)?;
+    usb::cle::chercher(true);
+    let trouvee = loop {
+        if !cle_attendue() {
+            break 0;
+        }
+        let k = usb::cle::presente();
+        if k != 0 && k != sauf {
+            break k;
+        }
+        sleep(1)
+    };
+    usb::cle::chercher(false);
+    match finir_cle() {
+        Saisie::Cle(_) if trouvee != 0 => Ok(trouvee),
+        Saisie::Validee => Ok(0),
+        _ => {
+            GARDE.lock().saisie = Saisie::Repos;
+            Err(CANCELLED)
+        }
+    }
+}
+fn echanger_cle(pid: Pid, adresse: u64, n: usize, demande: usize) -> Result<u64, u64> {
+    let mut b = Vec::new();
+    b.try_reserve_exact(8 + n + demande).map_err(|_| REFUSED)?;
+    b.resize(8 + n + demande, 0);
+    recevoir(pid, adresse, &mut b)?;
+    let branchement = u64::from_le_bytes(b[..8].try_into().unwrap());
+    montrer_cle(question(&b[8..8 + n])?, false)?;
+    let r = usb::cle::echanger(branchement, &b[8 + n..], cle_attendue);
+    match (finir_cle(), r) {
+        (Saisie::Cle(_), Some(mut r)) => {
+            let ecrit = livrer(pid, adresse, &r);
+            effacer(&mut r);
+            ecrit.map(|()| r.len() as u64)
+        }
+        (Saisie::Cle(_), None) => Err(REFUSED),
+        _ => {
+            GARDE.lock().saisie = Saisie::Repos;
+            Err(CANCELLED)
+        }
+    }
+}
+
 fn saisir(pid: Pid, adresse: u64, n: usize, visible: bool) -> Result<u64, u64> {
     let mut b = [0; fil::SECRET];
     // Contrôlé avant la saisie : le secret doit pouvoir être remis ensuite.
     recevoir(pid, adresse, &mut b)?;
-    let question = core::str::from_utf8(&b[..n]).ok().filter(|q| !q.contains(|c: char| !crate::terminal::printable(c))).ok_or(BAD_ARGUMENT)?;
+    let question = question(&b[..n])?;
     {
         let mut g = GARDE.lock();
         // Un verrou posé entre-temps passe avant toute autre question.
@@ -550,7 +652,7 @@ fn saisir(pid: Pid, adresse: u64, n: usize, visible: bool) -> Result<u64, u64> {
             return Err(CANCELLED);
         }
         g.effacer();
-        (g.question, g.visible) = (String::from(question), visible);
+        (g.question, g.visible) = (question, visible);
         g.saisie = Saisie::Ouverte;
         effacer(&mut b);
     }
@@ -664,13 +766,24 @@ pub(crate) fn verrouiller() -> bool {
     drop(c);
     // Une saisie en cours est abandonnée : son secret n'est remis à personne.
     g.effacer();
-    if g.saisie == Saisie::Ouverte || g.saisie == Saisie::Validee {
+    if matches!(g.saisie, Saisie::Ouverte | Saisie::Validee | Saisie::Cle(_)) {
         g.saisie = Saisie::Annulee;
     }
     drop(g);
     usb::verrouiller(true);
     hal::log(format_args!("COMPTES session verrouillee"));
     true
+}
+/// La clé de sécurité qui tient la session vient de partir : l'écran se masque. À appeler
+/// souvent.
+pub(crate) fn surveiller_cle() {
+    let partie = {
+        let g = GARDE.lock();
+        g.cle != 0 && !g.verrou && g.cle != usb::cle::presente()
+    };
+    if partie && verrouiller() {
+        hal::log(format_args!("COMPTES cle de securite retiree"));
+    }
 }
 pub(crate) fn verrouillee() -> bool {
     GARDE.lock().verrou
@@ -713,6 +826,15 @@ pub(crate) fn frappe(c: char) -> bool {
         }
         return true;
     }
+    if let Saisie::Cle(entree) = g.saisie {
+        match c {
+            '\n' | '\r' if entree => g.saisie = Saisie::Validee,
+            // Session verrouillée : retour au mot de passe.
+            '\u{1b}' | '\u{3}' => g.saisie = Saisie::Annulee,
+            _ => {}
+        }
+        return true;
+    }
     g.verrou || g.saisie != Saisie::Repos
 }
 
@@ -727,6 +849,7 @@ pub(crate) fn ligne() -> String {
             tape.chars().for_each(|c| t.push(if g.visible { c } else { '*' }));
             t
         }
+        Saisie::Cle(_) => g.question.clone(),
         Saisie::Examen => String::from("Vérification..."),
         _ if g.verrou && TITULAIRE.load(Ordering::Acquire) == 0 => String::from("Service des comptes arrêté. Éteins le PC pour recommencer."),
         _ => String::new(),
