@@ -42,8 +42,10 @@ enum Etat {
     /// Clé ou disque, à accepter. Jamais par un code : seul un clavier autorisé
     /// ouvre un support.
     Support,
-    /// Ouvert pour un seul dépôt du journal.
+    /// Ouvert pour un seul travail : remettre les comptes, ou recevoir le journal.
     Ouvert,
+    /// Clé des comptes, gardée ouverte. Vrai pendant un dépôt du journal.
+    Comptes(bool),
 }
 #[derive(Clone, Copy)]
 struct Place {
@@ -84,6 +86,12 @@ pub enum Message {
     Journal(u8, bool),
     /// Motif d'abandon donné par le pilote.
     JournalRefuse(u8),
+    /// Comptes remis au noyau, clé gardée ouverte.
+    Comptes,
+    /// Journal écrit sur cette clé, qui reste ouverte.
+    JournalGarde(u8, bool),
+    /// Clé des comptes partie, ou écriture non confirmée.
+    ComptesPartis,
     Verrouille,
     Deverrouille,
     /// Classe de l'appareil écarté.
@@ -132,6 +140,8 @@ pub struct Admission {
     code: Option<([u8; CHIFFRES], u8)>,
     /// Clavier de la question affichée, et depuis quand.
     question: Option<(usize, u8, u64)>,
+    /// Instant où la clé des comptes a été ouverte.
+    garde_depuis: u64,
     maintenant: u64,
     reprise: u64,
     pause: u64,
@@ -151,6 +161,7 @@ impl Admission {
             verrou: false,
             code: None,
             question: None,
+            garde_depuis: 0,
             maintenant: 0,
             reprise: 0,
             pause: PAUSE_MS,
@@ -206,7 +217,7 @@ impl Admission {
         let clavier = self.trouver(|e| matches!(e, Etat::Demande));
         let posee = self.question.map(|(i, s, _)| self.places[i][s as usize].etat);
         if posee.is_none() || matches!(posee, Some(Etat::Support)) && clavier.is_some() {
-            let libre = self.trouver(|e| matches!(e, Etat::Ouvert)).is_none();
+            let libre = self.trouver(|e| matches!(e, Etat::Ouvert | Etat::Comptes(_))).is_none();
             let support = || self.trouver(|e| matches!(e, Etat::Support)).filter(|_| libre);
             self.question = clavier.or_else(support).map(|(i, s)| (i, s, self.maintenant));
         }
@@ -219,6 +230,9 @@ impl Admission {
         }
     }
     fn liberer(&mut self, i: usize, slot: u8) {
+        if matches!(self.places[i][slot as usize].etat, Etat::Comptes(_)) {
+            self.fait = Message::ComptesPartis;
+        }
         self.places[i][slot as usize].etat = Etat::Libre;
         self.question = self.question.filter(|q| (q.0, q.1) != (i, slot));
     }
@@ -270,11 +284,48 @@ impl Admission {
     /// Le pilote sert un support que l'utilisateur vient d'ouvrir : lui seul
     /// peut lire le journal du noyau.
     pub fn depose(&self, i: usize) -> bool {
+        self.places.get(i).is_some_and(|p| p.iter().any(|p| matches!(p.etat, Etat::Ouvert | Etat::Comptes(true))))
+    }
+    /// Un support vient d'être ouvert : lui seul peut remettre des comptes.
+    pub fn ouvre(&self, i: usize) -> bool {
         self.places.get(i).is_some_and(|p| p.iter().any(|p| matches!(p.etat, Etat::Ouvert)))
     }
-    /// Fin du dépôt : l'accord est consommé, réussite ou non. Un nouveau dépôt
-    /// demande un nouveau branchement et un nouvel accord.
+    /// Contrôleur et slot de la clé des comptes.
+    pub fn comptes(&self) -> Option<(usize, u8)> {
+        self.trouver(|e| matches!(e, Etat::Comptes(_)))
+    }
+    /// Comptes entièrement remis. Faux si aucun support n'a été ouvert là.
+    pub fn garder(&mut self, i: usize, slot: u8) -> bool {
+        let Some(p) = self.place(i, slot).filter(|p| matches!(p.etat, Etat::Ouvert)) else { return false };
+        p.etat = Etat::Comptes(false);
+        self.garde_depuis = self.maintenant;
+        self.fait = Message::Comptes;
+        true
+    }
+    /// Fait écrire un emplacement par le pilote qui tient la clé des comptes.
+    pub fn ecrire_comptes(&mut self, emplacement: usize) -> bool {
+        let Some((i, slot)) = self.comptes().filter(|_| emplacement < 2) else { return false };
+        self.viser(i, slot, fil::O_COMPTES + emplacement as u64);
+        true
+    }
+    /// Une écriture n'a pas été confirmée : le pilote a retiré la clé.
+    pub fn perdre_comptes(&mut self, i: usize, slot: u8, tirer: Tirage) {
+        if self.comptes() == Some((i, slot)) {
+            self.liberer(i, slot);
+            self.revoir(tirer);
+        }
+    }
+    /// Fin du dépôt : l'accord est consommé, réussite ou non. Sauf sur la clé des
+    /// comptes, un nouveau dépôt demande un nouveau branchement et un nouvel accord.
     pub fn conclure(&mut self, i: usize, slot: u8, issue: Result<(u8, bool), u8>, tirer: Tirage) {
+        if let Some(p) = self.place(i, slot) && matches!(p.etat, Etat::Comptes(true)) {
+            p.etat = Etat::Comptes(false);
+            self.fait = match issue {
+                Ok((n, durable)) => Message::JournalGarde(n, durable),
+                Err(motif) => Message::JournalRefuse(motif),
+            };
+            return;
+        }
         if !self.place(i, slot).is_some_and(|p| matches!(p.etat, Etat::Ouvert)) {
             return;
         }
@@ -377,21 +428,32 @@ impl Admission {
     }
     /// Réponse d'un clavier autorisé à la question affichée, et à elle seule.
     pub fn repondre(&mut self, oui: bool, tirer: Tirage) -> bool {
-        let Some((i, slot, depuis)) = self.question else { return false };
+        let Some((i, slot, depuis)) = self.question else { return oui && self.deposer() };
         if self.maintenant - depuis < LECTURE_MS {
             return false;
         }
         if oui { self.admettre(i, slot, tirer) } else { self.ecarter(i, slot, tirer) }
         true
     }
-    /// Plus aucun nouvel appareil. Les claviers admis continuent.
+    /// Sans question affichée, un accord dépose le journal sur la clé des comptes.
+    fn deposer(&mut self) -> bool {
+        let Some((i, slot)) = self.trouver(|e| matches!(e, Etat::Comptes(false))) else { return false };
+        if self.verrou || !self.autorise() || self.maintenant - self.garde_depuis < LECTURE_MS {
+            return false;
+        }
+        self.places[i][slot as usize].etat = Etat::Comptes(true);
+        self.viser(i, slot, fil::O_JOURNAL);
+        self.fait = Message::Ecriture;
+        true
+    }
+    /// Plus aucun nouvel appareil. Les claviers admis et la clé des comptes continuent.
     pub fn verrouiller(&mut self, oui: bool, tirer: Tirage) {
         if self.verrou == oui {
             return;
         }
         self.verrou = oui;
         if oui {
-            for p in self.places.iter_mut().flatten().filter(|p| !matches!(p.etat, Etat::Admis | Etat::Ouvert)) {
+            for p in self.places.iter_mut().flatten().filter(|p| !matches!(p.etat, Etat::Admis | Etat::Ouvert | Etat::Comptes(_))) {
                 p.etat = Etat::Libre;
             }
         }

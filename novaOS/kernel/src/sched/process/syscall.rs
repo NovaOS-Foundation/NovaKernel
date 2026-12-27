@@ -351,6 +351,10 @@ fn device(key: u64, addr: u64, size: u64) -> Result<u64, u64> {
     if let Some(i) = crate::hardware::usb::titulaire(pid.number, key) {
         return pilote_usb::appel(pid, i, addr, size);
     }
+    #[cfg(pile_usb)]
+    if comptes::titulaire(pid.number, key) {
+        return comptes::appel(pid, addr, size);
+    }
     if !block::admit(pid.number, key) {
         return Err(DENIED);
     }
@@ -561,6 +565,18 @@ fn console_io(port: u64, address: u64, len: u64) -> Result<u64, u64> {
             return Err(DENIED);
         }
         return present(address, len);
+    }
+    if right == ACCOUNTS {
+        // La session interactive seule, jamais un programme qu'elle lance.
+        let owner = INPUT | OUTPUT | EDIT;
+        let pid = with(|s| caller(s));
+        if with(|s| s.processes.get(pid).terminal & owner != owner) {
+            return Err(DENIED);
+        }
+        #[cfg(pile_usb)]
+        return comptes::demander(pid, address, len);
+        #[cfg(not(pile_usb))]
+        return Err(REFUSED);
     }
     let directory = right == DIRECTORY_COLOR;
     let right = if directory { OUTPUT } else { right };

@@ -309,3 +309,59 @@ fn conclusion_sans_accord_ignoree() {
     a.conclure(7, 2, ISSUE, &mut code);
     assert_eq!((a.message(), a.depose(1)), (Message::QuestionSupport(6, true), false));
 }
+
+// --- Clé des comptes ----------------------------------------------------------------
+
+/// Clé acceptée, dont les comptes viennent d'être remis.
+fn comptes() -> Admission {
+    let mut a = cle();
+    assert!(!a.garder(1, 2) && a.comptes().is_none(), "rien sans accord");
+    assert!(a.repondre(true, &mut code) && a.ouvre(1) && !a.ouvre(0));
+    assert_eq!(a.ordre(1), ordre(fil::O_ACCEPTER, 2, 9));
+    assert!(!a.garder(0, 2) && !a.garder(1, 3) && a.garder(1, 2) && !a.garder(1, 2));
+    assert_eq!((a.message(), a.comptes(), a.ouvre(1), a.depose(1)), (Message::Comptes, Some((1, 2)), false, false));
+    a
+}
+
+#[test]
+fn cle_des_comptes_gardee_puis_journal_a_la_demande() {
+    let mut a = comptes();
+    assert!(a.ecrire_comptes(1) && !a.ecrire_comptes(2));
+    assert_eq!(a.ordre(1), ordre(fil::O_COMPTES + 1, 2, 9));
+    assert!(!a.repondre(true, &mut code), "le second accord doit être voulu");
+    a.heure(3 * LECTURE_MS, &mut code);
+    assert!(!a.repondre(false, &mut code) && a.repondre(true, &mut code) && a.depose(1));
+    assert_eq!((a.message(), a.ordre(1)), (Message::Ecriture, ordre(fil::O_JOURNAL, 2, 9)));
+    assert!(!a.repondre(true, &mut code), "un dépôt à la fois");
+    a.conclure(1, 2, ISSUE, &mut code);
+    assert_eq!((a.message(), a.depose(1), a.comptes()), (Message::JournalGarde(3, true), false, Some((1, 2))));
+}
+
+#[test]
+fn cle_des_comptes_et_verrou() {
+    let mut a = comptes();
+    a.heure(5000, &mut code);
+    a.verrouiller(true, &mut code);
+    assert_eq!((a.comptes(), a.ordre(1)), (Some((1, 2)), fil::O_VERROUILLER));
+    assert!(!a.repondre(true, &mut code), "aucun dépôt session verrouillée");
+    // La trace du déverrouillage peut encore être écrite.
+    assert!(a.ecrire_comptes(0));
+}
+
+#[test]
+fn cle_des_comptes_partie_ou_douteuse() {
+    let mut a = comptes();
+    // Une seconde clé attend : une seule est ouverte.
+    a.demander_support(0, 1, 3, 1, &mut code);
+    assert_eq!(a.message(), Message::Comptes);
+    a.perdre_comptes(0, 1, &mut code);
+    assert!(a.comptes().is_some());
+    a.perdre_comptes(1, 2, &mut code);
+    assert_eq!((a.comptes(), a.ecrire_comptes(0), a.message()), (None, false, Message::QuestionSupport(3, true)));
+    let mut a = comptes();
+    a.partir(1, 2, &mut code);
+    assert_eq!((a.comptes(), a.message()), (None, Message::ComptesPartis));
+    let mut a = comptes();
+    a.oublier(1, &mut code);
+    assert_eq!((a.comptes(), a.message()), (None, Message::ComptesPartis));
+}

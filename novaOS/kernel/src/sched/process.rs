@@ -22,6 +22,8 @@ mod edu;
 pub(crate) mod pilote_usb;
 #[cfg(pile_usb)]
 pub(crate) mod session_pc;
+#[cfg(pile_usb)]
+pub(crate) mod comptes;
 #[cfg(all(target_arch = "x86_64", feature = "nvme-lab"))]
 pub(crate) mod nvme;
 pub(super) mod threads;

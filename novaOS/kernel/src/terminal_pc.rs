@@ -5,9 +5,9 @@
 //! Aucun client n'envoie de contrôle : ceux reconnus ici viennent du noyau.
 use crate::{
     hardware::{framebuffer::{Police, Screen}, usb},
-    sched::Guard,
+    sched::{Guard, process::comptes},
 };
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 use core::{cell::UnsafeCell, fmt};
 
 /// Touches sans caractère, rendues par les décodeurs de clavier.
@@ -288,6 +288,10 @@ struct Affichage {
     /// Un avis USB couvre la première ligne du programme, jusqu'à cet instant.
     couvert: Option<u64>,
     message: Option<usb::Message>,
+    /// Session verrouillée : rien de la session n'est dessiné.
+    masque: bool,
+    /// Question du service des comptes, à la place de l'avis USB.
+    question: String,
     #[cfg(feature = "etapes-ecran")]
     reussi: bool,
     papier: u32,
@@ -322,7 +326,7 @@ impl Affichage {
             unsafe { *GRILLE.0.get() = Some(grille) };
         }
         let mut a = Self {
-            ecran, police, colonnes, vu, ligne, curseur: NULLE_PART, plein: false, couvert: None, message: None,
+            ecran, police, colonnes, vu, ligne, curseur: NULLE_PART, plein: false, couvert: None, message: None, masque: false, question: String::new(),
             #[cfg(feature = "etapes-ecran")]
             reussi: false,
             papier, encre, dossier, avis, couleurs,
@@ -349,10 +353,41 @@ impl Affichage {
             self.entete(ENTETE - 1, usb::phrase(m).as_str(), self.avis);
         }
     }
+    /// Verrou de session et saisie d'un secret. Seul le noyau écrit ces lignes, qu'aucun
+    /// programme ne peut imiter : la grille de la session n'y va pas.
+    fn comptes(&mut self) {
+        let masque = comptes::verrouillee();
+        if masque != self.masque {
+            self.masque = masque;
+            self.question.clear();
+            if masque {
+                self.ecran.fill(0, 0, self.ecran.width, self.ecran.height, self.papier);
+                self.entete(0, crate::BANNER, self.encre);
+                self.entete(2, "Session verrouillée.", self.avis);
+            } else {
+                self.page(self.plein);
+                avec(|g| g.change = true);
+            }
+        }
+        let question = comptes::ligne();
+        if question == self.question {
+            return;
+        }
+        let n = if masque { 4 } else if self.plein { 0 } else { ENTETE - 1 };
+        self.entete(n, &question, self.encre);
+        self.question = question;
+        if self.question.is_empty() && !masque {
+            // Le dernier avis USB reprend sa ligne, ou le programme la sienne.
+            self.message = None;
+        }
+    }
     /// L'en-tête est caché pendant un programme en plein écran : un nouvel avis prend sa
     /// première ligne, tant que la question est posée ou le temps de le lire.
     fn avis_usb(&mut self) {
         use usb::Message::*;
+        if !self.question.is_empty() {
+            return;
+        }
         let m = usb::message();
         if self.message != Some(m) {
             self.message = Some(m);
@@ -399,6 +434,10 @@ impl Affichage {
         }
     }
     fn rafraichir(&mut self) {
+        self.comptes();
+        if self.masque {
+            return;
+        }
         #[cfg(feature = "etapes-ecran")]
         if !self.reussi && a_repondu() {
             self.reussi = crate::etapes::ligne_saisie();
@@ -462,11 +501,14 @@ fn transmettre(ch: char) {
 /// Tient l'écran et les claviers jusqu'à l'arrêt. `suivante` ne bloque pas.
 pub(crate) fn servir(ecran: Screen, mut suivante: impl FnMut() -> Option<char>) -> Result<(), &'static str> {
     let mut affichage = Affichage::ouvrir(ecran)?;
+    comptes::lancer()?;
     crate::sched::process::session_pc::lancer()?;
     loop {
         // Toutes les frappes arrivées, puis un seul dessin.
         while let Some(ch) = suivante() {
-            transmettre(ch);
+            if !comptes::frappe(ch) {
+                transmettre(ch);
+            }
         }
         affichage.rafraichir();
         crate::sched::sleep(1);

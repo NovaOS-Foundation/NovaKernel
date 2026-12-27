@@ -567,6 +567,16 @@ fn main() {
     .chain(options_arm.iter().map(String::as_str))
     .collect::<Vec<_>>()
     .join("\x1f");
+    // Service des comptes : ses paquets cryptographiques ont leur propre verrou.
+    if pile_usb {
+        let ok = Command::new(env::var_os("CARGO").unwrap())
+            .args(["build", "--release", "--locked", "--target", &target])
+            .current_dir(user.join("novaauth/service-comptes"))
+            .env("CARGO_TARGET_DIR", &work).env("CARGO_ENCODED_RUSTFLAGS", &flags)
+            .status().expect("compilation du service des comptes");
+        assert!(ok.success(), "service des comptes");
+        std::fs::copy(work.join(&target).join("release/comptes"), out.join("comptes.elf")).unwrap();
+    }
     let arm = env::var_os("CARGO_FEATURE_GESTIONNAIRE_4D").is_some();
     let q35 = env::var_os("CARGO_FEATURE_GESTIONNAIRE_4F").is_some();
     println!("cargo::rustc-check-cfg=cfg(gestionnaire_dynamique)");

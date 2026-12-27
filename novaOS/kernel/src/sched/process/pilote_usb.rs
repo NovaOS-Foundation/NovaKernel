@@ -162,9 +162,12 @@ pub(crate) fn saisie() -> Option<impl FnMut() -> Option<char>> {
             usb.composeur.suivant().or_else(|| usb::frappe().and_then(|f| usb.decoder(f)))
         };
         match frappe {
+            // Session verrouillée : aucune décision avant le mot de passe.
+            Some('\u{f}' | '\u{e}' | '\u{c}') if comptes::verrouillee() => {}
             Some('\u{f}') => drop(usb::repondre(true)),
             Some('\u{e}') => drop(usb::repondre(false)),
-            Some('\u{c}') => usb::verrouiller(!usb::verrouillee()),
+            // Quelqu'un est connecté : la session entière. Sinon, les seuls appareils.
+            Some('\u{c}') => if !comptes::verrouiller() { usb::verrouiller(!usb::verrouillee()) },
             frappe => return frappe,
         }
     })

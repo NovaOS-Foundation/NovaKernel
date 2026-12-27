@@ -34,6 +34,7 @@ fn superviser() {
     let mut pret = disque_neuf();
     while pret {
         let ok = session();
+        comptes::fin_de_session();
         let servie = terminal_pc::a_servi();
         hal::log(format_args!("SESSION fin ok={ok} servie={servie}"));
         if ok || servie {
