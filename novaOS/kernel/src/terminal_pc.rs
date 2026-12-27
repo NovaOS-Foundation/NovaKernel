@@ -33,11 +33,33 @@ pub(crate) fn speciale(k: pc_keyboard::KeyCode) -> Option<char> {
 
 const FILE: usize = 256;
 #[derive(Clone, Copy, PartialEq)]
+enum Encre {
+    Texte,
+    Dossier,
+    /// Rang ANSI, de noir (0) à blanc (7).
+    Couleur(u8),
+}
+#[derive(Clone, Copy, PartialEq)]
+struct Forme {
+    encre: Encre,
+    gras: bool,
+}
+const ORDINAIRE: Forme = Forme { encre: Encre::Texte, gras: false };
+#[derive(Clone, Copy, PartialEq)]
 struct Case {
     ch: char,
-    dossier: bool,
+    forme: Forme,
 }
-const VIDE: Case = Case { ch: ' ', dossier: false };
+const VIDE: Case = Case { ch: ' ', forme: ORDINAIRE };
+
+/// Forme composée par `syscall.rs` : graisse 0 ou 1, puis couleur de 30 à 37, ou 39.
+fn forme(sequence: &str) -> Option<Forme> {
+    let &[0x1b, b'[', gras @ (b'0' | b'1'), b';', b'3', couleur @ (b'0'..=b'7' | b'9'), b'm'] = sequence.as_bytes() else {
+        return None;
+    };
+    let encre = if couleur == b'9' { Encre::Texte } else { Encre::Couleur(couleur - b'0') };
+    Some(Forme { encre, gras: gras == b'1' })
+}
 
 struct Grille {
     colonnes: usize,
@@ -52,7 +74,7 @@ struct Grille {
     /// Dernière colonne écrite : le caractère suivant passe à la ligne.
     attente: bool,
     position: (usize, usize),
-    dossier: bool,
+    forme: Forme,
     change: bool,
     touches: [u8; FILE],
     tete: usize,
@@ -81,7 +103,7 @@ impl Grille {
         };
         Some(Self {
             colonnes, lignes, cases: page(lignes)?, autre: page(tout)?, plein: false, x: 0, y: 0, attente: false,
-            position: (0, 0), dossier: false, change: true, touches: [0; FILE], tete: 0, nombre: 0, dialogue: 0,
+            position: (0, 0), forme: ORDINAIRE, change: true, touches: [0; FILE], tete: 0, nombre: 0, dialogue: 0,
         })
     }
     fn aller(&mut self, x: usize, y: usize) {
@@ -108,7 +130,7 @@ impl Grille {
                         self.descendre();
                         self.x = 0;
                     }
-                    self.cases[self.y * self.colonnes + self.x] = Case { ch, dossier: self.dossier };
+                    self.cases[self.y * self.colonnes + self.x] = Case { ch, forme: self.forme };
                     self.attente = self.x + 1 == self.colonnes;
                     self.x += usize::from(!self.attente);
                 }
@@ -123,8 +145,8 @@ impl Grille {
     /// Séquences composées par `syscall.rs`, et elles seules.
     fn controle(&mut self, s: &str) -> bool {
         match s {
-            "\x1b[34m" => self.dossier = true,
-            "\x1b[0m" => self.dossier = false,
+            "\x1b[34m" => self.forme = Forme { encre: Encre::Dossier, gras: false },
+            "\x1b[0m" => self.forme = ORDINAIRE,
             "\x1b[2J\x1b[H" => {
                 self.cases.fill(VIDE);
                 self.aller(0, 0);
@@ -151,6 +173,7 @@ impl Grille {
                 let _ = fmt::Write::write_fmt(&mut r, format_args!("\x1b[{};{}R", self.lignes, self.colonnes));
                 return self.frapper(&r.0[..r.1]);
             }
+            _ if let Some(f) = forme(s) => self.forme = f,
             _ => {
                 let nombre = |s: &str| s.parse::<usize>().ok()?.checked_sub(1);
                 let Some((y, x)) = s.strip_prefix("\x1b[").and_then(|s| s.strip_suffix('H')).and_then(|s| s.split_once(';'))
@@ -271,6 +294,7 @@ struct Affichage {
     encre: u32,
     dossier: u32,
     avis: u32,
+    couleurs: [u32; 8],
 }
 
 impl Affichage {
@@ -287,6 +311,11 @@ impl Affichage {
         let (vu, ligne) = (grille.autre.clone(), grille.autre[..colonnes].to_vec());
         let (papier, encre) = (ecran.rgb(5, 12, 22), ecran.rgb(255, 255, 255));
         let (dossier, avis) = (ecran.rgb(110, 180, 255), ecran.rgb(255, 210, 90));
+        // Ordre ANSI. Noir et bleu sont éclaircis pour rester lisibles sur le fond sombre.
+        let couleurs = [
+            (110, 120, 135), (255, 105, 97), (80, 225, 110), (255, 215, 90),
+            (105, 155, 255), (225, 130, 255), (90, 215, 230), (255, 255, 255),
+        ].map(|(r, g, b)| ecran.rgb(r, g, b));
         {
             let _garde = Guard::new();
             // Sûreté : seule publication, sous la garde, avant tout client.
@@ -296,7 +325,7 @@ impl Affichage {
             ecran, police, colonnes, vu, ligne, curseur: NULLE_PART, plein: false, couvert: None, message: None,
             #[cfg(feature = "etapes-ecran")]
             reussi: false,
-            papier, encre, dossier, avis,
+            papier, encre, dossier, avis, couleurs,
         };
         a.page(false);
         Ok(a)
@@ -354,7 +383,16 @@ impl Affichage {
         let (px, py) = ((x + 1) * l, (y + if self.plein { 0 } else { ENTETE + 1 }) * h);
         self.ecran.fill(px, py, l, h, self.papier);
         if c.ch != ' ' {
-            self.police.tracer(&mut self.ecran, px, py, c.ch, if c.dossier { self.dossier } else { self.encre });
+            let encre = match c.forme.encre {
+                Encre::Texte => self.encre,
+                Encre::Dossier => self.dossier,
+                Encre::Couleur(n) => self.couleurs[usize::from(n)],
+            };
+            self.police.tracer(&mut self.ecran, px, py, c.ch, encre);
+            if c.forme.gras {
+                // Second tracé décalé d'un point : la colonne libre après la lettre le reçoit.
+                self.police.tracer(&mut self.ecran, px + self.police.trait_fin(), py, c.ch, encre);
+            }
         }
         if curseur {
             self.ecran.fill(px, py + h - 3, l - 1, 3, self.encre);

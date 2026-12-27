@@ -41,6 +41,10 @@ impl Police {
     pub fn ligne(self) -> usize {
         (2 * self.largeur + 2) * self.facteur
     }
+    /// Épaisseur du trait le plus fin, aussi large que l'espace entre deux colonnes.
+    pub fn trait_fin(self) -> usize {
+        self.facteur
+    }
     pub fn tracer(self, s: &mut Screen, x: usize, y: usize, ch: char, encre: u32) {
         let rang = match ch {
             ' '..='~' => ch as usize - 32,

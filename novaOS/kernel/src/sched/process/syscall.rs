@@ -500,8 +500,41 @@ fn decimal(digits: &mut [u8], mut value: u64) {
     }
 }
 
+/// Séquence d'un port STYLE. Toute autre combinaison de ses bits est refusée.
+fn style(port: u64) -> Result<Option<[u8; 7]>, u64> {
+    use crate::terminal::{STYLE, STYLE_BOLD, STYLE_COLOR};
+    if port & !0xff != STYLE {
+        return Ok(None);
+    }
+    let bits = port & 0xff;
+    let color = bits & 7;
+    if bits == 0 || bits & !(STYLE_BOLD | STYLE_COLOR | 7) != 0 || bits & STYLE_COLOR == 0 && color != 0 {
+        return Err(BAD_ARGUMENT);
+    }
+    // Longueur fixe : graisse, puis couleur ou 39, la couleur ordinaire.
+    let mut sequence = *b"\x1b[0;39m";
+    if bits & STYLE_BOLD != 0 {
+        sequence[2] = b'1';
+    }
+    if bits & STYLE_COLOR != 0 {
+        sequence[5] = b'0' + color as u8;
+    }
+    Ok(Some(sequence))
+}
+
 fn console_io(port: u64, address: u64, len: u64) -> Result<u64, u64> {
     use crate::terminal::*;
+    let (style, port) = match style(port)? {
+        Some(sequence) => {
+            // Un enfant n'a pas ces droits : il ne peut pas imiter l'invite de la session.
+            let owner = INPUT | OUTPUT | EDIT;
+            if with(|s| s.processes.get(caller(s)).terminal & owner != owner) {
+                return Err(DENIED);
+            }
+            (Some(sequence), u64::from(OUTPUT))
+        }
+        None => (None, port),
+    };
     let right = u8::try_from(port).map_err(|_| BAD_ARGUMENT)?;
     if right == SCREEN {
         // Focus grants presentation only. READ_TIMED would disclose UART input.
@@ -529,8 +562,9 @@ fn console_io(port: u64, address: u64, len: u64) -> Result<u64, u64> {
         }
         return present(address, len);
     }
-    let color = right == DIRECTORY_COLOR;
-    let right = if color { OUTPUT } else { right };
+    let directory = right == DIRECTORY_COLOR;
+    let right = if directory { OUTPUT } else { right };
+    let sequence = style.as_ref().map(|s| core::str::from_utf8(s).unwrap()).or(directory.then_some("\x1b[34m"));
     if !matches!(right, INPUT | OUTPUT | ERROR | EDIT) {
         return Err(BAD_ARGUMENT);
     }
@@ -622,8 +656,8 @@ fn console_io(port: u64, address: u64, len: u64) -> Result<u64, u64> {
             }
         });
     }
-    if color {
-        crate::terminal_session::output("\x1b[34m").map_err(|_| REFUSED)?;
+    if let Some(sequence) = sequence {
+        crate::terminal_session::output(sequence).map_err(|_| REFUSED)?;
     }
     for piece in text.split_inclusive('\n') {
         if let Some(line) = piece.strip_suffix('\n') {
@@ -634,7 +668,7 @@ fn console_io(port: u64, address: u64, len: u64) -> Result<u64, u64> {
             crate::terminal_session::output(piece).map_err(|_| REFUSED)?;
         }
     }
-    if color {
+    if sequence.is_some() {
         crate::terminal_session::output("\x1b[0m").map_err(|_| REFUSED)?;
     }
     LINE_OPEN.store(!text.ends_with('\n'), Ordering::Relaxed);

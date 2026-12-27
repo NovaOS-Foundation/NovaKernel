@@ -119,6 +119,8 @@ pub(in crate::sched::process) fn launch_session(
         #[cfg(pile_usb)]
         if memoire {
             config(s, group[1].0, 13, &[VOLATILE]);
+            // Cette session s'affiche à l'écran : nsh y choisit son invite.
+            config(s, client, crate::terminal::PC_SCREEN, &[1]);
         }
         let admin = (lab || matches!(profile, 77..=89)).then_some(client);
         let (rx, admin_tx) = channel(s, owner, admin, RECEIVE)?;
