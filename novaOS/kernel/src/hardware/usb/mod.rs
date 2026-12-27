@@ -11,6 +11,7 @@ mod admission;
 mod journal;
 pub(crate) mod clavier;
 pub(crate) mod comptes;
+pub(crate) mod fichiers;
 mod mediation;
 #[allow(dead_code)]
 #[path = "../../../../user/usb/fil.rs"]
@@ -21,7 +22,7 @@ use crate::{hal::{log, timer}, memory, sched::{self, sync::Mutex}};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub(crate) use admission::Message;
-pub(crate) use journal::{ajouter as journaliser, noter_disque};
+pub(crate) use journal::{ajouter as journaliser, disque as disque_de_demarrage, noter_disque};
 use admission::{Admission, Tirage};
 use mediation::{Ecriture, Lecture, Registres};
 
@@ -424,7 +425,7 @@ pub(crate) fn phrase(m: Message) -> alloc::string::String {
         Message::Comptes => "Clé des comptes ouverte. Ctrl+O : y écrire aussi le journal.".into(),
         Message::JournalGarde(n, true) => format!("Journal écrit et relu dans BOOT{n:04}. La clé des comptes reste ouverte."),
         Message::JournalGarde(n, false) => format!("Journal relu dans BOOT{n:04}, sans confirmation d'écriture. La clé des comptes reste ouverte."),
-        Message::ComptesPartis => "Clé des comptes fermée : les comptes ne changent plus. Rebranche-la, puis Ctrl+O.".into(),
+        Message::ComptesPartis => "Clé des comptes fermée : ni les comptes ni les fichiers ne changent plus. Rebranche-la, puis Ctrl+O.".into(),
         Message::Journal(n, true) => format!("Journal écrit et relu dans BOOT{n:04}. La clé peut être retirée."),
         Message::Journal(n, false) => format!("Journal relu dans BOOT{n:04}, mais la clé ne confirme pas ses écritures."),
         Message::JournalRefuse(m) => format!("Journal non écrit : {}.", journal::motif(m)),
@@ -543,6 +544,8 @@ pub(crate) fn servir(i: usize, demande: u64, valeur: u64) -> Resultat<u64> {
         fil::JOURNAL if journal_permis(i, detail as usize) => journal::lire(detail as usize).ok_or(Erreur::Argument),
         fil::COMPTES_POSER if ouvre(i) && comptes::poser(i, detail as usize, valeur) => Ok(0),
         fil::COMPTES_LIRE => comptes::lire(i, detail as usize).ok_or(Erreur::Argument),
+        fil::FICHIERS_LIRE => fichiers::lire(i, detail as usize).ok_or(Erreur::Argument),
+        fil::FICHIERS_POSER if fichiers::poser(i, detail as usize, valeur) => Ok(0),
         fil::HEURE => Ok(sched::ticks() * 1000 / u64::from(sched::HZ)),
         fil::RAPPORT if (1..256).contains(&detail) => {
             // Ni la touche ni le code : seulement que ce clavier est bien lu.
@@ -594,6 +597,11 @@ fn apprendre(i: usize, nature: u8, slot: u8, port: u8, v: u64) -> bool {
             comptes::ecrits(i, slot, v as u8 == 1 && v >> 16 == 0);
             true
         }
+        fil::A_FICHIERS => fichiers::annoncer(i, slot, v),
+        fil::A_FICHIERS_FAITS => {
+            fichiers::faits(i, slot, v as u8 == 1 && v >> 16 == 0);
+            true
+        }
         fil::A_DEPART => {
             admettre(|a, t| a.partir(i, slot, t));
             true
@@ -612,6 +620,10 @@ fn apprendre(i: usize, nature: u8, slot: u8, port: u8, v: u64) -> bool {
 
 /// Le pilote ne fournit que des nombres : les phrases sont celles du noyau.
 fn consigner(detail: u32, v: u64) {
+    if detail as u8 == fil::A_FICHIERS_FAITS && v >> 16 == 0 {
+        // Une demande servie : trop fréquent pour le journal.
+        return;
+    }
     static SECONDE: AtomicU64 = AtomicU64::new(0);
     static NOMBRE: AtomicU64 = AtomicU64::new(0);
     static TROP: AtomicBool = AtomicBool::new(false);
@@ -637,6 +649,8 @@ fn consigner(detail: u32, v: u64) {
         fil::A_SUPPORT => noter(format_args!("USB support ouvert slot={slot} blocs={v}")),
         fil::A_COMPTES => noter(format_args!("USB comptes remis slot={slot}")),
         fil::A_COMPTES_ECRITS => noter(format_args!("USB comptes ecrits={} vidage={} motif={}", v & 1, v >> 8 & 1, v >> 16 & 0xff)),
+        fil::A_FICHIERS => noter(format_args!("USB fichiers slot={slot} pages={v}")),
+        fil::A_FICHIERS_FAITS => noter(format_args!("USB fichiers perdus slot={slot} motif={}", v >> 16 & 0xff)),
         fil::A_REFUS => noter(format_args!("USB refuse port={port} classe={:06x}", v & 0xff_ffff)),
         fil::A_ECHEC => noter(format_args!("USB echec port={port} cause={v:x}")),
         fil::A_DEPART => noter(format_args!("USB depart slot={slot}")),

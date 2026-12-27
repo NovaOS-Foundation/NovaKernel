@@ -28,6 +28,8 @@ pub(super) enum Support {
     Carte(Bail),
     #[cfg(pile_usb)]
     Memoire(memoire::Disque),
+    #[cfg(pile_usb)]
+    Cle(cle::Disque),
 }
 impl From<Bail> for Support {
     fn from(b: Bail) -> Self {
@@ -40,12 +42,18 @@ impl From<memoire::Disque> for Support {
         Self::Memoire(d)
     }
 }
+#[cfg(pile_usb)]
+impl From<cle::Disque> for Support {
+    fn from(d: cle::Disque) -> Self {
+        Self::Cle(d)
+    }
+}
 impl Support {
     fn secteur(&self) -> usize {
         match self {
             Self::Carte(d) => d.size,
             #[cfg(pile_usb)]
-            Self::Memoire(_) => PAGE,
+            Self::Memoire(_) | Self::Cle(_) => PAGE,
         }
     }
     fn nombre(&self) -> u64 {
@@ -53,13 +61,15 @@ impl Support {
             Self::Carte(d) => d.count,
             #[cfg(pile_usb)]
             Self::Memoire(d) => d.secteurs(),
+            #[cfg(pile_usb)]
+            Self::Cle(d) => d.secteurs(),
         }
     }
     fn protege(&self) -> bool {
         match self {
             Self::Carte(d) => d.ro,
             #[cfg(pile_usb)]
-            Self::Memoire(_) => false,
+            Self::Memoire(_) | Self::Cle(_) => false,
         }
     }
     fn demander(&mut self, l: u64, admis: impl FnOnce() -> bool) -> Result<()> {
@@ -73,13 +83,18 @@ impl Support {
                 d.page(l)?;
                 admis().then_some(()).ok_or(Error::State)
             }
+            #[cfg(pile_usb)]
+            Self::Cle(d) => {
+                d.amener(l)?;
+                admis().then_some(()).ok_or(Error::State)
+            }
         }
     }
     fn recevoir(&mut self) -> Result<()> {
         match self {
             Self::Carte(d) => d.finish_read(),
             #[cfg(pile_usb)]
-            Self::Memoire(_) => Ok(()),
+            Self::Memoire(_) | Self::Cle(_) => Ok(()),
         }
     }
     fn extraire(&self, _l: u64, at: usize, out: &mut [u8]) {
@@ -90,6 +105,11 @@ impl Support {
                 Ok(page) => out.copy_from_slice(&page[at..at + out.len()]),
                 Err(_) => out.fill(0),
             },
+            #[cfg(pile_usb)]
+            Self::Cle(d) => match d.page(_l) {
+                Ok(page) => out.copy_from_slice(&page[at..at + out.len()]),
+                Err(_) => out.fill(0),
+            },
         }
     }
     fn deposer(&mut self, at: usize, octets: &[u8]) {
@@ -97,6 +117,8 @@ impl Support {
             Self::Carte(d) => d.p.0[22].mem.put(at, octets),
             #[cfg(pile_usb)]
             Self::Memoire(d) => d.deposer(at, octets),
+            #[cfg(pile_usb)]
+            Self::Cle(d) => d.deposer(at, octets),
         }
     }
     fn valider(&mut self, l: u64, admis: impl FnOnce() -> bool) -> Result<()> {
@@ -113,6 +135,15 @@ impl Support {
                 }
                 d.valider(l)
             }
+            #[cfg(pile_usb)]
+            Self::Cle(d) => {
+                d.reserver(l)?;
+                let _gate = crate::sched::Guard::new();
+                if !admis() {
+                    return Err(Error::State);
+                }
+                d.valider(l)
+            }
         }
     }
     fn vider(&mut self, admis: impl FnOnce() -> bool) -> Result<()> {
@@ -123,6 +154,8 @@ impl Support {
             }
             #[cfg(pile_usb)]
             Self::Memoire(_) => admis().then_some(()).ok_or(Error::State),
+            #[cfg(pile_usb)]
+            Self::Cle(d) => if admis() { d.vider() } else { Err(Error::State) },
         }
     }
     fn page(&mut self, l: u64, page: &mut [u8; 4096], write: bool, admis: impl FnOnce() -> bool) -> Result<()> {
@@ -146,6 +179,16 @@ impl Support {
                 }
                 if write { d.ecrire(l, page) } else { d.page(l).map(|p| *page = *p) }
             }
+            #[cfg(pile_usb)]
+            Self::Cle(d) => {
+                // Ce qui peut dormir passe avant la garde.
+                if write { d.reserver(l)? } else { d.amener(l)? }
+                let _gate = crate::sched::Guard::new();
+                if !admis() {
+                    return Err(Error::State);
+                }
+                if write { d.ecrire(l, page) } else { d.page(l).map(|p| *page = *p) }
+            }
         }
     }
     fn fermer(self) -> Result<()> {
@@ -156,14 +199,17 @@ impl Support {
                 memoire::ranger(d);
                 Ok(())
             }
+            // Ses pages sont effacées. Ce que NovaFS n'a pas vidé n'a pas eu lieu.
+            #[cfg(pile_usb)]
+            Self::Cle(_) => Ok(()),
         }
     }
-    /// Le transport de la carte, absent pour un disque en mémoire.
+    /// Le transport de la carte, absent pour un disque sans carte.
     fn carte(&self) -> Option<&Transport> {
         match self {
             Self::Carte(d) => Some(d),
             #[cfg(pile_usb)]
-            Self::Memoire(_) => None,
+            Self::Memoire(_) | Self::Cle(_) => None,
         }
     }
 }
@@ -496,8 +542,12 @@ pub(crate) fn publication_unique() -> bool {
         .is_some_and(|d| d.q.index == 1 && d.p.0[17].mem.r16(2) == 1)
 }
 
-/// La session en cours porte sur le disque en mémoire.
+/// La session en cours est celle d'un PC : disque en mémoire, ou partition de la clé (vrai).
 #[cfg(pile_usb)]
-pub(crate) fn en_memoire() -> bool {
-    matches!(SESSION.lock().device, Some(Support::Memoire(_)))
+pub(crate) fn hors_carte() -> Option<bool> {
+    match SESSION.lock().device {
+        Some(Support::Memoire(_)) => Some(false),
+        Some(Support::Cle(_)) => Some(true),
+        _ => None,
+    }
 }

@@ -308,6 +308,12 @@ impl Admission {
         self.viser(i, slot, fil::O_COMPTES + emplacement as u64);
         true
     }
+    /// Fait servir une demande sur les fichiers par ce même pilote.
+    pub fn demander_fichiers(&mut self) -> bool {
+        let Some((i, slot)) = self.comptes() else { return false };
+        self.viser(i, slot, fil::O_FICHIERS);
+        true
+    }
     /// Une écriture n'a pas été confirmée : le pilote a retiré la clé.
     pub fn perdre_comptes(&mut self, i: usize, slot: u8, tirer: Tirage) {
         if self.comptes() == Some((i, slot)) {

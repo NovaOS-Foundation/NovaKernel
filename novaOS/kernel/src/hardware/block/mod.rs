@@ -5,6 +5,8 @@ pub(super) mod io;
 mod lease;
 #[cfg(pile_usb)]
 pub(crate) mod memoire;
+#[cfg(pile_usb)]
+pub(crate) mod cle;
 pub(crate) mod metrics;
 mod ownership;
 #[cfg(feature = "nsh-novafs-6f")]
@@ -22,7 +24,7 @@ mod queue;
 #[cfg(all(target_arch="x86_64",feature="vtd-natif-q35"))]
 pub(crate) mod temoin_vtd;
 #[cfg(pile_usb)]
-pub(crate) use lease::en_memoire;
+pub(crate) use lease::hors_carte;
 pub(crate) use lease::publication_unique;
 pub(crate) use lease::wire;
 pub(crate) use lease::{

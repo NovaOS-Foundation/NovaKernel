@@ -20,6 +20,12 @@ const STOP_LIMIT: u64 = 15_000;
 /// Même valeur dans `user/novafs/files.rs`.
 #[cfg(pile_usb)]
 const VOLATILE: u64 = u64::from_le_bytes(*b"NOVARAM1");
+/// Partition de la clé : NovaFS applique les droits de l'identité écrite à partir du mot
+/// `IDENTITE`, et ne formate jamais. Même valeur dans `user/storage/runtime.rs`.
+#[cfg(pile_usb)]
+const PERSISTANT: u64 = u64::from_le_bytes(*b"NOVACLE1");
+#[cfg(pile_usb)]
+const IDENTITE: usize = 32;
 
 #[derive(Clone, Copy)]
 pub(in crate::sched::process) struct Session {
@@ -96,7 +102,14 @@ pub(in crate::sched::process) fn launch_session(
 ) -> Res<([Child; 4], Child)> {
     let private = crate::hardware::block::private_frames().map_err(|_| DENIED)?;
     #[cfg(pile_usb)]
-    let memoire = profile == 41 && crate::hardware::block::en_memoire();
+    let ecran = crate::hardware::block::hors_carte().filter(|_| profile == 41);
+    #[cfg(pile_usb)]
+    let identite = super::super::session_pc::identite();
+    #[cfg(pile_usb)]
+    if ecran == Some(true) && identite.is_empty() {
+        // Jamais de fichiers d'utilisateurs sans savoir pour qui.
+        return Err(DENIED);
+    }
     let guard = Guard::new();
     if with(|s| s.processes.manager.is_some()) {
         return Err(REFUSED);
@@ -117,8 +130,15 @@ pub(in crate::sched::process) fn launch_session(
             config(s, group[1].0, 13, &[profile]);
         }
         #[cfg(pile_usb)]
-        if memoire {
-            config(s, group[1].0, 13, &[VOLATILE]);
+        if let Some(sur_cle) = ecran {
+            config(s, group[1].0, 13, &[if sur_cle { PERSISTANT } else { VOLATILE }]);
+            if sur_cle {
+                // Le relais attend la clé aussi longtemps que NovaFS.
+                config(s, group[0].0, 13, &[PERSISTANT]);
+                for (i, mot) in identite.chunks_exact(8).enumerate() {
+                    config(s, group[1].0, IDENTITE + i, &[u64::from_le_bytes(mot.try_into().unwrap())]);
+                }
+            }
             // Cette session s'affiche à l'écran : nsh y choisit son invite.
             config(s, client, crate::terminal::PC_SCREEN, &[1]);
         }

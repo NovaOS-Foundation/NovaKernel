@@ -11,7 +11,7 @@ use crate::{
     hardware::usb::{self, comptes as support},
     sched::sync::Mutex,
 };
-use alloc::string::String;
+use alloc::{string::String, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[path = "../../../../user/novaauth/service-comptes/fil.rs"]
@@ -77,10 +77,12 @@ struct Garde {
     usb: bool,
     /// Compte connecté, vide sinon.
     nom: String,
+    /// Le même, tel que le service l'atteste (`fil::IDENTITE`), pour le service de fichiers.
+    identite: Vec<u8>,
 }
 static GARDE: Mutex<Garde> = Mutex::new(Garde {
     saisie: Saisie::Repos, question: String::new(), secret: [0; fil::SECRET], n: 0, remis: 0, verrou: false, a_traiter: false,
-    usb: false, nom: String::new(),
+    usb: false, nom: String::new(), identite: Vec::new(),
 });
 
 impl Garde {
@@ -129,6 +131,7 @@ fn superviser() {
             g.a_traiter = g.verrou;
             if !g.verrou {
                 g.nom.clear();
+                g.identite.clear();
             }
         }
         effacer(&mut ECHANGE.lock().octets);
@@ -138,6 +141,31 @@ fn superviser() {
 
 pub(super) fn titulaire(pid: u64, cle: u64) -> bool {
     pid != 0 && cle != 0 && TITULAIRE.load(Ordering::Acquire) == pid && CLE.load(Ordering::Relaxed) == cle
+}
+
+/// Nom porté par une identité bien formée, vide sans identité.
+fn nom_atteste(b: &[u8]) -> Option<String> {
+    let Some((tete, personnes)) = b.split_at_checked(8) else { return b.is_empty().then(String::new) };
+    if tete[0] > 1 || tete[2..] != [0; 6] || personnes.len() != (1 + usize::from(tete[1])) * fil::PERSONNE {
+        return None;
+    }
+    let nom = &personnes[16..fil::PERSONNE];
+    let n = nom.iter().position(|&o| o == 0).unwrap_or(nom.len());
+    (n != 0).then_some(())?;
+    core::str::from_utf8(&nom[..n]).ok().map(String::from)
+}
+/// Identité attestée du compte connecté, vide sinon.
+pub(super) fn identite() -> Vec<u8> {
+    GARDE.lock().identite.clone()
+}
+/// Identifiant porté par une identité, zéro sans compte.
+pub(super) fn compte(identite: &[u8]) -> u128 {
+    identite.get(8..24).map_or(0, |b| u128::from_le_bytes(b.try_into().unwrap()))
+}
+/// Compte pour lequel la session en cours a été ouverte. Zéro : aucun.
+static OUVERTE_POUR: Mutex<u128> = Mutex::new(0);
+pub(super) fn debut_de_session(identite: &[u8]) {
+    *OUVERTE_POUR.lock() = compte(identite);
 }
 
 fn recevoir(pid: Pid, adresse: u64, b: &mut [u8]) -> Result<(), u64> {
@@ -196,16 +224,18 @@ pub(super) fn appel(pid: Pid, demande: u64, adresse: u64) -> Result<u64, u64> {
             hal::log(format_args!("COMPTES session deverrouillee"));
             Ok(0)
         }
-        fil::SESSION if detail <= 32 => {
-            let mut b = [0; 32];
-            recevoir(pid, adresse, &mut b[..detail])?;
-            let nom = core::str::from_utf8(&b[..detail]).map_err(|_| BAD_ARGUMENT)?;
+        fil::SESSION if detail == 0 || detail >= fil::IDENTITE && detail <= fil::PAGE => {
+            let mut b = Vec::new();
+            b.try_reserve_exact(detail).map_err(|_| REFUSED)?;
+            b.resize(detail, 0);
+            recevoir(pid, adresse, &mut b)?;
+            let nom = nom_atteste(&b).ok_or(BAD_ARGUMENT)?;
             let mut g = GARDE.lock();
             // Le nom à prouver ne change pas pendant que l'écran est masqué.
             if g.verrou && nom != g.nom {
                 return Err(REFUSED);
             }
-            g.nom = String::from(nom);
+            (g.nom, g.identite) = (nom, b);
             Ok(0)
         }
         fil::OUVERTURE => Ok(support::ouverture()),
@@ -313,6 +343,12 @@ fn saisir(pid: Pid, adresse: u64, n: usize) -> Result<u64, u64> {
 /// que l'appelant possède la session interactive.
 pub(super) fn demander(pid: Pid, adresse: u64, n: u64) -> Result<u64, u64> {
     let n = usize::try_from(n).ok().filter(|n| (1..=fil::ECHANGE).contains(n)).ok_or(BAD_ARGUMENT)?;
+    // Les fichiers d'un compte sont ouverts : une fois ce compte parti, seule une nouvelle
+    // session peut en connecter un autre.
+    let pour = *OUVERTE_POUR.lock();
+    if pour != 0 && compte(&GARDE.lock().identite) != pour {
+        return Err(REVOKED);
+    }
     let mut b = [0; fil::ECHANGE];
     recevoir(pid, adresse, &mut b[..n])?;
     let service = TITULAIRE.load(Ordering::Acquire);
@@ -356,6 +392,13 @@ pub(super) fn demander(pid: Pid, adresse: u64, n: u64) -> Result<u64, u64> {
 }
 /// La session est finie : le compte ne sert pas à la suivante.
 pub(super) fn fin_de_session() {
+    let mut g = GARDE.lock();
+    // Un écran masqué garde le nom à prouver.
+    if !g.verrou {
+        g.nom.clear();
+        g.identite.clear();
+    }
+    drop(g);
     FIN.store(true, Ordering::Release);
 }
 

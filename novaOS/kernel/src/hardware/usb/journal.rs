@@ -73,6 +73,15 @@ pub(crate) fn noter_disque(d: Option<[u8; 16]>) {
     }
 }
 
+/// Identité GPT retenue, zéro si elle est inconnue.
+pub(crate) fn disque() -> [u8; 16] {
+    let mut d = [0; 16];
+    for (b, m) in d.chunks_exact_mut(8).zip(&DISQUE) {
+        b.copy_from_slice(&m.load(Ordering::Relaxed).to_le_bytes());
+    }
+    d
+}
+
 /// Mot de rang `k` de l'en-tête puis du texte (`fil::J_*`).
 pub(super) fn lire(k: usize) -> Option<u64> {
     let mot = |b: &[u8]| {

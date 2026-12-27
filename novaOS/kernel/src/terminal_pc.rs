@@ -249,7 +249,19 @@ fn a_repondu() -> bool {
     avec(|g| g.dialogue == 3).unwrap_or(false)
 }
 
-/// Message du noyau entre deux sessions, sur une page propre à l'invite.
+/// Rien de ce qu'un compte a affiché ne reste après lui, page du plein écran comprise.
+pub(crate) fn effacer() {
+    avec(|g| {
+        g.cases.fill(VIDE);
+        for page in ["\x1b[?1049h", "\x1b[?1049l", "\x1b[0m", "\x1b[2J\x1b[H"] {
+            g.controle(page);
+        }
+        g.change = true;
+    });
+}
+
+/// Message du noyau entre deux sessions, sur une page propre à l'invite. Vide : rien ne
+/// s'affiche, mais la session suivante repart de zéro.
 pub(crate) fn annoncer(texte: &str) {
     avec(|g| {
         g.controle("\x1b[?1049l");
@@ -257,8 +269,10 @@ pub(crate) fn annoncer(texte: &str) {
         if g.x != 0 {
             g.texte("\r\n");
         }
-        g.texte(texte);
-        g.texte("\r\n");
+        if !texte.is_empty() {
+            g.texte(texte);
+            g.texte("\r\n");
+        }
         g.dialogue = 0;
         g.change = true;
     });
