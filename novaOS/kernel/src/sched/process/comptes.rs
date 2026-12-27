@@ -67,6 +67,8 @@ struct Garde {
     question: String,
     secret: [u8; fil::SECRET],
     n: usize,
+    /// Remise du secret, en tics.
+    remis: u64,
     /// Écran masqué. Seul le service le lève.
     verrou: bool,
     /// Le service n'a pas encore pris en charge ce verrou.
@@ -77,7 +79,7 @@ struct Garde {
     nom: String,
 }
 static GARDE: Mutex<Garde> = Mutex::new(Garde {
-    saisie: Saisie::Repos, question: String::new(), secret: [0; fil::SECRET], n: 0, verrou: false, a_traiter: false,
+    saisie: Saisie::Repos, question: String::new(), secret: [0; fil::SECRET], n: 0, remis: 0, verrou: false, a_traiter: false,
     usb: false, nom: String::new(),
 });
 
@@ -289,7 +291,7 @@ fn saisir(pid: Pid, adresse: u64, n: usize) -> Result<u64, u64> {
             let n = g.n;
             b = g.secret;
             g.effacer();
-            g.saisie = Saisie::Examen;
+            (g.saisie, g.remis) = (Saisie::Examen, ticks());
             drop(g);
             let r = livrer(pid, adresse, &b);
             effacer(&mut b);
@@ -386,6 +388,8 @@ fn reposer() {
     let mut g = GARDE.lock();
     if g.saisie == Saisie::Examen {
         g.saisie = Saisie::Repos;
+        // Calcul et écriture sur la clé compris.
+        hal::log(format_args!("COMPTES verification ms={}", (ticks() - g.remis) * 1000 / u64::from(HZ)));
     }
 }
 
@@ -421,7 +425,7 @@ pub(crate) fn frappe(c: char) -> bool {
     g.verrou || g.saisie != Saisie::Repos
 }
 
-/// Ligne du noyau : question et points, sans le secret. Vide sans saisie.
+/// Texte du noyau sur la ligne du curseur : question et points, sans le secret. Vide sans saisie.
 pub(crate) fn ligne() -> String {
     let g = GARDE.lock();
     match g.saisie {

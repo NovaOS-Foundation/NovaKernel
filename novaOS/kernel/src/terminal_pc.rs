@@ -272,6 +272,10 @@ const ENTETE: usize = 2;
 /// Durée d'un avis USB sans question par-dessus un programme en plein écran.
 const AVIS: u64 = 5 * crate::sched::HZ as u64;
 
+/// À la place de l'avis USB pendant une saisie. Un programme de l'invite n'écrit jamais
+/// dans l'en-tête : une question sans ce témoin ne vient pas de NovaOS.
+const TEMOIN: &str = "Saisie protégée par NovaOS : aucun programme ne voit ton mot de passe.";
+
 /// Le curseur n'est pas dessiné : il le sera au prochain passage.
 const NULLE_PART: (usize, usize) = (usize::MAX, usize::MAX);
 
@@ -290,7 +294,7 @@ struct Affichage {
     message: Option<usb::Message>,
     /// Session verrouillée : rien de la session n'est dessiné.
     masque: bool,
-    /// Question du service des comptes, à la place de l'avis USB.
+    /// Question du service des comptes, par-dessus la ligne du curseur.
     question: String,
     #[cfg(feature = "etapes-ecran")]
     reussi: bool,
@@ -353,8 +357,8 @@ impl Affichage {
             self.entete(ENTETE - 1, usb::phrase(m).as_str(), self.avis);
         }
     }
-    /// Verrou de session et saisie d'un secret. Seul le noyau écrit ces lignes, qu'aucun
-    /// programme ne peut imiter : la grille de la session n'y va pas.
+    /// Verrou de session et saisie d'un secret. La question n'entre pas dans la grille :
+    /// la session ne peut ni la lire, ni la couvrir.
     fn comptes(&mut self) {
         let masque = comptes::verrouillee();
         if masque != self.masque {
@@ -373,12 +377,28 @@ impl Affichage {
         if question == self.question {
             return;
         }
-        let n = if masque { 4 } else if self.plein { 0 } else { ENTETE - 1 };
-        self.entete(n, &question, self.encre);
+        if masque {
+            self.entete(4, &question, self.encre);
+        } else {
+            self.decouvrir();
+            if question.is_empty() {
+                // Le dernier avis USB reprend sa ligne.
+                self.message = None;
+            } else if self.question.is_empty() && !self.plein {
+                self.entete(ENTETE - 1, TEMOIN, self.avis);
+            }
+            avec(|g| g.change = true);
+        }
         self.question = question;
-        if self.question.is_empty() && !masque {
-            // Le dernier avis USB reprend sa ligne, ou le programme la sienne.
-            self.message = None;
+    }
+    /// Rend au programme la ligne prise par un avis USB.
+    fn decouvrir(&mut self) {
+        if self.couvert.take().is_some() {
+            // La ligne effacée est redessinée par la suite du rafraîchissement.
+            self.entete(0, "", self.avis);
+            self.vu[..self.colonnes].fill(VIDE);
+            self.curseur = NULLE_PART;
+            avec(|g| g.change = true);
         }
     }
     /// L'en-tête est caché pendant un programme en plein écran : un nouvel avis prend sa
@@ -398,12 +418,7 @@ impl Affichage {
             });
         }
         if self.couvert.is_some_and(|fin| crate::sched::ticks() >= fin) {
-            self.couvert = None;
-            // La ligne effacée est redessinée par la suite du rafraîchissement.
-            self.entete(0, "", self.avis);
-            self.vu[..self.colonnes].fill(VIDE);
-            self.curseur = NULLE_PART;
-            avec(|g| g.change = true);
+            self.decouvrir();
         }
     }
     fn entete(&mut self, n: usize, texte: &str, encre: u32) {
@@ -448,11 +463,18 @@ impl Affichage {
                 avec(|g| g.dialogue = 0);
             }
         }
-        let Some(Some((curseur, plein, lignes))) = avec(|g| core::mem::take(&mut g.change).then_some(((g.x, g.y), g.plein, g.lignes))) else {
+        let Some(Some((mut curseur, plein, lignes))) = avec(|g| core::mem::take(&mut g.change).then_some(((g.x, g.y), g.plein, g.lignes))) else {
             return self.avis_usb();
         };
         if plein != self.plein {
             self.page(plein);
+            // Une saisie en cours est redessinée en entier au prochain passage.
+            self.question.clear();
+        }
+        // Une commande a pu laisser du texte sur la ligne : la question la prend en entier.
+        let saisie = (!self.question.is_empty()).then_some(curseur.1);
+        if saisie.is_some() {
+            curseur.0 = self.question.chars().count().min(self.colonnes - 1);
         }
         self.avis_usb();
         let ancien = core::mem::replace(&mut self.curseur, curseur);
@@ -468,6 +490,12 @@ impl Affichage {
             });
             if lue != Some(true) {
                 return;
+            }
+            if saisie == Some(y) {
+                self.ligne.fill(VIDE);
+                for (case, ch) in self.ligne.iter_mut().zip(self.question.chars()) {
+                    case.ch = ch;
+                }
             }
             for x in 0..self.colonnes {
                 let c = self.ligne[x];

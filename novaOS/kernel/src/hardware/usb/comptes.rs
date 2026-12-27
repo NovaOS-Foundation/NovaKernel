@@ -135,7 +135,8 @@ pub(crate) fn publier(emplacement: usize) -> bool {
         c.ecriture = Ecriture::Demandee(emplacement);
     }
     let demande = ADMISSION.lock().ecrire_comptes(emplacement);
-    let fin = sched::ticks() + ECRITURE_S * u64::from(sched::HZ);
+    let debut = sched::ticks();
+    let fin = debut + ECRITURE_S * u64::from(sched::HZ);
     let mut reussi = false;
     while demande {
         if let Ecriture::Finie(r) = COMPTES.lock().ecriture {
@@ -154,6 +155,6 @@ pub(crate) fn publier(emplacement: usize) -> bool {
     c.sortie.clear();
     // Dans le doute, seule une nouvelle ouverture dira ce que la clé contient.
     c.presente &= reussi;
-    noter(format_args!("COMPTES ecriture emplacement={emplacement} reussie={reussi}"));
+    noter(format_args!("COMPTES ecriture emplacement={emplacement} reussie={reussi} ms={}", (sched::ticks() - debut) * 1000 / u64::from(sched::HZ)));
     reussi
 }
