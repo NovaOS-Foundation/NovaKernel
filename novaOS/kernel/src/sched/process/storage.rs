@@ -415,7 +415,12 @@ pub(crate) fn volume_detail(mode: u64, session: Option<(u64, [u8; 16])>, _profil
         ipc::tmp_probe::run(scenario, &app);
     }
     let ids = [relay.0, service.0, driver.0];
+    #[cfg(pile_usb)]
+    taches::session_ouverte(app.0, service.0);
     let a = wait(app);
+    // Une tâche ne survit pas à la session qui lui prête ses fichiers.
+    #[cfg(pile_usb)]
+    taches::session_finie();
     if let Some(manager) = manager {
         ipc::service::finish_session(manager);
     }

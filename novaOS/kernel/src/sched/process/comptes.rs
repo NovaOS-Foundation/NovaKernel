@@ -15,7 +15,7 @@ use alloc::{string::String, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[path = "../../../../user/novaauth/service-comptes/fil.rs"]
-mod fil;
+pub(super) mod fil;
 
 /// Écriture que le compilateur ne peut pas retirer.
 fn effacer(octets: &mut [u8]) {
@@ -50,6 +50,8 @@ struct Echange {
 static ECHANGE: Mutex<Echange> = Mutex::new(Echange { tour: Tour::Libre, n: 0, octets: [0; fil::ECHANGE] });
 /// La session nsh est finie, à dire au service avant toute autre demande.
 static FIN: AtomicBool = AtomicBool::new(false);
+/// Dernière ouverture de la clé annoncée au service.
+static CLE_VUE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Saisie {
@@ -117,6 +119,8 @@ fn superviser() {
         for (mot, v) in config.chunks_exact_mut(8).zip([fil::MAGIE, cle]) {
             mot.copy_from_slice(&v.to_le_bytes());
         }
+        // Le nouveau doit relire la clé si elle est déjà ouverte.
+        CLE_VUE.store(0, Ordering::Release);
         // La garde empêche le service de tourner avant que la clé soit la sienne.
         let enfant = {
             let _garde = Guard::new();
@@ -155,7 +159,7 @@ pub(super) fn titulaire(pid: u64, cle: u64) -> bool {
 }
 
 /// Nom porté par une identité bien formée, vide sans identité.
-fn nom_atteste(b: &[u8]) -> Option<String> {
+pub(super) fn nom_atteste(b: &[u8]) -> Option<String> {
     let Some((tete, personnes)) = b.split_at_checked(8) else { return b.is_empty().then(String::new) };
     if tete[0] > 1 || tete[2..] != [0; 6] || personnes.len() != (1 + usize::from(tete[1])) * fil::PERSONNE {
         return None;
@@ -268,10 +272,18 @@ pub(super) fn ouvrir_fichiers(identite: &[u8]) -> Option<[u64; 6]> {
     let mut mots = [0; 6];
     mots.iter_mut().zip(g.cles[16..].chunks_exact(8)).for_each(|(m, o)| *m = u64::from_le_bytes(o.try_into().unwrap()));
     drop(g);
-    mots[5] = crate::alea::u64() | 1;
-    COFFRE.lock().tout_vider();
-    FICHIERS_CLE.store(mots[5], Ordering::Relaxed);
+    mots[5] = ouvrir_portail();
     Some(mots)
+}
+/// Mêmes mots pour une session ouverte pour les seules tâches : aucune clé.
+pub(super) fn ouvrir_veille() -> [u64; 6] {
+    [0, 0, 0, 0, fil::VEILLE, ouvrir_portail()]
+}
+fn ouvrir_portail() -> u64 {
+    let cle = crate::alea::u64() | 1;
+    COFFRE.lock().tout_vider();
+    FICHIERS_CLE.store(cle, Ordering::Relaxed);
+    cle
 }
 pub(super) const C_FICHIERS: usize = fil::C_FICHIERS;
 pub(super) fn servir_fichiers(pid: u64) {
@@ -327,18 +339,24 @@ pub(super) fn appel_fichiers(pid: Pid, demande: u64, adresse: u64) -> Result<u64
             COFFRE.lock().perimer();
             Ok(VERROUS.load(Ordering::Acquire))
         }
+        (fil::F_TACHE, 0) => taches::donner(pid, adresse),
+        (fil::F_JOURNAL, 0) => taches::donner_journal(pid, adresse),
+        (fil::F_ECRIT, 0) if adresse == 0 => {
+            taches::journal_ecrit();
+            Ok(0)
+        }
         _ => Err(BAD_ARGUMENT),
     }
 }
 
-fn recevoir(pid: Pid, adresse: u64, b: &mut [u8]) -> Result<(), u64> {
+pub(super) fn recevoir(pid: Pid, adresse: u64, b: &mut [u8]) -> Result<(), u64> {
     let lu = with(|s| {
         let espace = s.processes.get(pid).space.as_ref().unwrap();
         heap::with_pages(|m| Ok(espace.copy_from_user(m, adresse, b))).unwrap()
     });
     if lu { Ok(()) } else { Err(BAD_ADDRESS) }
 }
-fn livrer(pid: Pid, adresse: u64, b: &[u8]) -> Result<(), u64> {
+pub(super) fn livrer(pid: Pid, adresse: u64, b: &[u8]) -> Result<(), u64> {
     let ecrit = with(|s| {
         let espace = s.processes.get(pid).space.as_ref().unwrap();
         heap::with_pages(|m| Ok(espace.copy_to_user(m, adresse, b))).unwrap()
@@ -470,6 +488,7 @@ pub(super) fn appel(pid: Pid, demande: u64, adresse: u64) -> Result<u64, u64> {
         }
         fil::PUBLIER => if support::publier(detail) { Ok(0) } else { Err(REFUSED) },
         fil::HEURE => Ok(maintenant()),
+        fil::PLANIFIER => taches::planifier(pid, detail, adresse),
         _ => Err(BAD_ARGUMENT),
     }
 }
@@ -508,6 +527,12 @@ fn attendre(pid: Pid, adresse: u64) -> Result<u64, u64> {
         if let Some((octets, n)) = demande {
             livrer(pid, adresse, &octets[..n])?;
             return rendre(fil::DE_SESSION, n);
+        }
+        // Les tâches planifiées n'attendent personne : la clé ouverte, le service donne leurs
+        // tables sans qu'on lui demande rien.
+        let ouverture = support::ouverture();
+        if ouverture != 0 && CLE_VUE.swap(ouverture, Ordering::AcqRel) != ouverture {
+            return rendre(fil::DE_CLE, 0);
         }
         sleep(1)
     }

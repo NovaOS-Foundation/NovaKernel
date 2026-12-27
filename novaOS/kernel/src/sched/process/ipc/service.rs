@@ -60,7 +60,7 @@ fn image(elf: &'static [u8], stable: u64) -> Res<Child> {
     publish_image(space, None, INSTALLATION + stable, None).map_err(launch_error)
 }
 
-fn config(s: &Core, pid: Pid, offset: usize, words: &[u64]) {
+pub(in crate::sched::process) fn config(s: &Core, pid: Pid, offset: usize, words: &[u64]) {
     let space = s.processes.get(pid).space.as_ref().unwrap();
     heap::with_pages(|m| {
         for (i, v) in words.iter().enumerate() {
@@ -104,7 +104,7 @@ pub(in crate::sched::process) fn launch_session(
     #[cfg(pile_usb)]
     let ecran = crate::hardware::block::hors_carte().filter(|_| profile == 41);
     #[cfg(pile_usb)]
-    let identite = super::super::session_pc::identite();
+    let (identite, veille) = super::super::session_pc::identite();
     #[cfg(pile_usb)]
     if ecran == Some(true) && identite.is_empty() {
         // Jamais de fichiers d'utilisateurs sans savoir pour qui.
@@ -113,7 +113,8 @@ pub(in crate::sched::process) fn launch_session(
     #[cfg(pile_usb)]
     let mut cles = if ecran == Some(true) {
         // Sans ses clés, un compte n'a pas de fichiers : rien ne s'ouvre en clair à la place.
-        Some(super::super::comptes::ouvrir_fichiers(&identite).ok_or(DENIED)?)
+        // Une session ouverte pour les seules tâches n'en a aucune.
+        Some(if veille { super::super::comptes::ouvrir_veille() } else { super::super::comptes::ouvrir_fichiers(&identite).ok_or(DENIED)? })
     } else {
         None
     };
@@ -153,7 +154,11 @@ pub(in crate::sched::process) fn launch_session(
                 }
             }
             // Cette session s'affiche à l'écran : nsh y choisit son invite.
-            config(s, client, crate::terminal::PC_SCREEN, &[1]);
+            config(s, client, crate::terminal::PC_SCREEN, &[if veille { crate::terminal::ON_WATCH } else { crate::terminal::ON_SCREEN }]);
+            if veille {
+                // Personne ne se sert de ce nsh : ni écran, ni clavier, ni programme.
+                s.processes.get_mut(client).terminal = 0;
+            }
         }
         let admin = (lab || matches!(profile, 77..=89)).then_some(client);
         let (rx, admin_tx) = channel(s, owner, admin, RECEIVE)?;
@@ -234,6 +239,24 @@ pub(in crate::sched::process) fn launch_session(
     drop(guard);
     measure("services_admis");
     Ok((group, manager))
+}
+
+/// Canal d'une tâche planifiée avec le service de fichiers. Ses racines lui appartiennent :
+/// elles disparaissent avec elle, et le service l'apprend aussitôt.
+#[cfg(pile_usb)]
+pub(in crate::sched::process) fn ouvrir_tache(s: &mut Core, tache: Pid, fs: Pid) -> Res<[u64; 2]> {
+    let vivant = s.processes.slots[fs.slot].as_ref().is_some_and(|p| p.pid == fs && p.outcome.is_none() && p.space.is_some());
+    if !vivant {
+        return Err(CLOSED);
+    }
+    let (demandes, rx) = channel(s, tache, Some(fs), SEND)?;
+    // Comme la session : elle confie ses demandes aux programmes qu'elle lance.
+    let node = s.ipc.lookup(tache, demandes, SEND)?;
+    s.ipc.nodes.get_mut(node.id.slot()).rights = SEND | GRANT;
+    let (reponses, tx) = channel(s, tache, Some(fs), RECEIVE)?;
+    s.ipc.locals.get_mut(tache.slot).bootstrap = demandes;
+    config(s, tache, 0, &[reponses, 41]);
+    Ok([rx, tx])
 }
 
 fn owner(s: &Core) -> Pid {

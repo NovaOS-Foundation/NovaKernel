@@ -356,6 +356,10 @@ fn device(key: u64, addr: u64, size: u64) -> Result<u64, u64> {
         return comptes::appel(pid, addr, size);
     }
     #[cfg(pile_usb)]
+    if taches::titulaire(pid.number, key) {
+        return taches::appel(pid, addr, size);
+    }
+    #[cfg(pile_usb)]
     if comptes::fichiers(pid.number, key) {
         return comptes::appel_fichiers(pid, addr, size);
     }
@@ -435,6 +439,13 @@ fn present(action: u64, argument: u64) -> Result<u64, u64> {
         decimal(&mut seq[2..5], row);
         decimal(&mut seq[6..9], col);
         serial::output(core::str::from_utf8(&seq).unwrap()).map_err(|_| REFUSED)?;
+        return Ok(0);
+    }
+    if action == ERASE_LINES && argument <= u64::from(MAX_AXIS) {
+        for sequence in ["\r", "\x1b[K"].into_iter().chain((0..argument).flat_map(|_| ["\x1b[A", "\x1b[K"])) {
+            serial::output(sequence).map_err(|_| REFUSED)?;
+        }
+        LINE_OPEN.store(false, Ordering::Relaxed);
         return Ok(0);
     }
     if argument != 0 {
@@ -536,6 +547,16 @@ fn style(port: u64) -> Result<Option<[u8; 10]>, u64> {
 
 fn console_io(port: u64, address: u64, len: u64) -> Result<u64, u64> {
     use crate::terminal::*;
+    #[cfg(pile_usb)]
+    {
+        let pid = with(|s| caller(s));
+        if with(|s| s.processes.get(pid).tache) {
+            return taches::console(pid, port, address, len);
+        }
+        if port == u64::from(TASK) {
+            return taches::demander(pid, address, len);
+        }
+    }
     let (style, port) = match style(port)? {
         Some(sequence) => {
             // Un enfant n'a pas ces droits : il ne peut pas imiter l'invite de la session.
@@ -597,13 +618,19 @@ fn console_io(port: u64, address: u64, len: u64) -> Result<u64, u64> {
         return Err(DENIED);
     }
     if right == INPUT {
-        if address != 0 || len != 0 {
+        if address > INPUT_IDLE || len != 0 {
             return Err(BAD_ARGUMENT);
         }
         loop {
             with(|s| threads::status(s))?;
             if let Some(b) = crate::terminal_session::input() {
+                #[cfg(pile_usb)]
+                taches::frappe();
                 return Ok(b.into());
+            }
+            #[cfg(pile_usb)]
+            if address == INPUT_IDLE && with(|s| s.processes.get(pid).terminal & EDIT != 0) {
+                taches::interrompre()?;
             }
             sleep(1)
         }

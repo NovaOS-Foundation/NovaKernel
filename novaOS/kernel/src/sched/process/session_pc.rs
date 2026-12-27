@@ -14,9 +14,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 const PERTES: usize = 4;
 static VOLUME: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Identité servie par la session en cours, pour [`ipc::service`].
-static IDENTITE: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+/// Vrai avec elle si la session n'est ouverte que pour des tâches planifiées.
+static IDENTITE: Mutex<(Vec<u8>, bool)> = Mutex::new((Vec::new(), false));
 
-pub(super) fn identite() -> Vec<u8> {
+pub(super) fn identite() -> (Vec<u8>, bool) {
     IDENTITE.lock().clone()
 }
 
@@ -47,8 +48,21 @@ fn session(sur_cle: bool) -> bool {
     }
 }
 
+/// Personne n'est connecté et des tâches planifiées sont dues : la clé s'ouvre pour elles
+/// seules, sans rien changer à l'écran.
+fn veiller() -> bool {
+    let Some(qui) = taches::identite_de_veille() else { return true };
+    *IDENTITE.lock() = (qui, true);
+    let ok = session(true);
+    *IDENTITE.lock() = (Vec::new(), false);
+    comptes::fermer_fichiers();
+    hal::log(format_args!("SESSION taches ok={ok}"));
+    ok
+}
+
 fn superviser() {
     let mut pertes = 0;
+    let mut echecs = 0;
     // Ouverture de la clé dont les fichiers n'ont pas pu être montés.
     let mut illisible = 0;
     let mut pret = disque_neuf();
@@ -56,6 +70,19 @@ fn superviser() {
         let qui = comptes::identite();
         let compte = comptes::compte(&qui);
         let ouverture = fichiers::ouverte().map_or(0, |(o, _)| o);
+        if compte == 0 && ouverture != 0 && ouverture != illisible && !terminal_pc::attendue() && taches::a_faire() {
+            if veiller() {
+                echecs = 0;
+            } else {
+                echecs += 1;
+                if echecs == 2 {
+                    echecs = 0;
+                    illisible = ouverture;
+                    taches::abandonner();
+                }
+            }
+            continue;
+        }
         let sur_cle = compte != 0 && ouverture != 0 && ouverture != illisible;
         if compte != 0 {
             terminal_pc::annoncer(if sur_cle {
@@ -67,9 +94,9 @@ fn superviser() {
             });
         }
         comptes::debut_de_session(&qui);
-        *IDENTITE.lock() = if sur_cle { qui } else { Vec::new() };
+        *IDENTITE.lock() = (if sur_cle { qui } else { Vec::new() }, false);
         let ok = session(sur_cle);
-        IDENTITE.lock().clear();
+        IDENTITE.lock().0.clear();
         comptes::fermer_fichiers();
         if compte != 0 {
             terminal_pc::effacer();
@@ -78,6 +105,11 @@ fn superviser() {
         let servie = terminal_pc::a_servi();
         let suivant = comptes::compte(&comptes::identite());
         hal::log(format_args!("SESSION fin ok={ok} servie={servie} cle={sur_cle} change={}", suivant != compte));
+        if taches::retrait() && ok && suivant == 0 {
+            // L'invite s'est effacée d'elle-même : rien à dire.
+            pertes = 0;
+            continue;
+        }
         if suivant != 0 && suivant != compte {
             // Quelqu'un vient de se connecter : la session suivante est la sienne.
             pertes = 0;

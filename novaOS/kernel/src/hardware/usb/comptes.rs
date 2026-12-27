@@ -11,7 +11,7 @@ use crate::sched::{self, sync::Mutex};
 use alloc::vec::Vec;
 
 /// Octets d'un emplacement (`novaos_comptes::EMPLACEMENT`). La partition en a deux.
-pub(crate) const EMPLACEMENT: usize = 128 * 1024;
+pub(crate) const EMPLACEMENT: usize = 256 * 1024;
 /// Une clé lente peut mettre plusieurs secondes à écrire, une clé muette est retirée.
 const ECRITURE_S: u64 = 60;
 

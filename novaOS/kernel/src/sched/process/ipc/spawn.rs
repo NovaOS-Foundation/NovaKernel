@@ -236,7 +236,12 @@ pub(in crate::sched::process) fn spawn_program(number: u64, addr: u64, len: u64)
         }
         s.processes.get_mut(pid).terminal = ports as u8 | (authority & tty::QUALIFY);
         #[cfg(pile_usb)]
-        super::super::comptes::lance(number, pid.number, input != 0);
+        if s.processes.get(parent).tache {
+            // Le terminal d'une tâche est aussi celui des programmes qu'elle lance.
+            s.processes.get_mut(pid).tache = true;
+        } else {
+            super::super::comptes::lance(number, pid.number, input != 0);
+        }
         let right = WaitRight { target: pid };
         if stream == Some(true) {
             s.processes.get_mut(parent).pipe_reader_wait = Some(right);

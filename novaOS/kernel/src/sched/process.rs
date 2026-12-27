@@ -24,6 +24,8 @@ pub(crate) mod pilote_usb;
 pub(crate) mod session_pc;
 #[cfg(pile_usb)]
 pub(crate) mod comptes;
+#[cfg(pile_usb)]
+pub(crate) mod taches;
 #[cfg(all(target_arch = "x86_64", feature = "nvme-lab"))]
 pub(crate) mod nvme;
 pub(super) mod threads;
@@ -88,6 +90,9 @@ struct Process {
     exec: Vec<ipc::exec::Ticket>,
     debug_messages: u8,
     terminal: u8,
+    /// Tâche planifiée d'un PC, ou programme lancé par elle.
+    #[cfg(pile_usb)]
+    tache: bool,
     exit_counter: u64,
     // None pendant la vie du processus. Le statut reste disponible après collecte.
     outcome: Option<Outcome>,
@@ -371,6 +376,8 @@ fn publish_image_numerote(
             exec: Vec::new(),
             debug_messages: 0,
             terminal: 0,
+            #[cfg(pile_usb)]
+            tache: false,
             exit_counter: 0,
             outcome: None,
             preemptions: 0,

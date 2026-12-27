@@ -161,6 +161,7 @@ impl Grille {
                 let debut = self.y * self.colonnes;
                 self.cases[debut + self.x..debut + self.colonnes].fill(VIDE);
             }
+            "\x1b[A" => self.aller(self.x, self.y.saturating_sub(1)),
             "\x1b[?1049h" => {
                 if !self.plein {
                     self.position = (self.x, self.y);
@@ -245,6 +246,10 @@ pub(crate) fn output(texte: &str) -> fmt::Result {
     .unwrap_or_else(|| crate::arch::serial::output(texte))
 }
 
+/// Des frappes attendent une session.
+pub(crate) fn attendue() -> bool {
+    avec(|g| g.nombre != 0).unwrap_or(false)
+}
 /// Une ligne a été tapée puis lue par la session en cours.
 pub(crate) fn a_servi() -> bool {
     avec(|g| g.dialogue >= 2).unwrap_or(false)
@@ -556,6 +561,7 @@ fn transmettre(ch: char) {
 pub(crate) fn servir(ecran: Screen, mut suivante: impl FnMut() -> Option<char>) -> Result<(), &'static str> {
     let mut affichage = Affichage::ouvrir(ecran)?;
     comptes::lancer()?;
+    crate::sched::process::taches::lancer()?;
     crate::sched::process::session_pc::lancer()?;
     loop {
         // Toutes les frappes arrivées, puis un seul dessin.
