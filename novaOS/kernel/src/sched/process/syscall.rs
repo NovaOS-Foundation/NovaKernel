@@ -509,23 +509,27 @@ fn decimal(digits: &mut [u8], mut value: u64) {
 }
 
 /// Séquence d'un port STYLE. Toute autre combinaison de ses bits est refusée.
-fn style(port: u64) -> Result<Option<[u8; 7]>, u64> {
-    use crate::terminal::{STYLE, STYLE_BOLD, STYLE_COLOR};
+fn style(port: u64) -> Result<Option<[u8; 10]>, u64> {
+    use crate::terminal::{STYLE, STYLE_BOLD, STYLE_COLOR, STYLE_UNDERLINE};
     if port & !0xff != STYLE {
         return Ok(None);
     }
     let bits = port & 0xff;
     let color = bits & 7;
-    if bits == 0 || bits & !(STYLE_BOLD | STYLE_COLOR | 7) != 0 || bits & STYLE_COLOR == 0 && color != 0 {
+    if bits == 0 || bits & !(STYLE_BOLD | STYLE_UNDERLINE | STYLE_COLOR | 7) != 0 || bits & STYLE_COLOR == 0 && color != 0 {
         return Err(BAD_ARGUMENT);
     }
-    // Longueur fixe : graisse, puis couleur ou 39, la couleur ordinaire.
-    let mut sequence = *b"\x1b[0;39m";
+    // Longueur fixe : graisse, soulignement (04) ou non (24), puis couleur ou 39, la couleur
+    // ordinaire.
+    let mut sequence = *b"\x1b[0;24;39m";
     if bits & STYLE_BOLD != 0 {
         sequence[2] = b'1';
     }
+    if bits & STYLE_UNDERLINE != 0 {
+        sequence[4] = b'0';
+    }
     if bits & STYLE_COLOR != 0 {
-        sequence[5] = b'0' + color as u8;
+        sequence[8] = b'0' + color as u8;
     }
     Ok(Some(sequence))
 }

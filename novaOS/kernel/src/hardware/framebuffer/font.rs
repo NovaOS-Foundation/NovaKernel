@@ -47,6 +47,23 @@ impl Police {
         self.facteur
     }
     pub fn tracer(self, s: &mut Screen, x: usize, y: usize, ch: char, encre: u32) {
+        self.trace(s, x, y, ch, encre, false);
+    }
+    /// Chaque trait gagne un point à droite, sauf là où il fermerait un jour de la lettre. La
+    /// colonne libre après la lettre reçoit le dernier.
+    #[cfg_attr(not(pile_usb), allow(dead_code))]
+    pub fn tracer_gras(self, s: &mut Screen, x: usize, y: usize, ch: char, encre: u32) {
+        self.trace(s, x, y, ch, encre, true);
+    }
+    fn trace(self, s: &mut Screen, x: usize, y: usize, ch: char, encre: u32, gras: bool) {
+        if matches!(ch, '–' | '—') {
+            // Tiret long : un trait à mi-hauteur, sans dessin dans la police.
+            let z = self.facteur;
+            if s.width.saturating_sub(x) >= self.colonne() && s.height.saturating_sub(y) >= self.ligne() {
+                s.fill(x, y + self.largeur * z, self.largeur * z, z, encre);
+            }
+            return;
+        }
         let rang = match ch {
             ' '..='~' => ch as usize - 32,
             '\u{a0}'..='ÿ' => 95 + ch as usize - 160,
@@ -74,8 +91,15 @@ impl Police {
         }
         for j in 0..hauteur {
             let debut = (rang * hauteur + j) * pas;
-            for i in 0..self.largeur {
-                if donnees[debut + i / 8] & (0x80 >> (i % 8)) != 0 {
+            // La lettre à partir du bit de poids fort, dans l'ordre de l'écran.
+            let mut points = donnees[debut..debut + pas].iter().zip([24, 16]).fold(0, |p, (&o, n)| p | u32::from(o) << n);
+            points &= !(u32::MAX >> self.largeur);
+            if gras {
+                let ajout = points >> 1 & !points;
+                points |= ajout & !(points << 1);
+            }
+            for i in 0..self.largeur + usize::from(gras) {
+                if points & (1 << 31 >> i) != 0 {
                     s.fill(x + i * z, y + j * z, z, z, encre);
                 }
             }

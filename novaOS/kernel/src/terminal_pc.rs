@@ -45,8 +45,9 @@ enum Encre {
 struct Forme {
     encre: Encre,
     gras: bool,
+    souligne: bool,
 }
-const ORDINAIRE: Forme = Forme { encre: Encre::Texte, gras: false };
+const ORDINAIRE: Forme = Forme { encre: Encre::Texte, gras: false, souligne: false };
 #[derive(Clone, Copy, PartialEq)]
 struct Case {
     ch: char,
@@ -54,13 +55,16 @@ struct Case {
 }
 const VIDE: Case = Case { ch: ' ', forme: ORDINAIRE };
 
-/// Forme composée par `syscall.rs` : graisse 0 ou 1, puis couleur de 30 à 37, ou 39.
+/// Forme composée par `syscall.rs` : graisse 0 ou 1, soulignement 04 ou 24, puis
+/// couleur de 30 à 37, ou 39.
 fn forme(sequence: &str) -> Option<Forme> {
-    let &[0x1b, b'[', gras @ (b'0' | b'1'), b';', b'3', couleur @ (b'0'..=b'7' | b'9'), b'm'] = sequence.as_bytes() else {
+    let &[0x1b, b'[', gras @ (b'0' | b'1'), b';', trait_bas @ (b'0' | b'2'), b'4', b';', b'3', couleur @ (b'0'..=b'7' | b'9'), b'm'] =
+        sequence.as_bytes()
+    else {
         return None;
     };
     let encre = if couleur == b'9' { Encre::Texte } else { Encre::Couleur(couleur - b'0') };
-    Some(Forme { encre, gras: gras == b'1' })
+    Some(Forme { encre, gras: gras == b'1', souligne: trait_bas == b'0' })
 }
 
 struct Grille {
@@ -147,7 +151,7 @@ impl Grille {
     /// Séquences composées par `syscall.rs`, et elles seules.
     fn controle(&mut self, s: &str) -> bool {
         match s {
-            "\x1b[34m" => self.forme = Forme { encre: Encre::Dossier, gras: false },
+            "\x1b[34m" => self.forme = Forme { encre: Encre::Dossier, ..ORDINAIRE },
             "\x1b[0m" => self.forme = ORDINAIRE,
             "\x1b[2J\x1b[H" => {
                 self.cases.fill(VIDE);
@@ -448,16 +452,22 @@ impl Affichage {
         let (l, h) = (self.police.colonne(), self.police.ligne());
         let (px, py) = ((x + 1) * l, (y + if self.plein { 0 } else { ENTETE + 1 }) * h);
         self.ecran.fill(px, py, l, h, self.papier);
+        let encre = match c.forme.encre {
+            Encre::Texte => self.encre,
+            Encre::Dossier => self.dossier,
+            Encre::Couleur(n) => self.couleurs[usize::from(n)],
+        };
+        if c.forme.souligne {
+            // Sous le dessin des lettres, d'un bord à l'autre de la case : le trait est continu,
+            // et le bas d'un « g » ou un « _ » restent lisibles.
+            let fin = self.police.trait_fin();
+            self.ecran.fill(px, py + h - 2 * fin, l, fin, encre);
+        }
         if c.ch != ' ' {
-            let encre = match c.forme.encre {
-                Encre::Texte => self.encre,
-                Encre::Dossier => self.dossier,
-                Encre::Couleur(n) => self.couleurs[usize::from(n)],
-            };
-            self.police.tracer(&mut self.ecran, px, py, c.ch, encre);
             if c.forme.gras {
-                // Second tracé décalé d'un point : la colonne libre après la lettre le reçoit.
-                self.police.tracer(&mut self.ecran, px + self.police.trait_fin(), py, c.ch, encre);
+                self.police.tracer_gras(&mut self.ecran, px, py, c.ch, encre);
+            } else {
+                self.police.tracer(&mut self.ecran, px, py, c.ch, encre);
             }
         }
         if curseur {
