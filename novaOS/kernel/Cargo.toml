@@ -43,7 +43,7 @@ photo-decodeurs = ["novalogs-usb-natif"]
 novalogs-usb-ecriture = ["photo-decodeurs"]
 novalogs-usb-natif = ["collecte-pci"]
 novalogs-diagnostic-q35 = ["collecte-pci", "live-logs-6c-qemu"]
-collecte-pci = ["live-admission-a8", "dep:qrcodegen-no-heap", "dep:ruzstd"]
+collecte-pci = ["live-admission-a8", "dep:ruzstd"]
 vtd-natif-q35 = ["materiel-lab"]
 vtd-nsh-q35 = ["vtd-natif-q35"]
 live-admission-a8 = ["live-apic-6b1"]
@@ -147,7 +147,7 @@ pan-logiciel = []
 
 [dependencies]
 ruzstd = { version = "=0.9.1", default-features = false, optional = true }
-qrcodegen-no-heap = { version = "=1.8.1", optional = true }
+qrcodegen-no-heap = "=1.8.1"
 limine = "=0.5.0"
 ed25519-dalek = { version = "=2.2.0", optional = true, default-features = false }
 font8x8 = { version = "0.3.1", default-features = false }

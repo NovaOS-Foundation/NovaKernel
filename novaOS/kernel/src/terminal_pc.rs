@@ -321,6 +321,8 @@ struct Affichage {
     masque: bool,
     /// Question du service des comptes, par-dessus la ligne du curseur.
     question: String,
+    /// Le QR code d'un secret est à l'écran.
+    qr: bool,
     #[cfg(feature = "etapes-ecran")]
     reussi: bool,
     papier: u32,
@@ -355,7 +357,7 @@ impl Affichage {
             unsafe { *GRILLE.0.get() = Some(grille) };
         }
         let mut a = Self {
-            ecran, police, colonnes, vu, ligne, curseur: NULLE_PART, plein: false, couvert: None, message: None, masque: false, question: String::new(),
+            ecran, police, colonnes, vu, ligne, curseur: NULLE_PART, plein: false, couvert: None, message: None, masque: false, question: String::new(), qr: false,
             #[cfg(feature = "etapes-ecran")]
             reussi: false,
             papier, encre, dossier, avis, couleurs,
@@ -389,6 +391,7 @@ impl Affichage {
         if masque != self.masque {
             self.masque = masque;
             self.question.clear();
+            self.qr = false;
             if masque {
                 self.ecran.fill(0, 0, self.ecran.width, self.ecran.height, self.papier);
                 self.entete(0, crate::BANNER, self.encre);
@@ -397,6 +400,9 @@ impl Affichage {
                 self.page(self.plein);
                 avec(|g| g.change = true);
             }
+        }
+        if !masque {
+            self.code_qr();
         }
         let question = comptes::ligne();
         if question == self.question {
@@ -415,6 +421,54 @@ impl Affichage {
             avec(|g| g.change = true);
         }
         self.question = question;
+    }
+    /// Dessine ou retire le QR code d'un secret, dans la moitié droite, loin de la question. Il
+    /// n'entre pas dans la grille : la session ne peut pas le lire. Elle attend la commande qui
+    /// l'a demandé, et n'écrit donc pas dessus.
+    fn code_qr(&mut self) {
+        use qrcodegen_no_heap::{QrCode, QrCodeEcc, Version};
+        const V: Version = Version::new(12);
+        /// Marge blanche exigée par la norme, en modules.
+        const MARGE: usize = 4;
+        let mut adresse = [0; comptes::QR_MAX];
+        let n = comptes::qr(&mut adresse);
+        if (n != 0) == self.qr {
+            return comptes::effacer(&mut adresse);
+        }
+        self.qr = n != 0;
+        if n == 0 {
+            self.page(self.plein);
+            self.question.clear();
+            avec(|g| g.change = true);
+            return;
+        }
+        let (mut tampon, mut sortie) = ([0; V.buffer_len()], [0; V.buffer_len()]);
+        let texte = core::str::from_utf8(&adresse[..n]).unwrap_or("");
+        // Trop long ou trop grand pour l'écran : le secret reste écrit dans la question.
+        if let Ok(code) = QrCode::encode_text(texte, &mut tampon, &mut sortie, QrCodeEcc::Medium, Version::MIN, V, None, true) {
+            let (cote, h) = (code.size() as usize, self.police.ligne());
+            let modules = cote + 2 * MARGE;
+            // Une ligne libre reste au-dessus et au-dessous.
+            let place = (self.ecran.height / 2).saturating_sub((ENTETE + 2) * h);
+            let pas = (place.min(self.ecran.width / 3) / modules).min(8);
+            if pas >= 2 {
+                let taille = modules * pas;
+                let ligne = avec(|g| g.y).unwrap_or(0) + ENTETE + 1;
+                let haut = if ligne * h > self.ecran.height / 2 { (ENTETE + 1) * h } else { self.ecran.height - taille - h };
+                let gauche = self.ecran.width - taille - self.police.colonne();
+                self.ecran.fill(gauche, haut, taille, taille, self.encre);
+                for y in 0..cote {
+                    for x in 0..cote {
+                        if code.get_module(x as i32, y as i32) {
+                            self.ecran.fill(gauche + (x + MARGE) * pas, haut + (y + MARGE) * pas, pas, pas, self.papier);
+                        }
+                    }
+                }
+            }
+        }
+        for b in [&mut adresse[..], &mut tampon[..], &mut sortie[..]] {
+            comptes::effacer(b);
+        }
     }
     /// Rend au programme la ligne prise par un avis USB.
     fn decouvrir(&mut self) {

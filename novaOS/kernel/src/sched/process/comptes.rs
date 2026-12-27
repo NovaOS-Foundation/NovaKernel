@@ -16,9 +16,10 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[path = "../../../../user/novaauth/service-comptes/fil.rs"]
 pub(super) mod fil;
+pub(crate) use fil::QR_MAX;
 
 /// Écriture que le compilateur ne peut pas retirer.
-fn effacer(octets: &mut [u8]) {
+pub(crate) fn effacer(octets: &mut [u8]) {
     // Sûreté : chaque référence est exclusive et valide.
     octets.iter_mut().for_each(|o| unsafe { core::ptr::write_volatile(o, 0) });
 }
@@ -73,6 +74,8 @@ struct Garde {
     visible: bool,
     secret: [u8; fil::SECRET],
     n: usize,
+    /// Adresse d'un secret à montrer en QR code. Vide : rien.
+    qr: Vec<u8>,
     /// Remise du secret, en tics.
     remis: u64,
     /// Écran masqué. Seul le service le lève.
@@ -91,7 +94,7 @@ struct Garde {
     cle: u64,
 }
 static GARDE: Mutex<Garde> = Mutex::new(Garde {
-    saisie: Saisie::Repos, question: String::new(), visible: false, secret: [0; fil::SECRET], n: 0, remis: 0, verrou: false, a_traiter: false,
+    saisie: Saisie::Repos, question: String::new(), visible: false, secret: [0; fil::SECRET], n: 0, qr: Vec::new(), remis: 0, verrou: false, a_traiter: false,
     usb: false, nom: String::new(), identite: Vec::new(), cles: [0; fil::CLES_OCTETS], cle: 0,
 });
 
@@ -103,7 +106,12 @@ impl Garde {
         let mut q = core::mem::take(&mut self.question).into_bytes();
         effacer(&mut q);
     }
+    fn cacher_qr(&mut self) {
+        effacer(&mut self.qr);
+        self.qr.clear();
+    }
     fn oublier(&mut self) {
+        self.cacher_qr();
         self.nom.clear();
         self.identite.clear();
         self.cle = 0;
@@ -149,6 +157,7 @@ fn superviser() {
             let mut g = GARDE.lock();
             g.saisie = Saisie::Repos;
             g.effacer();
+            g.cacher_qr();
             g.a_traiter = g.verrou;
             if !g.verrou {
                 g.oublier();
@@ -511,6 +520,20 @@ pub(super) fn appel(pid: Pid, demande: u64, adresse: u64) -> Result<u64, u64> {
             GARDE.lock().cle = adresse;
             Ok(0)
         }
+        fil::QR if detail <= fil::QR_MAX => {
+            let mut b = [0; fil::QR_MAX];
+            if detail != 0 {
+                recevoir(pid, adresse, &mut b[..detail])?;
+            }
+            let mut g = GARDE.lock();
+            g.cacher_qr();
+            // Écran masqué : rien d'un compte ne s'affiche.
+            if !g.verrou {
+                g.qr.extend_from_slice(&b[..detail]);
+            }
+            effacer(&mut b);
+            Ok(0)
+        }
         fil::HEURE => Ok(maintenant()),
         fil::PLANIFIER => taches::planifier(pid, detail, adresse),
         _ => Err(BAD_ARGUMENT),
@@ -766,6 +789,7 @@ pub(crate) fn verrouiller() -> bool {
     drop(c);
     // Une saisie en cours est abandonnée : son secret n'est remis à personne.
     g.effacer();
+    g.cacher_qr();
     if matches!(g.saisie, Saisie::Ouverte | Saisie::Validee | Saisie::Cle(_)) {
         g.saisie = Saisie::Annulee;
     }
@@ -836,6 +860,13 @@ pub(crate) fn frappe(c: char) -> bool {
         return true;
     }
     g.verrou || g.saisie != Saisie::Repos
+}
+
+/// Adresse à dessiner en QR code, copiée dans `b`. Rend sa longueur, zéro sans rien à montrer.
+pub(crate) fn qr(b: &mut [u8; fil::QR_MAX]) -> usize {
+    let g = GARDE.lock();
+    b[..g.qr.len()].copy_from_slice(&g.qr);
+    g.qr.len()
 }
 
 /// Texte du noyau sur la ligne du curseur : question et points, sans le secret. Vide sans saisie.
