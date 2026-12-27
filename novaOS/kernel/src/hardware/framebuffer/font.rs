@@ -10,7 +10,8 @@ pub(crate) struct Police {
 }
 
 impl Police {
-    pub fn automatique(w: usize, h: usize) -> Self {
+    /// Session du PC : 9×18 en 1920 × 1080, soit 190 colonnes sur 51 lignes dans nsh.
+    pub fn session(w: usize, h: usize) -> Self {
         // Choisir la plus grande matrice entière qui laisse environ
         // 160 colonnes et 54 lignes. À égalité préférer le dessin natif
         // le plus détaillé. Le minimum reste le 8×16, sans réduction.
@@ -21,6 +22,10 @@ impl Police {
                 choix = Self { largeur, facteur };
             }
         }
+        choix
+    }
+    pub fn automatique(w: usize, h: usize) -> Self {
+        let choix = Self::session(w, h);
         // Sur la grille intermédiaire sans zoom, privilégier les 60
         // lignes du dessin natif 8×16 si le 9×18 laisse moins de 60 lignes,
         // pied de page compris. Conserver les grandes matrices et zooms entiers.

@@ -299,7 +299,7 @@ struct Affichage {
 
 impl Affichage {
     fn ouvrir(ecran: Screen) -> Result<Self, &'static str> {
-        let police = ecran.police();
+        let police = Police::session(ecran.width, ecran.height);
         let colonnes = (ecran.width / police.colonne()).saturating_sub(2).min(crate::terminal::MAX_AXIS.into());
         // L'en-tête et une ligne vide restent au-dessus de la session.
         let tout = (ecran.height / police.ligne()).min(crate::terminal::MAX_AXIS.into());
