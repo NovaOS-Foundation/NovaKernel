@@ -108,6 +108,7 @@ struct Superviseur {
 
 impl Superviseur {
     fn demarrer() -> Self {
+        usb::connaitre_demarrage();
         let mut pilotes = [const { None }; usb::MAX];
         for (i, rid) in usb::chercher().into_iter().enumerate() {
             pilotes[i] = lancer(i, rid);

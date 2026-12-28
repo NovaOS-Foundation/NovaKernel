@@ -30,6 +30,9 @@ const RETIRE: u8 = 1;
 /// Au-delà de ce délai après le départ du pilote, l'appareil vient d'être branché.
 const DEMARRAGE_MS: u64 = 5000;
 
+/// Temps laissé à une seconde clé pour se montrer avant d'ouvrir seule la première.
+const SEULE_MS: u64 = 1000;
+
 /// Rend un code neuf, tiré du générateur du noyau.
 pub type Tirage<'a> = &'a mut dyn FnMut() -> [u8; CHIFFRES];
 
@@ -42,6 +45,9 @@ enum Etat {
     /// Clé ou disque, à accepter. Jamais par un code : seul un clavier autorisé
     /// ouvre un support.
     Support,
+    /// Présent au démarrage et seul : ouvert sans accord, le temps de vérifier que c'est la clé
+    /// de démarrage. Il peut remettre des comptes, jamais recevoir le journal.
+    Reconnu,
     /// Ouvert pour un seul travail : remettre les comptes, ou recevoir le journal.
     Ouvert,
     /// Clé des comptes, gardée ouverte. Vrai pendant un dépôt du journal.
@@ -54,9 +60,17 @@ struct Place {
     port: u8,
     /// Déjà là au démarrage du pilote.
     ancien: bool,
+    /// Support à essayer sans accord, et depuis quand il attend.
+    seul: Option<u64>,
     /// Un premier rapport est arrivé pendant l'épreuve.
     lu: bool,
     avant: [u8; 6],
+}
+
+impl Place {
+    fn reconnu(&self) -> bool {
+        matches!(self.etat, Etat::Reconnu)
+    }
 }
 
 /// Ce que l'écran doit dire. Le texte appartient au noyau.
@@ -80,6 +94,8 @@ pub enum Message {
     /// Même question que pour un clavier, pour écrire le journal.
     QuestionSupport(u8, bool),
     SupportRefuse,
+    /// Ouvert sans accord, il n'est pas la clé de démarrage ou n'a pas pu servir.
+    NonReconnu(u8),
     /// Dépôt en cours.
     Ecriture,
     /// Dossier BOOT écrit ; faux si le support ne confirme pas ses écritures.
@@ -151,12 +167,16 @@ pub struct Admission {
     reprise: u64,
     pause: u64,
     prets: [u64; CONTROLEURS],
+    /// Premier départ du pilote. Celui qui remplace un pilote tombé n'ouvre rien seul.
+    premiers: [Option<u64>; CONTROLEURS],
+    /// L'identité du disque de démarrage est connue : sa clé peut s'ouvrir sans accord.
+    demarrage: bool,
     fait: Message,
 }
 
 impl Admission {
     pub const fn neuve() -> Self {
-        const LIBRE: Place = Place { etat: Etat::Libre, date: 0, port: 0, ancien: false, lu: false, avant: [0; 6] };
+        const LIBRE: Place = Place { etat: Etat::Libre, date: 0, port: 0, ancien: false, seul: None, lu: false, avant: [0; 6] };
         Self {
             places: [[LIBRE; SLOTS]; CONTROLEURS],
             ordres: [const { Anneau::neuf(0) }; CONTROLEURS],
@@ -171,6 +191,8 @@ impl Admission {
             reprise: 0,
             pause: PAUSE_MS,
             prets: [0; CONTROLEURS],
+            premiers: [None; CONTROLEURS],
+            demarrage: false,
             fait: Message::Rien,
         }
     }
@@ -213,6 +235,15 @@ impl Admission {
                 }
             }
         }
+        if let Some((i, slot)) = self.seule() {
+            // Rien à demander avant de savoir si elle est seule.
+            if self.places[i][slot as usize].seul.is_some_and(|t| self.maintenant - t >= SEULE_MS) {
+                self.liberer(i, slot);
+                self.places[i][slot as usize].etat = Etat::Reconnu;
+                self.viser(i, slot, fil::O_ACCEPTER);
+                self.fait = Message::Ecriture;
+            }
+        }
         if self.verrou || !self.autorise() {
             self.question = None;
             return;
@@ -222,10 +253,18 @@ impl Admission {
         let clavier = self.trouver(|e| matches!(e, Etat::Demande));
         let posee = self.question.map(|(i, s, _)| self.places[i][s as usize].etat);
         if posee.is_none() || matches!(posee, Some(Etat::Support)) && clavier.is_some() {
-            let libre = self.trouver(|e| matches!(e, Etat::Ouvert | Etat::Comptes(_))).is_none();
+            let libre = self.seule().is_none() && self.trouver(|e| matches!(e, Etat::Reconnu | Etat::Ouvert | Etat::Comptes(_))).is_none();
             let support = || self.trouver(|e| matches!(e, Etat::Support)).filter(|_| libre);
             self.question = clavier.or_else(support).map(|(i, s)| (i, s, self.maintenant));
         }
+    }
+    /// Support présent au démarrage, sans aucun autre : le seul qui puisse s'ouvrir sans accord.
+    /// Devant deux clés, dont une copie peut-être, l'utilisateur choisit.
+    fn seule(&self) -> Option<(usize, u8)> {
+        let (i, slot) = self.trouver(|e| matches!(e, Etat::Support))?;
+        let autres = |p: &&Place| matches!(p.etat, Etat::Support | Etat::Reconnu | Etat::Ouvert | Etat::Comptes(_));
+        let n = self.places.iter().flatten().filter(autres).count();
+        (n == 1 && !self.verrou && self.demarrage && self.places[i][slot as usize].seul.is_some()).then_some((i, slot))
     }
     /// Le code ne vaut plus : ceux qui le recopiaient attendent à nouveau.
     fn oublier_code(&mut self) {
@@ -244,9 +283,14 @@ impl Admission {
 
     // --- Faits rapportés par le pilote --------------------------------------------
 
+    /// L'identité du disque de démarrage est connue du noyau.
+    pub fn connaitre_demarrage(&mut self) {
+        self.demarrage = true;
+    }
     /// Un pilote sert ce contrôleur.
     pub fn pret(&mut self, i: usize) {
         self.prets[i] = self.maintenant;
+        self.premiers[i].get_or_insert(self.maintenant);
         if self.fait == Message::Rien {
             self.fait = Message::Pret;
         }
@@ -263,11 +307,13 @@ impl Admission {
     fn inscrire(&mut self, i: usize, slot: u8, port: u8, date: u64, etat: Etat, tirer: Tirage) -> bool {
         let verrou = self.verrou;
         let ancien = self.prets.get(i).is_some_and(|t| self.maintenant - t < DEMARRAGE_MS);
+        let maintenant = self.maintenant;
+        let premier = self.premiers.get(i).is_some_and(|t| t.is_some_and(|t| maintenant - t < DEMARRAGE_MS));
         let Some(p) = self.place(i, slot) else { return false };
         if date >> 48 != 0 || !matches!(p.etat, Etat::Libre) {
             return false;
         }
-        *p = Place { etat: if verrou { Etat::Libre } else { etat }, date, port, ancien, lu: false, avant: [0; 6] };
+        *p = Place { etat: if verrou { Etat::Libre } else { etat }, date, port, ancien, seul: (premier && ancien).then_some(maintenant), lu: false, avant: [0; 6] };
         if verrou {
             self.viser(i, slot, fil::O_REFUSER);
         } else {
@@ -281,6 +327,9 @@ impl Admission {
             if matches!(p.etat, Etat::Ouvert) {
                 self.fait = Message::JournalRefuse(RETIRE);
             }
+            if self.places[i][slot as usize].reconnu() {
+                self.fait = Message::NonReconnu(RETIRE);
+            }
             self.liberer(i, slot);
         }
         self.revoir(tirer);
@@ -293,7 +342,7 @@ impl Admission {
     }
     /// Un support vient d'être ouvert : lui seul peut remettre des comptes.
     pub fn ouvre(&self, i: usize) -> bool {
-        self.places.get(i).is_some_and(|p| p.iter().any(|p| matches!(p.etat, Etat::Ouvert)))
+        self.places.get(i).is_some_and(|p| p.iter().any(|p| matches!(p.etat, Etat::Reconnu | Etat::Ouvert)))
     }
     /// Contrôleur et slot de la clé des comptes.
     pub fn comptes(&self) -> Option<(usize, u8)> {
@@ -301,7 +350,7 @@ impl Admission {
     }
     /// Comptes entièrement remis. Faux si aucun support n'a été ouvert là.
     pub fn garder(&mut self, i: usize, slot: u8) -> bool {
-        let Some(p) = self.place(i, slot).filter(|p| matches!(p.etat, Etat::Ouvert)) else { return false };
+        let Some(p) = self.place(i, slot).filter(|p| matches!(p.etat, Etat::Reconnu | Etat::Ouvert)) else { return false };
         p.etat = Etat::Comptes(false);
         self.garde_depuis = self.maintenant;
         self.fait = Message::Comptes;
@@ -336,6 +385,11 @@ impl Admission {
                 Err(motif) => Message::JournalRefuse(motif),
             };
             return;
+        }
+        if self.place(i, slot).is_some_and(|p| p.reconnu()) {
+            self.liberer(i, slot);
+            self.fait = Message::NonReconnu(issue.err().unwrap_or(0));
+            return self.revoir(tirer);
         }
         if !self.place(i, slot).is_some_and(|p| matches!(p.etat, Etat::Ouvert)) {
             return;
@@ -396,6 +450,8 @@ impl Admission {
     pub fn oublier(&mut self, i: usize, tirer: Tirage) {
         if self.depose(i) {
             self.fait = Message::JournalRefuse(0);
+        } else if self.places[i].iter().any(Place::reconnu) {
+            self.fait = Message::NonReconnu(0);
         }
         (0..SLOTS as u8).for_each(|s| self.liberer(i, s));
         self.ordres[i] = Anneau::neuf(0);
@@ -464,7 +520,7 @@ impl Admission {
         }
         self.verrou = oui;
         if oui {
-            for p in self.places.iter_mut().flatten().filter(|p| !matches!(p.etat, Etat::Admis | Etat::Ouvert | Etat::Comptes(_))) {
+            for p in self.places.iter_mut().flatten().filter(|p| !matches!(p.etat, Etat::Admis | Etat::Reconnu | Etat::Ouvert | Etat::Comptes(_))) {
                 p.etat = Etat::Libre;
             }
         }
@@ -508,7 +564,7 @@ impl Admission {
             if matches!(p.etat, Etat::Support) { Message::QuestionSupport(p.port, p.ancien) } else { Message::Question(p.port, p.ancien) }
         } else if self.trouver(|e| matches!(e, Etat::Demande)).is_some() {
             Message::Pause
-        } else if let Some((i, s)) = self.trouver(|e| matches!(e, Etat::Support)).filter(|_| !self.autorise()) {
+        } else if let Some((i, s)) = self.trouver(|e| matches!(e, Etat::Support)).filter(|_| !self.autorise() && self.seule().is_none()) {
             Message::SupportBloque(self.places[i][s as usize].port)
         } else {
             self.fait

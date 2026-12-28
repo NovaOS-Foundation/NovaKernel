@@ -385,6 +385,12 @@ pub(crate) fn interne() {
 pub(crate) fn repondre(oui: bool) -> bool {
     admettre(|a, t| a.repondre(oui, t))
 }
+/// Sans l'identité du disque de démarrage, aucune clé ne s'ouvre sans accord.
+pub(crate) fn connaitre_demarrage() {
+    if disque_de_demarrage() != [0; 16] {
+        admettre(|a, _| a.connaitre_demarrage());
+    }
+}
 /// Session verrouillée ou non : plus aucun nouvel appareil.
 pub(crate) fn verrouiller(oui: bool) {
     admettre(|a, t| a.verrouiller(oui, t));
@@ -423,6 +429,7 @@ pub(crate) fn phrase(m: Message) -> alloc::string::String {
         Message::QuestionSupport(p, ancien) => format!("Clé USB port {p}, {}. Ctrl+O : l'utiliser. Ctrl+N : refuser.",
             if ancien { "présente au démarrage" } else { "vient d'être branchée" }),
         Message::SupportRefuse => "Clé USB refusée.".into(),
+        Message::NonReconnu(m) => format!("Clé USB non ouverte : {}. Rebranche-la, puis Ctrl+O.", journal::motif(m)),
         Message::Ecriture => "Travail sur la clé USB. Ne la retire pas.".into(),
         Message::Comptes => "Clé des comptes ouverte. Ctrl+O : y écrire aussi le journal.".into(),
         Message::JournalGarde(n, true) => format!("Journal écrit et relu dans BOOT{n:04}. La clé des comptes reste ouverte."),
@@ -444,7 +451,7 @@ pub(crate) fn phrase(m: Message) -> alloc::string::String {
 /// Le journal pendant un dépôt accordé. Pour écrire les comptes, l'identité du disque seule.
 fn journal_permis(i: usize, rang: usize) -> bool {
     let a = ADMISSION.lock();
-    a.depose(i) || matches!(rang, fil::J_DISQUE | fil::J_DISQUE_2) && a.comptes().is_some_and(|(de, _)| de == i)
+    a.depose(i) || matches!(rang, fil::J_DISQUE | fil::J_DISQUE_2) && (a.ouvre(i) || a.comptes().is_some_and(|(de, _)| de == i))
 }
 /// Sans garder l'admission : [`comptes`] la prend après son propre verrou.
 fn ouvre(i: usize) -> bool {

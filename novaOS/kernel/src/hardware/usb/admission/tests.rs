@@ -365,3 +365,88 @@ fn cle_des_comptes_partie_ou_douteuse() {
     a.oublier(1, &mut code);
     assert_eq!((a.comptes(), a.message()), (None, Message::ComptesPartis));
 }
+
+// --- Clé de démarrage ouverte sans accord --------------------------------------------
+
+/// Pilote prêt, identité du disque de démarrage connue, une clé branchée.
+fn allumage() -> Admission {
+    let mut a = Admission::neuve();
+    a.connaitre_demarrage();
+    a.pret(1);
+    assert!(a.demander_support(1, 2, 6, 9, &mut code));
+    a
+}
+
+#[test]
+fn cle_de_demarrage_ouverte_seule() {
+    let mut a = allumage();
+    a.interne(&mut code);
+    a.heure(SEULE_MS - 1, &mut code);
+    assert_eq!((a.message(), a.ordre(1), a.ouvre(1)), (Message::Pret, 0, false));
+    a.heure(SEULE_MS, &mut code);
+    assert_eq!((a.message(), a.ordre(1)), (Message::Ecriture, ordre(fil::O_ACCEPTER, 2, 9)));
+    // Elle peut remettre ses comptes, mais ne reçoit pas le journal.
+    assert!(a.ouvre(1) && !a.depose(1) && !a.ouvre(0));
+    assert!(a.garder(1, 2) && a.comptes() == Some((1, 2)));
+    // Le journal garde son accord.
+    a.heure(SEULE_MS + LECTURE_MS, &mut code);
+    assert!(a.repondre(true, &mut code) && a.depose(1));
+}
+
+#[test]
+fn autre_cle_au_demarrage_ecartee() {
+    let mut a = allumage();
+    a.heure(SEULE_MS, &mut code);
+    a.ordre(1);
+    a.conclure(1, 2, Err(9), &mut code);
+    assert_eq!((a.message(), a.ouvre(1), a.comptes()), (Message::NonReconnu(9), false, None));
+    // Rebranchée plus tard, elle attend un accord.
+    a.interne(&mut code);
+    a.heure(DEMARRAGE_MS, &mut code);
+    assert!(a.demander_support(1, 2, 6, 10, &mut code));
+    a.heure(DEMARRAGE_MS + 10 * SEULE_MS, &mut code);
+    assert_eq!((a.message(), a.ordre(1)), (Message::QuestionSupport(6, false), 0));
+}
+
+#[test]
+fn jamais_ouverte_seule_sans_certitude() {
+    // Deux clés : l'utilisateur choisit, même sur deux contrôleurs.
+    let mut a = allumage();
+    a.interne(&mut code);
+    a.pret(0);
+    a.demander_support(0, 1, 3, 4, &mut code);
+    a.heure(10 * SEULE_MS, &mut code);
+    assert_eq!((a.ordre(0), a.ordre(1), a.ouvre(0), a.ouvre(1)), (0, 0, false, false));
+    assert!(matches!(a.message(), Message::QuestionSupport(..)));
+    // Identité du démarrage inconnue.
+    let mut a = Admission::neuve();
+    a.pret(1);
+    a.demander_support(1, 2, 6, 9, &mut code);
+    a.heure(10 * SEULE_MS, &mut code);
+    assert_eq!((a.ordre(1), a.message()), (0, Message::SupportBloque(6)));
+    // Session verrouillée avant l'essai.
+    let mut a = allumage();
+    a.verrouiller(true, &mut code);
+    a.heure(10 * SEULE_MS, &mut code);
+    assert!(a.ordre(1) == fil::O_VERROUILLER && a.ordre(1) == 0 && !a.ouvre(1));
+    // Un pilote relancé n'a plus ce droit.
+    let mut a = allumage();
+    a.oublier(1, &mut code);
+    a.heure(DEMARRAGE_MS + 1, &mut code);
+    a.pret(1);
+    a.demander_support(1, 2, 6, 11, &mut code);
+    a.heure(DEMARRAGE_MS + 10 * SEULE_MS, &mut code);
+    assert_eq!((a.ordre(1), a.ouvre(1)), (0, false));
+}
+
+#[test]
+fn cle_seule_partie_ou_pilote_tombe() {
+    let mut a = allumage();
+    a.heure(SEULE_MS, &mut code);
+    a.partir(1, 2, &mut code);
+    assert_eq!((a.message(), a.ouvre(1)), (Message::NonReconnu(RETIRE), false));
+    let mut a = allumage();
+    a.heure(SEULE_MS, &mut code);
+    a.oublier(1, &mut code);
+    assert_eq!((a.message(), a.ouvre(1)), (Message::NonReconnu(0), false));
+}
