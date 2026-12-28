@@ -30,7 +30,7 @@ enum Panne { Aucune, Irtp, Ire, File, Descripteur, IecVide, TeRetiree }
 struct Banc {
     ram: Ram,
     regs: Vec<BTreeMap<usize, u64>>,
-    cache: Vec<Option<(u64, u64)>>,
+    cache: Vec<BTreeMap<usize, (u64, u64)>>,
     panne: Panne,
     trou_dma: bool,
     vides: Vec<u64>,
@@ -44,7 +44,7 @@ impl Banc {
         let regs = (0..4).map(|u| BTreeMap::from([
             (ECAP, ECAPS[u]), (GSTS, u64::from(TE | RTP)), (RTADDR, RACINES[u]),
         ])).collect();
-        (Self { ram: ram.clone(), regs, cache: vec![None; 4], panne, trou_dma: false, vides: vec![] }, Mem(ram, 0x10_0000))
+        (Self { ram: ram.clone(), regs, cache: vec![BTreeMap::new(); 4], panne, trou_dma: false, vides: vec![] }, Mem(ram, 0x10_0000))
     }
     /// Livraison d'un message, comme le matériel : vecteur ou rejet.
     fn message(&mut self, u: usize, rid: u16, m: Message) -> Option<u8> {
@@ -62,8 +62,8 @@ impl Banc {
             let t = &r[&(irta & !4095)];
             (t[i * 2], t[i * 2 + 1])
         };
-        // Le cache ne garde que l'entrée d'essai : pire cas de rétention.
-        let (bas, haut) = if i == ENTREE { *self.cache[u].get_or_insert_with(lue) } else { lue() };
+        // Le cache garde toute entrée lue, même absente : pire cas de rétention.
+        let (bas, haut) = *self.cache[u].entry(i).or_insert_with(lue);
         (bas & 1 != 0 && haut >> 18 & 3 == 1 && haut as u16 == rid).then_some((bas >> 16) as u8)
     }
 }
@@ -118,7 +118,7 @@ impl Registres for Banc {
                 return;
             }
             match a & 15 {
-                4 => if self.panne != Panne::IecVide { self.cache[u] = None },
+                4 => if self.panne != Panne::IecVide { self.cache[u].clear() },
                 5 => self.ram.borrow_mut().get_mut(&b).unwrap()[0] = a >> 32,
                 1 | 2 => { assert_eq!(b, 0); self.vides.push(a) }
                 x => panic!("descripteur {x}"),
@@ -141,7 +141,7 @@ fn preparer(panne: Panne) -> (Banc, Mem, Result<(), Etape>, Vec<Unite>) {
 }
 
 #[test]
-fn tout_message_est_refuse_puis_une_seule_route() {
+fn tout_message_est_refuse_puis_une_route() {
     let (mut b, mut m, r, mut v) = preparer(Panne::Aucune);
     assert_eq!((r, v.len(), b.trou_dma), (Ok(()), 4, false));
     let ancien = Message { adresse: 0xfee0_0000, donnee: 0x60 };
@@ -159,7 +159,7 @@ fn tout_message_est_refuse_puis_une_seule_route() {
     assert_eq!(b.message(1, CARTE, msg), None);
     assert_eq!(b.message(3, CARTE, Message { adresse: 0xfee0_0050, donnee: 0 }), None);
     assert_eq!(b.message(3, CARTE, ancien), None);
-    // Une seconde route est impossible.
+    // Une seconde route pour la même carte est impossible.
     assert_eq!(ouvrir(&mut b, &mut m, 3, &mut v[3], CARTE, 0x61, 0), Err(Refus::Reservation));
     // Fermée, y compris pour une entrée restée en cache.
     assert_eq!(fermer_route(&mut b, &mut m, &mut v[3], route), Ok(()));
@@ -373,4 +373,63 @@ fn refus_decode_puis_acquitte() {
     // Journal hors de la page : rien n'est lu ni inventé.
     b.regs[1].insert(CAP, 0x3ff << 24);
     assert!(!recolter_pose(&mut b, 1, |_, _, _| panic!("journal illisible")));
+}
+
+const VOISINE: u16 = 0xa0;
+#[test]
+fn plusieurs_routes_isolees_sur_une_unite() {
+    let (mut b, mut m, _, mut v) = preparer(Panne::Aucune);
+    let x = &mut v[3];
+    let (usb, mu) = ouvrir(&mut b, &mut m, 3, x, VOISINE, 0x58, 0).unwrap();
+    let (reseau, mr) = ouvrir(&mut b, &mut m, 3, x, CARTE, 0x60, 2).unwrap();
+    assert_ne!(mu, mr);
+    let sert = |b: &mut Banc| [(VOISINE, mu), (CARTE, mr), (VOISINE, mr), (CARTE, mu)].map(|(rid, m)| b.message(3, rid, m));
+    // Chacune son message ; aucune ne peut se servir de celui de l'autre.
+    assert_eq!(sert(&mut b), [Some(0x58), Some(0x60), None, None]);
+    // Fermer l'une laisse l'autre en service.
+    fermer_route(&mut b, &mut m, x, usb).unwrap();
+    assert_eq!(sert(&mut b), [None, Some(0x60), None, None]);
+    // L'entrée rendue sert à une autre carte : l'ancienne n'en tire rien.
+    let (tierce, mt) = ouvrir(&mut b, &mut m, 3, x, 0xe8, 0x51, 1).unwrap();
+    assert_eq!(mt, mu);
+    assert_eq!((b.message(3, 0xe8, mt), b.message(3, VOISINE, mt)), (Some(0x51), None));
+    assert_eq!(sert(&mut b), [None, Some(0x60), None, None]);
+    fermer_route(&mut b, &mut m, x, reseau).unwrap();
+    fermer_route(&mut b, &mut m, x, tierce).unwrap();
+    assert!((0..512).all(|i| m.lire(x.table, i) == 0));
+}
+
+#[test]
+fn table_pleine_puis_rendue() {
+    let (mut b, mut m, _, mut v) = preparer(Panne::Aucune);
+    let x = &mut v[3];
+    let mut routes: Vec<_> = (1..256u16).map(|rid| ouvrir(&mut b, &mut m, 3, x, rid, 0x58, 0).unwrap()).collect();
+    assert_eq!(ouvrir(&mut b, &mut m, 3, x, 0x100, 0x58, 0), Err(Refus::Reservation));
+    for (i, (_, msg)) in routes.iter().enumerate() {
+        assert_eq!(b.message(3, i as u16 + 1, *msg), Some(0x58));
+        assert_eq!(b.message(3, 0x100, *msg), None);
+    }
+    // Message nul : l'entrée 0 n'est jamais donnée.
+    assert_eq!(b.message(3, 0, Message { adresse: 0xfee0_0010, donnee: 0 }), None);
+    let (r, ancien) = routes.remove(99);
+    fermer_route(&mut b, &mut m, x, r).unwrap();
+    assert_eq!(ouvrir(&mut b, &mut m, 3, x, 0x100, 0x58, 0).unwrap().1, ancien);
+}
+
+#[test]
+fn table_modifiee_ou_vidage_perdu_sans_nouvelle_route() {
+    for mot in [2, 3, 4, 511] {
+        let (mut b, mut m, _, mut v) = preparer(Panne::Aucune);
+        ouvrir(&mut b, &mut m, 3, &mut v[3], CARTE, 0x60, 0).unwrap();
+        let (table, avant) = (v[3].table, m.lire(v[3].table, mot));
+        m.ecrire(table, mot, avant ^ 1 << 20);
+        assert_eq!(ouvrir(&mut b, &mut m, 3, &mut v[3], VOISINE, 0x58, 0), Err(Refus::Relecture), "mot {mot}");
+    }
+    // Vidage refusé : l'entrée est retirée, la première route reste seule.
+    let (mut b, mut m, _, mut v) = preparer(Panne::Aucune);
+    let (_, msg) = ouvrir(&mut b, &mut m, 3, &mut v[3], CARTE, 0x60, 0).unwrap();
+    b.panne = Panne::File;
+    assert_eq!(ouvrir(&mut b, &mut m, 3, &mut v[3], VOISINE, 0x58, 0), Err(Refus::Delai));
+    assert!((4..512).all(|i| m.lire(v[3].table, i) == 0));
+    assert_eq!(b.message(3, CARTE, msg), Some(0x60));
 }

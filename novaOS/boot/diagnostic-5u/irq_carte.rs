@@ -3,8 +3,8 @@
 //!
 //! Après le relais de `garde_pmr`, chaque unité reçoit une table de 256
 //! entrées absentes. Toute interruption par message est alors rejetée, format
-//! historique compris (CFI nul). Une seule route peut être ouverte ensuite,
-//! pour une seule fonction, avec vérification de l'émetteur par le matériel.
+//! historique compris (CFI nul). Des routes peuvent être ouvertes ensuite, une
+//! par fonction, avec vérification de l'émetteur par le matériel.
 use super::garde_pmr::{Cadres, Etape, CAP, GCMD, GSTS, RTADDR, Refus, Registres, FECTL, FSTS, IQH, IQT, ECAP};
 
 pub const IQA: usize = 0x90;
@@ -18,8 +18,9 @@ const CFI: u32 = 1 << 23;
 const PERSISTANTS: u32 = 0x96ff_ffff;
 /// Erreur de file, de délai ou de descripteur.
 const ERREURS: u32 = 0x70;
+const ENTREES: usize = 256;
 /// L'entrée 0 reste absente : un message nul ne désigne rien.
-const ENTREE: usize = 1;
+const PREMIERE: usize = 1;
 
 /// Écritures poussées jusqu'à la mémoire : les unités ne sondent pas toutes
 /// les caches du processeur.
@@ -37,12 +38,15 @@ pub struct Unite {
     queue: usize,
     sequence: u32,
     x2: bool,
+    /// Contenu attendu de la table : deux mots par entrée, nuls si elle est absente.
+    routes: alloc::vec::Vec<(u64, u64)>,
 }
 
 /// Route ouverte. Ni copiable ni clonable : sa fermeture la consomme.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Route {
     unite: usize,
+    entree: usize,
 }
 
 /// Message à écrire dans la capacité MSI de la fonction.
@@ -258,6 +262,19 @@ impl Unite {
         // 2^(7+1) entrées ; identifiants de 32 bits en x2APIC.
         self.table | u64::from(self.x2) << 11 | 7
     }
+    /// Vrai si la table en mémoire ne contient que les routes ouvertes.
+    fn intacte(&self, m: &impl Memoire) -> bool {
+        self.routes.iter().enumerate().all(|(i, &r)| (m.lire(self.table, i * 2), m.lire(self.table, i * 2 + 1)) == r)
+    }
+    /// Retire une entrée. Le matériel peut l'avoir encore en cache.
+    fn retirer(&mut self, m: &mut impl Memoire, entree: usize) {
+        // Le bit de présence d'abord : jamais d'entrée présente sans émetteur vérifié.
+        m.ecrire(self.table, entree * 2, 0);
+        m.vider();
+        m.ecrire(self.table, entree * 2 + 1, 0);
+        m.vider();
+        self.routes[entree] = (0, 0);
+    }
 }
 
 /// Ferme les interruptions par message sur toutes les unités. La traduction
@@ -283,7 +300,7 @@ pub fn fermer(
         r.etape(u, "tables d'interruptions en memoire");
         let mut cadre = || m.nouveau().ok_or(ici(u)(Refus::Memoire));
         let (table, file, etat) = (cadre()?, cadre()?, cadre()?);
-        let mut x = Unite { racine, table, file, etat, queue: 0, sequence: 0, x2 };
+        let mut x = Unite { racine, table, file, etat, queue: 0, sequence: 0, x2, routes: alloc::vec![(0, 0); ENTREES] };
         m.vider();
         let suite = (|| {
             r.etape(u, "file de commandes");
@@ -311,8 +328,9 @@ pub fn fermer(
     Ok(())
 }
 
-/// Ouvre l'unique route : messages de `rid` seulement, vers un vecteur fixe
-/// d'un seul processeur, sur front.
+/// Ouvre une route : messages de `rid` seulement, vers un vecteur fixe d'un seul
+/// processeur, sur front. Une fonction n'en a qu'une à la fois. Celles des
+/// autres fonctions de l'unité restent en service.
 pub fn ouvrir(
     r: &mut impl Registres,
     m: &mut impl Memoire,
@@ -328,41 +346,44 @@ pub fn ouvrir(
     if !en_vigueur(r, u, x) {
         return Err(Refus::Protection);
     }
-    if (0..512).any(|i| m.lire(x.table, i) != 0) {
+    if !x.intacte(m) {
+        return Err(Refus::Relecture);
+    }
+    if x.routes.iter().any(|&(bas, haut)| bas != 0 && haut as u16 == rid) {
         return Err(Refus::Reservation);
     }
+    let entree = (PREMIERE..ENTREES).find(|&i| x.routes[i] == (0, 0)).ok_or(Refus::Reservation)?;
     let destination = if x.x2 { processeur } else { processeur << 8 };
     let bas = u64::from(destination) << 32 | u64::from(vecteur) << 16 | 1;
     // SVT=1, SQ=0 : les seize bits de l'émetteur sont comparés.
     let haut = 1 << 18 | u64::from(rid);
-    m.ecrire(x.table, ENTREE * 2 + 1, haut);
+    m.ecrire(x.table, entree * 2 + 1, haut);
     m.vider();
-    m.ecrire(x.table, ENTREE * 2, bas);
+    m.ecrire(x.table, entree * 2, bas);
     m.vider();
-    let route = Route { unite: u };
-    if (m.lire(x.table, ENTREE * 2), m.lire(x.table, ENTREE * 2 + 1)) != (bas, haut) {
+    x.routes[entree] = (bas, haut);
+    let route = Route { unite: u, entree };
+    if !x.intacte(m) {
         fermer_route(r, m, x, route)?;
         return Err(Refus::Relecture);
     }
+    // Vide aussi ce que l'unité gardait d'un ancien titulaire de l'entrée.
     if let Err(e) = invalider(r, m, u, x) {
-        m.ecrire(x.table, ENTREE * 2, 0);
-        m.vider();
+        x.retirer(m, entree);
         return Err(e);
     }
-    Ok((route, Message { adresse: 0xfee0_0000 | (ENTREE as u32) << 5 | 1 << 4, donnee: 0 }))
+    Ok((route, Message { adresse: 0xfee0_0000 | (entree as u32) << 5 | 1 << 4, donnee: 0 }))
 }
 
-/// Entrée retirée puis cache vidé : plus aucun message n'est livrable.
+/// Entrée retirée puis cache vidé : plus aucun message n'est livrable par cette
+/// route. Les autres restent en service.
 pub fn fermer_route(
     r: &mut impl Registres,
     m: &mut impl Memoire,
     x: &mut Unite,
     route: Route,
 ) -> Result<(), Refus> {
-    m.ecrire(x.table, ENTREE * 2, 0);
-    m.vider();
-    m.ecrire(x.table, ENTREE * 2 + 1, 0);
-    m.vider();
+    x.retirer(m, route.entree);
     invalider(r, m, route.unite, x)?;
     if en_vigueur(r, route.unite, x) { Ok(()) } else { Err(Refus::Protection) }
 }

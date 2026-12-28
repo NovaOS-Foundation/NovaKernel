@@ -410,7 +410,7 @@ fn isoler_interruptions() {
     }
 }
 
-/// Unique route d'interruption, sur l'unité qui traduit `rid`.
+/// Route d'interruption de `rid`, sur l'unité qui le traduit.
 #[cfg(feature = "admission-i219")]
 pub(crate) struct Voie {
     unite: usize,
