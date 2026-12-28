@@ -449,3 +449,77 @@ fn visiteur_borne_avant_publication() {
     assert_eq!(visites, [*b"FACP", *b"HPET"]);
     assert!(matches!(bilan, Err(Error::Limit)));
 }
+
+/// `Name (_S5_, Package (4) { a, b, Zero, Zero })` posé à `ou` dans une DSDT de `n` octets.
+fn avec_dsdt(mut ram: Vec<u8>, n: usize, ou: usize, motif: &[u8]) -> Vec<u8> {
+    let mut d = table(b"DSDT", n);
+    d[ou..ou + motif.len()].copy_from_slice(motif);
+    sign(&mut d, 9);
+    ram.resize(0x10000, 0);
+    ram.extend(d);
+    ram
+}
+fn regler(ram: &mut [u8], f: impl FnOnce(&mut [u8])) {
+    let fadt = &mut ram[FADT..FADT + 116];
+    f(fadt);
+    sign(fadt, 9);
+}
+fn preparer(ram: &[u8]) -> Result<arret::Arret> {
+    arret::preparer(RSDP as u64, |a, dst| {
+        ram.get(a as usize..).and_then(|s| s.get(..dst.len())).map(|s| dst.copy_from_slice(s)).is_some()
+    })
+}
+const S5: &[u8] = b"\x08_S5_\x12\x08\x04\x0a\x05\x0a\x07\x00\x00";
+
+#[test]
+fn arret_lu_dans_la_fadt_et_la_dsdt() {
+    let base = |ou, motif: &[u8]| {
+        let mut ram = avec_dsdt(image(false, table(b"HPET", 56)), 300_000, ou, motif);
+        regler(&mut ram, |f| {
+            put32(f, 64, 0x604);
+            put32(f, 48, 0xb2);
+            f[52] = 0xa1;
+        });
+        ram
+    };
+    let attendu = arret::Arret { a: (0x604, 5), b: None, activation: Some((0xb2, 0xa1)) };
+    // À cheval sur deux morceaux de lecture, à chaque position.
+    for ou in (4096 - 20..4096 + 4).chain([36, 299_980]) {
+        assert_eq!(preparer(&base(ou, S5)), Ok(attendu), "{ou}");
+    }
+    let mut ram = base(5000, b"\x08\\_S5_\x12\x06\x02\x01\x00");
+    regler(&mut ram, |f| {
+        put32(f, 68, 0x608);
+        f[52] = 0;
+    });
+    assert_eq!(preparer(&ram), Ok(arret::Arret { a: (0x604, 1), b: Some((0x608, 0)), activation: None }));
+}
+
+#[test]
+fn arret_refuse_ce_qui_est_douteux() {
+    let base = |motif: &[u8]| {
+        let mut ram = avec_dsdt(image(false, table(b"HPET", 56)), 9000, 5000, motif);
+        regler(&mut ram, |f| put32(f, 64, 0x604));
+        ram
+    };
+    assert!(preparer(&base(S5)).is_ok());
+    // Un simple appel, une valeur hors de trois bits, un paquet vide.
+    for motif in [&b"\x70_S5_\x12\x08\x04\x0a\x05\x0a\x07"[..], b"\x08_S5_\x12\x08\x04\x0a\x08\x00", b"\x08_S5_\x12\x02\x00\x00\x00", b"\x08_S5_\x0a\x05"] {
+        assert_eq!(preparer(&base(motif)), Err(Error::Format));
+    }
+    // Port absent, impair ou hors de l'espace d'entrées-sorties, puis matériel réduit.
+    for port in [0, 0x605, 0x1_0604] {
+        let mut ram = base(S5);
+        regler(&mut ram, |f| put32(f, 64, port));
+        assert_eq!(preparer(&ram), Err(Error::Address));
+    }
+    let mut ram = base(S5);
+    regler(&mut ram, |f| put32(f, 112, 1 << 20));
+    assert_eq!(preparer(&ram), Err(Error::Format));
+    // DSDT abîmée, puis absente.
+    let mut ram = base(S5);
+    *ram.last_mut().unwrap() ^= 1;
+    assert_eq!(preparer(&ram), Err(Error::Checksum));
+    ram.truncate(0x10000);
+    assert_eq!(preparer(&ram), Err(Error::Address));
+}

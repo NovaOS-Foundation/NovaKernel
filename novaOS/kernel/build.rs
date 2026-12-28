@@ -46,7 +46,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(dma_ferme)");
     let ordinaire = env::vars_os().all(|(nom, _)| {
         nom.to_str().and_then(|n| n.strip_prefix("CARGO_FEATURE_")).is_none_or(|f| {
-            matches!(f, "PAN_LOGICIEL" | "USER_FPU" | "THREAD_PROBE" | "ETAPES_ECRAN" | "PILE_USB_HOSTILE")
+            matches!(f, "PAN_LOGICIEL" | "USER_FPU" | "THREAD_PROBE" | "ETAPES_ECRAN" | "PILE_USB_HOSTILE" | "SESSION_ANONYME")
         })
     });
     // Protection DMA permanente : VT-d en refus par défaut à chaque démarrage du

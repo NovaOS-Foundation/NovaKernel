@@ -20,6 +20,8 @@ pub(crate) use lapic::resume_horloge;
 pub(crate) mod paging;
 mod speculation;
 mod ports;
+#[cfg(pile_usb)]
+pub(crate) mod arret;
 pub(crate) mod rtc;
 pub(crate) mod serial;
 pub(crate) mod timer;

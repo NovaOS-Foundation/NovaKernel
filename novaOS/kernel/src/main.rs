@@ -279,6 +279,8 @@ fn main_thread() {
     // Les étapes restent affichées pendant le relevé des cartes ci-dessus.
     #[cfg(all(garde_permanente, feature = "live-smp-6b"))]
     live_video::fin_pose();
+    #[cfg(pile_usb)]
+    arch::arret::preparer();
     smp_stage!(Launch);
     etape_pose("Horloge et lancement des processeurs");
     crate::smp::launch();

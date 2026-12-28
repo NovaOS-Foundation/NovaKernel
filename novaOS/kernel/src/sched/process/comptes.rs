@@ -53,6 +53,12 @@ static ECHANGE: Mutex<Echange> = Mutex::new(Echange { tour: Tour::Libre, n: 0, o
 static FIN: AtomicBool = AtomicBool::new(false);
 /// Dernière ouverture de la clé annoncée au service.
 static CLE_VUE: AtomicU64 = AtomicU64::new(0);
+/// Le service attend une demande.
+static REPOS: AtomicBool = AtomicBool::new(false);
+/// Dernière frappe, en tics.
+static ACTIVITE: AtomicU64 = AtomicU64::new(0);
+/// Sans une frappe pendant ce temps, l'écran se verrouille.
+const INACTIVITE: u64 = 15 * 60 * HZ as u64;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Saisie {
@@ -164,10 +170,18 @@ fn superviser() {
             }
         }
         effacer(&mut ECHANGE.lock().octets);
+        accueil::service_perdu();
         hal::log(format_args!("COMPTES service fini : {issue:?}"));
     }
 }
 
+pub(super) fn en_marche() -> bool {
+    TITULAIRE.load(Ordering::Acquire) != 0
+}
+/// Le service n'a plus rien à faire ni à écrire.
+pub(super) fn au_repos() -> bool {
+    !en_marche() || REPOS.load(Ordering::Acquire) && !FIN.load(Ordering::Acquire)
+}
 pub(super) fn titulaire(pid: u64, cle: u64) -> bool {
     pid != 0 && cle != 0 && TITULAIRE.load(Ordering::Acquire) == pid && CLE.load(Ordering::Relaxed) == cle
 }
@@ -534,6 +548,21 @@ pub(super) fn appel(pid: Pid, demande: u64, adresse: u64) -> Result<u64, u64> {
             effacer(&mut b);
             Ok(0)
         }
+        fil::USB if adresse == 0 && detail <= 1 => {
+            usb::bloquer(detail == 1);
+            Ok(0)
+        }
+        fil::ACCUEIL if detail & 0xff <= fil::S_ILLISIBLE as usize && detail >> 8 <= fil::ACCUEIL_MAX => {
+            let mut b = [0; fil::ACCUEIL_MAX];
+            let n = detail >> 8;
+            if n != 0 {
+                recevoir(pid, adresse, &mut b[..n])?;
+            }
+            let message = question(&b[..n])?;
+            reposer();
+            accueil::repondre(detail as u32 & 0xff, CLE_VUE.load(Ordering::Acquire), &message);
+            Ok(0)
+        }
         fil::HEURE => Ok(maintenant()),
         fil::PLANIFIER => taches::planifier(pid, detail, adresse),
         _ => Err(BAD_ARGUMENT),
@@ -543,6 +572,7 @@ pub(super) fn appel(pid: Pid, demande: u64, adresse: u64) -> Result<u64, u64> {
 fn attendre(pid: Pid, adresse: u64) -> Result<u64, u64> {
     let rendre = |origine: u32, n: usize| Ok(u64::from(origine) << 32 | n as u64);
     loop {
+        REPOS.store(false, Ordering::Release);
         with(|s| threads::status(s))?;
         // La fin d'une session passe avant la demande de la suivante.
         if FIN.swap(false, Ordering::AcqRel) {
@@ -581,6 +611,11 @@ fn attendre(pid: Pid, adresse: u64) -> Result<u64, u64> {
         if ouverture != 0 && CLE_VUE.swap(ouverture, Ordering::AcqRel) != ouverture {
             return rendre(fil::DE_CLE, 0);
         }
+        if let Some(nom) = accueil::prendre_nom() {
+            livrer(pid, adresse, nom.as_bytes())?;
+            return rendre(fil::DE_CONNEXION, nom.len());
+        }
+        REPOS.store(true, Ordering::Release);
         sleep(1)
     }
 }
@@ -718,6 +753,14 @@ fn saisir(pid: Pid, adresse: u64, n: usize, visible: bool) -> Result<u64, u64> {
 /// que l'appelant possède la session interactive.
 pub(super) fn demander(pid: Pid, adresse: u64, n: u64) -> Result<u64, u64> {
     let n = usize::try_from(n).ok().filter(|n| (1..=fil::ECHANGE).contains(n)).ok_or(BAD_ARGUMENT)?;
+    // Une session ouverte pour les seules tâches ne parle jamais au nom de qui se connecte
+    // pendant ce temps.
+    if accueil::ouvert() {
+        let mut b = [0; crate::terminal::accounts::HEADER];
+        b[0] = crate::terminal::accounts::NOBODY;
+        livrer(pid, adresse, &b)?;
+        return Ok(b.len() as u64);
+    }
     // Les fichiers d'un compte sont ouverts : une fois ce compte parti, seule une nouvelle
     // session peut en connecter un autre.
     let pour = *OUVERTE_POUR.lock();
@@ -816,6 +859,40 @@ pub(crate) fn surveiller_cle() {
     if partie && verrouiller() {
         hal::log(format_args!("COMPTES cle de securite retiree"));
     }
+}
+/// Une touche d'un clavier admis vient d'être frappée.
+pub(crate) fn activite() {
+    ACTIVITE.store(ticks(), Ordering::Release);
+}
+/// Plus une frappe depuis [`INACTIVITE`] : l'écran d'un compte se masque. Sur l'écran de
+/// connexion, la saisie commencée est abandonnée. À appeler souvent.
+pub(crate) fn surveiller_inactivite() {
+    if ticks().saturating_sub(ACTIVITE.load(Ordering::Acquire)) < INACTIVITE {
+        return;
+    }
+    activite();
+    if verrouillee() {
+        return;
+    }
+    if verrouiller() {
+        return hal::log(format_args!("COMPTES aucune activite"));
+    }
+    let mut g = GARDE.lock();
+    if matches!(g.saisie, Saisie::Ouverte | Saisie::Validee | Saisie::Cle(_)) {
+        g.effacer();
+        g.cacher_qr();
+        g.saisie = Saisie::Annulee;
+    }
+    drop(g);
+    accueil::oublier();
+}
+/// Un texte est en train d'être tapé sous une question.
+pub(crate) fn saisit() -> bool {
+    GARDE.lock().saisie == Saisie::Ouverte
+}
+/// Quelqu'un est connecté.
+pub(crate) fn connecte() -> bool {
+    !GARDE.lock().nom.is_empty()
 }
 pub(crate) fn verrouillee() -> bool {
     GARDE.lock().verrou

@@ -410,13 +410,16 @@ fn autre_cle_au_demarrage_ecartee() {
 
 #[test]
 fn jamais_ouverte_seule_sans_certitude() {
-    // Deux clés : l'utilisateur choisit, même sur deux contrôleurs.
-    let mut a = allumage();
+    // Une seconde clé, arrivée après le démarrage : l'utilisateur choisit.
+    let mut a = Admission::neuve();
+    a.pret(1);
+    a.demander_support(1, 2, 6, 9, &mut code);
     a.interne(&mut code);
-    a.pret(0);
-    a.demander_support(0, 1, 3, 4, &mut code);
+    a.heure(DEMARRAGE_MS, &mut code);
+    a.demander_support(1, 3, 7, 10, &mut code);
+    a.connaitre_demarrage();
     a.heure(10 * SEULE_MS, &mut code);
-    assert_eq!((a.ordre(0), a.ordre(1), a.ouvre(0), a.ouvre(1)), (0, 0, false, false));
+    assert_eq!((a.ordre(1), a.ouvre(1), a.examine(1)), (0, false, false));
     assert!(matches!(a.message(), Message::QuestionSupport(..)));
     // Identité du démarrage inconnue.
     let mut a = Admission::neuve();
@@ -439,6 +442,80 @@ fn jamais_ouverte_seule_sans_certitude() {
     assert_eq!((a.ordre(1), a.ouvre(1)), (0, false));
 }
 
+/// Une seconde clé dès le démarrage, sur un autre contrôleur.
+fn deux_cles() -> Admission {
+    let mut a = allumage();
+    a.interne(&mut code);
+    a.pret(0);
+    assert!(a.demander_support(0, 1, 3, 4, &mut code));
+    a.heure(SEULE_MS - 1, &mut code);
+    assert_eq!((a.message(), a.ordre(0), a.ordre(1)), (Message::Pret, 0, 0));
+    a.heure(SEULE_MS, &mut code);
+    // Une à la fois, et rien d'autre à lire que l'identité du démarrage.
+    assert_eq!((a.message(), a.ordre(0), a.ordre(1)), (Message::Ecriture, ordre(fil::O_RECONNAITRE, 1, 4), 0));
+    assert!(a.examine(0) && !a.examine(1) && !a.ouvre(0) && !a.depose(0) && !a.garder(0, 1));
+    a
+}
+
+#[test]
+fn deux_cles_au_demarrage_la_bonne_trouvee() {
+    // L'autre d'abord : écartée, la clé restante s'ouvre comme si elle était seule.
+    let mut a = deux_cles();
+    a.conclure(0, 1, Err(9), &mut code);
+    assert_eq!((a.ordre(0), a.ordre(1)), (0, ordre(fil::O_ACCEPTER, 2, 9)));
+    assert!(a.garder(1, 2));
+    // La bonne d'abord : l'autre est vérifiée avant de l'ouvrir. Même ports bloqués.
+    let mut a = deux_cles();
+    a.bloquer(true, &mut code);
+    assert!(a.reconnaitre(0, 1, &mut code) && !a.reconnaitre(0, 1, &mut code));
+    assert_eq!((a.ordre(0), a.ordre(1), a.ouvre(0)), (0, ordre(fil::O_RECONNAITRE, 2, 9), false));
+    a.conclure(1, 2, Err(9), &mut code);
+    assert_eq!((a.ordre(0), a.ordre(1)), (ordre(fil::O_OUVRIR, 1, 4), 0));
+    assert!(a.ouvre(0) && !a.depose(0) && a.garder(0, 1));
+}
+
+#[test]
+fn copie_de_la_cle_au_demarrage_l_utilisateur_choisit() {
+    let deux = || {
+        let mut a = deux_cles();
+        a.reconnaitre(0, 1, &mut code);
+        a.ordre(1);
+        a.reconnaitre(1, 2, &mut code);
+        a.heure(10 * SEULE_MS, &mut code);
+        assert_eq!((a.message(), a.ordre(0), a.ordre(1)), (Message::QuestionSupport(3, true), 0, 0));
+        a
+    };
+    let mut a = deux();
+    a.heure(20 * SEULE_MS, &mut code);
+    assert!(a.repondre(true, &mut code));
+    assert_eq!(a.ordre(0), ordre(fil::O_OUVRIR, 1, 4));
+    assert!(a.garder(0, 1) && !a.garder(1, 2));
+    // L'une refusée, l'autre est seule.
+    let mut a = deux();
+    a.heure(20 * SEULE_MS, &mut code);
+    assert!(a.repondre(false, &mut code));
+    assert_eq!((a.ordre(0), a.ordre(1)), (ordre(fil::O_REFUSER, 1, 4), ordre(fil::O_OUVRIR, 2, 9)));
+    // Verrou : le pilote les avait admises, il doit les retirer.
+    let mut a = deux();
+    a.verrouiller(true, &mut code);
+    assert_eq!((a.ordre(0), a.ordre(1)), (ordre(fil::O_REFUSER, 1, 4), ordre(fil::O_REFUSER, 2, 9)));
+}
+
+#[test]
+fn examen_interrompu() {
+    // Partie, ou pilote tombé : l'autre reste, et s'ouvre seule.
+    for tombe in [false, true] {
+        let mut a = deux_cles();
+        if tombe { a.oublier(0, &mut code) } else { a.partir(0, 1, &mut code) }
+        assert_eq!((a.ordre(1), a.ouvre(1)), (ordre(fil::O_ACCEPTER, 2, 9), true));
+    }
+    // Verrouillée pendant l'examen : rien ne reste ouvert.
+    let mut a = deux_cles();
+    a.verrouiller(true, &mut code);
+    assert!(a.reconnaitre(0, 1, &mut code) && !a.ouvre(0));
+    assert_eq!((a.ordre(0), a.ordre(0)), (fil::O_VERROUILLER, ordre(fil::O_REFUSER, 1, 4)));
+}
+
 #[test]
 fn cle_seule_partie_ou_pilote_tombe() {
     let mut a = allumage();
@@ -449,4 +526,78 @@ fn cle_seule_partie_ou_pilote_tombe() {
     a.heure(SEULE_MS, &mut code);
     a.oublier(1, &mut code);
     assert_eq!((a.message(), a.ouvre(1)), (Message::NonReconnu(0), false));
+}
+
+#[test]
+fn ports_bloques() {
+    // Clavier admis, clé des comptes ouverte, second clavier du démarrage encore en question.
+    let mut a = premier();
+    a.pret(0);
+    a.connaitre_demarrage();
+    a.demander_support(0, 2, 5, 2, &mut code);
+    a.demander(0, 3, 6, 3, &mut code);
+    a.heure(1000, &mut code);
+    assert_eq!(a.ordre(0), ordre(fil::O_ACCEPTER, 2, 2));
+    assert!(a.garder(0, 2));
+    a.heure(9000, &mut code);
+    a.demander(0, 4, 7, 4, &mut code);
+    a.bloquer(true, &mut code);
+    // Le clavier branché après le démarrage est écarté, celui du démarrage attend toujours.
+    assert_eq!((a.ordre(0), a.ordre(0)), (ordre(fil::O_REFUSER, 4, 4), 0));
+    assert_eq!(a.message(), Message::Question(6, true));
+    a.heure(20_000, &mut code);
+    assert!(a.repondre(true, &mut code));
+    assert_eq!(a.ordre(0), ordre(fil::O_ACCEPTER, 3, 3));
+    // Plus rien de nouveau n'entre, et aucune question ne le propose.
+    a.demander(1, 1, 1, 5, &mut code);
+    a.demander_support(1, 2, 2, 6, &mut code);
+    assert_eq!((a.ordre(1), a.ordre(1)), (ordre(fil::O_REFUSER, 1, 5), ordre(fil::O_REFUSER, 2, 6)));
+    assert_eq!(a.message(), Message::Ecarte);
+    touche(&mut a, 1, 1, 4);
+    assert_eq!(a.frappe(), None);
+    // Les claviers et la clé des comptes servent toujours, journal compris.
+    touche(&mut a, 0, 1, 4);
+    touche(&mut a, 0, 3, 5);
+    assert_eq!((a.frappe(), a.frappe()), (Some((4, 0)), Some((5, 0))));
+    assert!(a.ecrire_comptes(0) && a.repondre(true, &mut code));
+}
+
+#[test]
+fn ports_bloques_cle_de_demarrage_rebranchee() {
+    let mut a = premier();
+    a.bloquer(true, &mut code);
+    assert_eq!(a.message(), Message::Bloques);
+    a.heure(9000, &mut code);
+    // La clé des comptes manque : un support se propose, jamais de lui-même.
+    a.demander_support(0, 2, 5, 2, &mut code);
+    a.demander_support(0, 3, 6, 3, &mut code);
+    a.heure(10_000, &mut code);
+    assert_eq!((a.message(), a.ordre(0)), (Message::QuestionSupport(5, false), 0));
+    assert!(a.repondre(true, &mut code));
+    // Ouvert pour remettre des comptes seulement, et les autres sont écartés.
+    assert_eq!((a.ordre(0), a.ordre(0)), (ordre(fil::O_ACCEPTER, 2, 2), ordre(fil::O_REFUSER, 3, 3)));
+    assert!(a.ouvre(0) && !a.depose(0));
+    a.conclure(0, 2, Err(9), &mut code);
+    assert_eq!(a.message(), Message::NonReconnu(9));
+    a.demander_support(0, 4, 5, 4, &mut code);
+    a.heure(11_000, &mut code);
+    assert!(a.repondre(true, &mut code) && a.garder(0, 4));
+    // Rendus, les ports redemandent un accord comme avant.
+    a.bloquer(false, &mut code);
+    assert_eq!(a.message(), Message::Debloques);
+    a.demander(1, 1, 1, 5, &mut code);
+    assert_eq!(a.message(), Message::Question(1, false));
+}
+
+#[test]
+fn ports_bloques_et_session_verrouillee() {
+    let mut a = premier();
+    a.bloquer(true, &mut code);
+    a.verrouiller(true, &mut code);
+    a.heure(9000, &mut code);
+    a.demander(1, 1, 1, 5, &mut code);
+    assert_eq!((a.ordre(1), a.ordre(1)), (fil::O_VERROUILLER, ordre(fil::O_REFUSER, 1, 5)));
+    a.verrouiller(false, &mut code);
+    a.demander(1, 2, 1, 6, &mut code);
+    assert_eq!((a.ordre(1), a.ordre(1)), (fil::O_DEVERROUILLER, ordre(fil::O_REFUSER, 2, 6)));
 }

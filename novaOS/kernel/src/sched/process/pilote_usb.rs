@@ -157,12 +157,16 @@ pub(crate) fn saisie() -> Option<impl FnMut() -> Option<char>> {
     Some(move || loop {
         superviseur.passer(true);
         comptes::surveiller_cle();
+        comptes::surveiller_inactivite();
         let frappe = if let Some(c) = interne.as_mut().and_then(Keyboard::try_char) {
             usb::interne();
             Some(c)
         } else {
             usb.composeur.suivant().or_else(|| usb::frappe().and_then(|f| usb.decoder(f)))
         };
+        if frappe.is_some() {
+            comptes::activite();
+        }
         match frappe {
             // Session verrouillée : aucune décision avant le mot de passe.
             Some('\u{f}' | '\u{e}' | VERROU) if comptes::verrouillee() => {}

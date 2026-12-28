@@ -1,6 +1,6 @@
 [package]
 name = "novaos"
-version = "0.26.9"
+version = "0.26.10"
 edition = "2024"
 publish = false
 
@@ -70,6 +70,8 @@ novafs-transactions-t3-probe = ["novafs-transactions-t3"]
 etapes-ecran = []
 # Banc : le pilote USB du noyau ordinaire sait aussi se comporter en programme hostile.
 pile-usb-hostile = []
+# Bancs automatiques, jamais publié : nsh s'ouvre sans compte, comme avant la 0.26.10.
+session-anonyme = []
 live-video-6a = []
 # Contre-épreuve BSP du prédiagnostic EFI privé. Aucune entrée d'activation.
 dynabook-remise = ["live-video-6a"]

@@ -6,7 +6,7 @@
 //! porte chaque écriture au pilote. La clé n'est ouverte qu'après l'accord de
 //! l'utilisateur ([`super::admission`]).
 extern crate alloc;
-use super::{ADMISSION, admettre, noter};
+use super::{ADMISSION, admettre, fil, noter};
 use crate::sched::{self, sync::Mutex};
 use alloc::vec::Vec;
 
@@ -78,7 +78,10 @@ pub(super) fn lire(i: usize, rang: usize) -> Option<u64> {
         return None;
     }
     let c = COMPTES.lock();
-    let Ecriture::Demandee(_) = c.ecriture else { return None };
+    let Ecriture::Demandee(n) = c.ecriture else { return None };
+    if rang == fil::COMPTES_PAGES as usize {
+        return Some(pages(&c.image[n * EMPLACEMENT..][..EMPLACEMENT], &c.sortie));
+    }
     let o = rang.checked_mul(8)?;
     Some(u64::from_le_bytes(c.sortie.get(o..o.checked_add(8)?)?.try_into().ok()?))
 }
@@ -98,6 +101,13 @@ pub(super) fn ecrits(i: usize, slot: u8, reussi: bool) {
     if !reussi {
         admettre(|a, t| a.perdre_comptes(i, slot, t));
     }
+}
+
+/// Un bit par page à écrire ou à relire : celles qui changent, et celles qui portent quelque chose.
+fn pages(avant: &[u8], apres: &[u8]) -> u64 {
+    const PAGE: usize = EMPLACEMENT / u64::BITS as usize;
+    let paires = avant.chunks_exact(PAGE).zip(apres.chunks_exact(PAGE));
+    paires.enumerate().filter(|(_, (a, b))| a != b || b.iter().any(|o| *o != 0)).fold(0, |m, (n, _)| m | 1 << n)
 }
 
 // --- Côté service ---------------------------------------------------------------

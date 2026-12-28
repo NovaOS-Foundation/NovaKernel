@@ -21,6 +21,8 @@ mod edu;
 #[cfg(pile_usb)]
 pub(crate) mod pilote_usb;
 #[cfg(pile_usb)]
+pub(crate) mod accueil;
+#[cfg(pile_usb)]
 pub(crate) mod session_pc;
 #[cfg(pile_usb)]
 pub(crate) mod comptes;

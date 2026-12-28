@@ -5,7 +5,7 @@
 //! Aucun client n'envoie de contrôle : ceux reconnus ici viennent du noyau.
 use crate::{
     hardware::{framebuffer::{Police, Screen}, usb},
-    sched::{Guard, process::comptes},
+    sched::{Guard, process::{accueil, comptes}},
 };
 use alloc::{string::String, vec::Vec};
 use core::{cell::UnsafeCell, fmt};
@@ -246,9 +246,9 @@ pub(crate) fn output(texte: &str) -> fmt::Result {
     .unwrap_or_else(|| crate::arch::serial::output(texte))
 }
 
-/// Des frappes attendent une session.
+/// Des frappes attendent une session, ou quelqu'un l'écran de connexion.
 pub(crate) fn attendue() -> bool {
-    avec(|g| g.nombre != 0).unwrap_or(false)
+    avec(|g| g.nombre != 0).unwrap_or(false) || accueil::pressante()
 }
 /// Une ligne a été tapée puis lue par la session en cours.
 pub(crate) fn a_servi() -> bool {
@@ -260,13 +260,15 @@ fn a_repondu() -> bool {
     avec(|g| g.dialogue == 3).unwrap_or(false)
 }
 
-/// Rien de ce qu'un compte a affiché ne reste après lui, page du plein écran comprise.
+/// Rien de ce qu'un compte a affiché ou tapé ne reste après lui, page du plein écran comprise.
 pub(crate) fn effacer() {
     avec(|g| {
         g.cases.fill(VIDE);
         for page in ["\x1b[?1049h", "\x1b[?1049l", "\x1b[0m", "\x1b[2J\x1b[H"] {
             g.controle(page);
         }
+        g.nombre = 0;
+        g.touches.fill(0);
         g.change = true;
     });
 }
@@ -319,6 +321,9 @@ struct Affichage {
     message: Option<usb::Message>,
     /// Session verrouillée : rien de la session n'est dessiné.
     masque: bool,
+    /// Écran de connexion, avec ses lignes déjà dessinées.
+    accueil: bool,
+    page: [accueil::Ligne; accueil::LIGNES],
     /// Question du service des comptes, par-dessus la ligne du curseur.
     question: String,
     /// Le QR code d'un secret est à l'écran.
@@ -357,7 +362,7 @@ impl Affichage {
             unsafe { *GRILLE.0.get() = Some(grille) };
         }
         let mut a = Self {
-            ecran, police, colonnes, vu, ligne, curseur: NULLE_PART, plein: false, couvert: None, message: None, masque: false, question: String::new(), qr: false,
+            ecran, police, colonnes, vu, ligne, curseur: NULLE_PART, plein: false, couvert: None, message: None, masque: false, accueil: false, page: Default::default(), question: String::new(), qr: false,
             #[cfg(feature = "etapes-ecran")]
             reussi: false,
             papier, encre, dossier, avis, couleurs,
@@ -368,6 +373,7 @@ impl Affichage {
     /// Page de l'invite sous l'en-tête, ou programme sur tout l'écran.
     fn page(&mut self, plein: bool) {
         (self.plein, self.couvert) = (plein, None);
+        self.page = Default::default();
         self.vu.fill(VIDE);
         self.curseur = NULLE_PART;
         self.ecran.fill(0, 0, self.ecran.width, self.ecran.height, self.papier);
@@ -389,7 +395,7 @@ impl Affichage {
     fn comptes(&mut self) {
         let masque = comptes::verrouillee();
         if masque != self.masque {
-            self.masque = masque;
+            (self.masque, self.accueil) = (masque, false);
             self.question.clear();
             self.qr = false;
             if masque {
@@ -402,6 +408,15 @@ impl Affichage {
             }
         }
         if !masque {
+            let accueil = accueil::ouvert();
+            if accueil != self.accueil {
+                self.accueil = accueil;
+                self.question.clear();
+                self.qr = false;
+                // Un avis déjà lu par quelqu'un d'autre reste affiché : il parle de l'USB, pas de lui.
+                self.page(false);
+                avec(|g| g.change = true);
+            }
             self.code_qr();
         }
         let question = comptes::ligne();
@@ -453,7 +468,7 @@ impl Affichage {
             let pas = (place.min(self.ecran.width / 3) / modules).min(8);
             if pas >= 2 {
                 let taille = modules * pas;
-                let ligne = avec(|g| g.y).unwrap_or(0) + ENTETE + 1;
+                let ligne = if self.accueil { accueil::LIGNES } else { avec(|g| g.y).unwrap_or(0) } + ENTETE + 1;
                 let haut = if ligne * h > self.ecran.height / 2 { (ENTETE + 1) * h } else { self.ecran.height - taille - h };
                 let gauche = self.ecran.width - taille - self.police.colonne();
                 self.ecran.fill(gauche, haut, taille, taille, self.encre);
@@ -533,10 +548,24 @@ impl Affichage {
             self.ecran.fill(px, py + h - 3, l - 1, 3, self.encre);
         }
     }
+    /// Les lignes de l'écran de connexion qui ont changé.
+    fn connexion(&mut self) {
+        let page = accueil::page(&self.question);
+        for (n, ligne) in page.iter().enumerate() {
+            if self.page[n] != *ligne {
+                self.entete(ENTETE + 1 + n, &ligne.0, if ligne.1 { self.avis } else { self.encre });
+            }
+        }
+        self.page = page;
+        self.avis_usb();
+    }
     fn rafraichir(&mut self) {
         self.comptes();
         if self.masque {
             return;
+        }
+        if self.accueil {
+            return self.connexion();
         }
         #[cfg(feature = "etapes-ecran")]
         if !self.reussi && a_repondu() {
@@ -620,7 +649,7 @@ pub(crate) fn servir(ecran: Screen, mut suivante: impl FnMut() -> Option<char>) 
     loop {
         // Toutes les frappes arrivées, puis un seul dessin.
         while let Some(ch) = suivante() {
-            if !comptes::frappe(ch) {
+            if !comptes::frappe(ch) && !accueil::frappe(ch) {
                 transmettre(ch);
             }
         }

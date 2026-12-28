@@ -10,6 +10,10 @@ mod q35_dmar;
 #[cfg(any(test, all(target_arch = "x86_64", feature = "vtd-lab")))]
 pub(crate) use q35_dmar::Q35Dmar;
 
+/// Extinction depuis l'écran de connexion d'un PC.
+#[cfg(any(test, pile_usb))]
+#[path = "acpi/arret.rs"]
+pub(crate) mod arret;
 #[path = "acpi/iort.rs"]
 mod iort;
 #[path = "acpi/tables.rs"]

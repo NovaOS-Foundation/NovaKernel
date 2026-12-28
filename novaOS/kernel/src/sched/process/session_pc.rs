@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 //! Sessions nsh d'un PC, l'une après l'autre : services ordinaires sur un disque NovaFS.
 //!
-//! Sans compte connecté, le disque est en mémoire. Avec un compte, c'est la partition des
-//! fichiers de la clé de démarrage, et le service de fichiers reçoit du noyau l'identité
-//! qu'il doit servir. Changer de compte change toujours de session : aucun fichier ouvert
+//! Sans compte connecté, aucune session : l'écran de connexion (`accueil.rs`) attend. Avec un
+//! compte, le disque est la partition des fichiers de la clé de démarrage, et le service de
+//! fichiers reçoit du noyau l'identité qu'il doit servir. Changer de compte change toujours de session : aucun fichier ouvert
 //! ne passe de l'un à l'autre.
 use super::*;
 use crate::{hardware::{block::{cle, memoire}, usb::{self, fichiers}}, sched::sync::Mutex, terminal_pc};
@@ -60,12 +60,35 @@ fn veiller() -> bool {
     ok
 }
 
+/// Bancs seulement : une session sans compte s'ouvre à la place de l'écran de connexion.
+const ANONYME: bool = cfg!(feature = "session-anonyme");
+/// Secondes laissées aux écritures en cours avant d'éteindre.
+const ECRITURES: u64 = 15;
+
+/// Plus aucun programme de session, volume rendu : le PC peut s'éteindre.
+fn arreter(choix: accueil::Choix) {
+    let fin = ticks() + ECRITURES * u64::from(HZ);
+    while (!comptes::au_repos() || usb::message() == usb::Message::Ecriture) && ticks() < fin {
+        sleep(1);
+    }
+    if choix == accueil::Choix::Eteindre {
+        crate::arch::arret::eteindre();
+        accueil::rater("Ce PC ne s'éteint pas tout seul. Tout est enregistré : garde son bouton appuyé.");
+    } else {
+        crate::arch::arret::redemarrer();
+        accueil::rater("Ce PC ne redémarre pas tout seul. Tout est enregistré : garde son bouton appuyé.");
+    }
+}
+
 fn superviser() {
     let mut pertes = 0;
     let mut echecs = 0;
     // Ouverture de la clé dont les fichiers n'ont pas pu être montés.
     let mut illisible = 0;
     let mut pret = disque_neuf();
+    if !ANONYME {
+        accueil::ouvrir("");
+    }
     while pret {
         let qui = comptes::identite();
         let compte = comptes::compte(&qui);
@@ -83,8 +106,19 @@ fn superviser() {
             }
             continue;
         }
+        if compte == 0 && !ANONYME {
+            match accueil::alimentation() {
+                Some(choix) => arreter(choix),
+                None => sleep(1),
+            }
+            continue;
+        }
         let sur_cle = compte != 0 && ouverture != 0 && ouverture != illisible;
         if compte != 0 {
+            if !ANONYME {
+                terminal_pc::effacer();
+                accueil::fermer();
+            }
             terminal_pc::annoncer(if sur_cle {
                 "Tes fichiers sont sur la clé, dans ton dossier. « logout » les ferme."
             } else if ouverture != 0 {
@@ -126,6 +160,15 @@ fn superviser() {
             terminal_pc::annoncer("");
             continue;
         }
+        if !ANONYME {
+            // Les fichiers en mémoire partent avec leur compte. Un disque qui ne s'ouvre pas aussi.
+            if !sur_cle {
+                pret = disque_neuf();
+            }
+            comptes::fin_de_session();
+            accueil::ouvrir(if ok || servie { "Session terminée." } else { "La session ne s'est pas ouverte. Recommence." });
+            continue;
+        }
         comptes::fin_de_session();
         if ok || servie {
             pertes = 0;
@@ -149,6 +192,7 @@ fn superviser() {
             terminal_pc::annoncer("La session ne s'ouvre pas. Nouvel essai.");
         }
     }
+    accueil::fermer();
     terminal_pc::annoncer("Session indisponible. Éteins le PC pour recommencer.");
 }
 

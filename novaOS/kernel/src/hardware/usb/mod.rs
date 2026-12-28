@@ -395,6 +395,10 @@ pub(crate) fn connaitre_demarrage() {
 pub(crate) fn verrouiller(oui: bool) {
     admettre(|a, t| a.verrouiller(oui, t));
 }
+/// Ports bloqués par un administrateur, ou rendus.
+pub(crate) fn bloquer(oui: bool) {
+    admettre(|a, t| a.bloquer(oui, t));
+}
 pub(crate) fn verrouillee() -> bool {
     ADMISSION.lock().verrouillee()
 }
@@ -440,6 +444,9 @@ pub(crate) fn phrase(m: Message) -> alloc::string::String {
         Message::JournalRefuse(m) => format!("Journal non écrit : {}.", journal::motif(m)),
         Message::Verrouille => "Nouveaux appareils USB interdits. Windows+L : autoriser.".into(),
         Message::Deverrouille => "Nouveaux appareils USB examinés à nouveau.".into(),
+        Message::Bloques => "Ports USB bloqués par un administrateur.".into(),
+        Message::Debloques => "Ports USB débloqués. Rebranche un appareil pour t'en servir.".into(),
+        Message::Ecarte => "Appareil USB refusé : ports bloqués par un administrateur.".into(),
         Message::Appareil(c) => format!("Appareil USB refusé (classe {c:02x})."),
         Message::Cle => "Clé de sécurité prête.".into(),
         Message::ClePartie => "Clé de sécurité retirée.".into(),
@@ -451,7 +458,7 @@ pub(crate) fn phrase(m: Message) -> alloc::string::String {
 /// Le journal pendant un dépôt accordé. Pour écrire les comptes, l'identité du disque seule.
 fn journal_permis(i: usize, rang: usize) -> bool {
     let a = ADMISSION.lock();
-    a.depose(i) || matches!(rang, fil::J_DISQUE | fil::J_DISQUE_2) && (a.ouvre(i) || a.comptes().is_some_and(|(de, _)| de == i))
+    a.depose(i) || matches!(rang, fil::J_DISQUE | fil::J_DISQUE_2) && (a.ouvre(i) || a.examine(i) || a.comptes().is_some_and(|(de, _)| de == i))
 }
 /// Sans garder l'admission : [`comptes`] la prend après son propre verrou.
 fn ouvre(i: usize) -> bool {
@@ -606,6 +613,7 @@ fn apprendre(i: usize, nature: u8, slot: u8, port: u8, v: u64) -> bool {
             admettre(|a, t| a.conclure(i, slot, issue, t));
             true
         }
+        fil::A_RECONNU => admettre(|a, t| a.reconnaitre(i, slot, t)),
         fil::A_COMPTES => comptes::remettre(i, slot),
         fil::A_COMPTES_ECRITS => {
             comptes::ecrits(i, slot, v as u8 == 1 && v >> 16 == 0);
@@ -664,6 +672,7 @@ fn consigner(detail: u32, v: u64) {
         fil::A_DEMANDE_SUPPORT => noter(format_args!("USB support bloque slot={slot} port={port} : a accepter")),
         fil::A_JOURNAL => noter(format_args!("USB journal slot={slot} emplacement={} vidage={} motif={}", v & 0xff, v >> 8 & 1, v >> 16 & 0xff)),
         fil::A_SUPPORT => noter(format_args!("USB support ouvert slot={slot} blocs={v}")),
+        fil::A_RECONNU => noter(format_args!("USB cle de demarrage reconnue slot={slot}")),
         fil::A_COMPTES => noter(format_args!("USB comptes remis slot={slot}")),
         fil::A_COMPTES_ECRITS => noter(format_args!("USB comptes ecrits={} vidage={} motif={}", v & 1, v >> 8 & 1, v >> 16 & 0xff)),
         fil::A_FICHIERS => noter(format_args!("USB fichiers slot={slot} pages={v}")),
