@@ -11,8 +11,8 @@ use alloc::vec::Vec;
 
 /// Un peu plus que le pilote, qui abandonne le premier.
 const DUREE_S: u64 = 70;
-/// Une clé rend la main sitôt l'échange annulé.
-const ANNULATION_S: u64 = 3;
+/// Une clé rend la main sitôt l'échange annulé, mais le pilote peut finir une écriture avant.
+const ANNULATION_S: u64 = 10;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tour {
@@ -159,6 +159,7 @@ pub(crate) fn echanger(branchement: u64, demande: &[u8], mut suivre: impl FnMut(
             // Elle ne sert plus à rien avant d'être rebranchée.
             noter(format_args!("USB cle de securite muette"));
             partir(i, 0);
+            admettre(|a, _| a.dire(Message::CleMuette));
             break None;
         }
         sched::sleep(1);

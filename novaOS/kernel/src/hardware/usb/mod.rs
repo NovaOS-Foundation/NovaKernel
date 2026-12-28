@@ -436,6 +436,7 @@ pub(crate) fn phrase(m: Message) -> alloc::string::String {
         Message::Appareil(c) => format!("Appareil USB refusé (classe {c:02x})."),
         Message::Cle => "Clé de sécurité prête.".into(),
         Message::ClePartie => "Clé de sécurité retirée.".into(),
+        Message::CleMuette => "Clé de sécurité muette : débranche-la, puis rebranche-la.".into(),
         Message::Panne => "USB arrêté après plusieurs pannes.".into(),
     }
 }

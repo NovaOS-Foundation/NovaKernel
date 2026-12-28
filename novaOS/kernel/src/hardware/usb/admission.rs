@@ -100,6 +100,8 @@ pub enum Message {
     /// Clé de sécurité branchée, puis retirée. Elle ne demande aucun accord.
     Cle,
     ClePartie,
+    /// Sans réponse : elle ne sert plus avant d'être rebranchée.
+    CleMuette,
 }
 
 struct Anneau<T, const N: usize> {

@@ -620,7 +620,11 @@ fn attendre_cle(pid: Pid, adresse: u64, n: usize, entree: bool) -> Result<u64, u
     recevoir(pid, adresse, &mut b[..8 + n])?;
     let sauf = u64::from_le_bytes(b[..8].try_into().unwrap());
     montrer_cle(question(&b[8..8 + n])?, entree)?;
-    usb::cle::chercher(true);
+    // Une clé déjà servie n'a pas à être cherchée : les ports écartés restent en paix.
+    let k = usb::cle::presente();
+    if k == 0 || k == sauf {
+        usb::cle::chercher(true);
+    }
     let trouvee = loop {
         if !cle_attendue() {
             break 0;
@@ -651,6 +655,10 @@ fn echanger_cle(pid: Pid, adresse: u64, n: usize, demande: usize) -> Result<u64,
     let r = usb::cle::echanger(branchement, &b[8 + n..], cle_attendue);
     match (finir_cle(), r) {
         (Saisie::Cle(_), Some(mut r)) => {
+            // Issue d'une commande CTAP2, sans secret. Celles d'une carte commencent par zéro.
+            if b[8 + n] != 0 && r[0] != 0 {
+                hal::log(format_args!("COMPTES cle de securite commande={:02x} erreur={:02x}", b[8 + n], r[0]));
+            }
             let ecrit = livrer(pid, adresse, &r);
             effacer(&mut r);
             ecrit.map(|()| r.len() as u64)
