@@ -800,9 +800,17 @@ impl UserSpace {
 }
 
 /// Les images mutées restent des octets du banc. Le parseur doit les rejeter avant tout mapping.
+/// Un programme relogeable (ET_DYN) est vérifié à une base tirée comme pour un vrai chargement.
 pub(crate) fn check_elf_headers(image: &[u8]) {
-    assert!(Elf::parse(image, 0).is_ok());
-    let ph = u64::from_le_bytes(image[32..40].try_into().unwrap()) as usize;
+    let base = code_base(image);
+    assert!(Elf::parse(image, base).is_ok());
+    // Un type d'image ne passe jamais pour l'autre.
+    assert!(Elf::parse(image, if base == 0 { PAGE } else { 0 }).is_err());
+    let table = u64::from_le_bytes(image[32..40].try_into().unwrap()) as usize;
+    let count = usize::from(u16::from_le_bytes([image[56], image[57]]));
+    // PHDR peut précéder les segments chargés : seuls ceux-ci sont mutés.
+    let mut loads = (0..count).map(|i| table + i * 56).filter(|&h| image[h..h + 4] == [1, 0, 0, 0]);
+    let (ph, second) = (loads.next().unwrap(), loads.next().unwrap());
     let va = u64::from_le_bytes(image[ph + 16..ph + 24].try_into().unwrap());
     let mut trial = image.to_vec();
     for (offset, value) in [
@@ -812,18 +820,18 @@ pub(crate) fn check_elf_headers(image: &[u8]) {
         (ph + 8, u64::MAX),
         (ph + 16, u64::MAX - 1),
         (ph + 16, 0xffff_8000_0000_0000),
-        (ph + 16, DATA),
+        (ph + 16, DATA.wrapping_sub(base)),
         (ph + 32, u64::MAX),
         (ph + 48, 3),
-        (ph + 56 + 16, va),
+        (second + 16, va),
         (ph + 8, 1),
     ] {
         trial[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-        assert!(Elf::parse(&trial, 0).is_err());
+        assert!(Elf::parse(&trial, base).is_err(), "en-tête accepté : octet {offset}, valeur {value:#x}");
         trial[offset..offset + 8].copy_from_slice(&image[offset..offset + 8]);
     }
     trial[ph + 4..ph + 8].copy_from_slice(&7u32.to_le_bytes());
-    assert!(Elf::parse(&trial, 0).is_err());
-    assert!(Elf::parse(&image[..63], 0).is_err());
-    assert!(Elf::parse(&image[..ph + 55], 0).is_err());
+    assert!(Elf::parse(&trial, base).is_err());
+    assert!(Elf::parse(&image[..63], base).is_err());
+    assert!(Elf::parse(&image[..table + count * 56 - 1], base).is_err());
 }
