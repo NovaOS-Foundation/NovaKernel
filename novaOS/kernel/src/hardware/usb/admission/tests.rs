@@ -191,6 +191,24 @@ fn ordres_bornes() {
     assert!(a.sourd(0));
 }
 
+#[test]
+fn hub_plein_de_claviers_ne_rend_pas_le_pilote_sourd() {
+    let n = SLOTS as u8 - 1;
+    let mut a = Admission::neuve();
+    for s in 1..=n {
+        assert!(a.demander(0, s, 1, s.into(), &mut code));
+        assert_eq!(a.ordre(0), ordre(fil::O_EPROUVER, s.into(), s.into()));
+    }
+    // Code perdu, puis un nouveau : tous les claviers restants sont éprouvés d'un coup.
+    (0..3).for_each(|_| taper(&mut a, 0, 1, [0; 6]));
+    a.heure(PAUSE_MAX_MS, &mut code);
+    assert!(!a.sourd(0));
+    // De même quand un administrateur bloque les ports.
+    a.interne(&mut code);
+    a.bloquer(true, &mut code);
+    assert!(!a.sourd(0));
+}
+
 // --- Clés et disques ---------------------------------------------------------------
 
 const ISSUE: Result<(u8, bool), u8> = Ok((3, true));

@@ -14,7 +14,9 @@ use epreuve::{CHIFFRES, Epreuve, Etape};
 pub const CONTROLEURS: usize = 4;
 /// Slots ouverts au plus par le pilote, numérotés à partir de un.
 const SLOTS: usize = 33;
-const ORDRES: usize = 16;
+/// Ordres en attente par pilote. Un code perdu ou des ports bloqués en donnent un par slot d'un
+/// seul coup : un hub chargé de claviers ne doit pas faire passer le pilote pour sourd.
+const ORDRES: usize = 4 * SLOTS;
 const FRAPPES: usize = 64;
 /// Codes faux permis pour un code affiché, tous claviers confondus.
 const FAUX: u8 = 3;

@@ -177,11 +177,12 @@ fn valeurs_fermees() {
     for v in [0, 2, 0xffff] {
         assert_eq!(r.ecrire32(IR + 8, v, arrete), Err(Refus::Valeur));
     }
-    // Sonnettes : aucun flux, aucun endpoint nul, commande seule au slot 0.
+    // Sonnettes : sans flux ou sur le premier (UAS), aucun endpoint nul, commande seule au slot 0.
     assert_eq!(r.ecrire32(DB, 0, marche), Ok(Ecriture::Simple));
     assert_eq!(r.ecrire32(DB, 1, marche), Err(Refus::Valeur));
     assert_eq!(r.ecrire32(DB + 4, 31, marche), Ok(Ecriture::Simple));
-    for v in [0, 32, 1 << 16 | 1] {
+    assert_eq!(r.ecrire32(DB + 4, 1 << 16 | 1, marche), Ok(Ecriture::Simple));
+    for v in [0, 32, 2 << 16 | 1] {
         assert_eq!(r.ecrire32(DB + 4, v, marche), Err(Refus::Valeur));
     }
     assert_eq!(r.ecrire32(DB + 4 * 65, 1, marche), Err(Refus::Registre));
