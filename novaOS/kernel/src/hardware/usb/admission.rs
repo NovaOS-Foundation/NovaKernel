@@ -15,7 +15,8 @@ pub const CONTROLEURS: usize = 4;
 /// Slots ouverts au plus par le pilote, numérotés à partir de un.
 const SLOTS: usize = 33;
 /// Ordres en attente par pilote. Un code perdu ou des ports bloqués en donnent un par slot d'un
-/// seul coup : un hub chargé de claviers ne doit pas faire passer le pilote pour sourd.
+/// seul coup, et un hub qui se rebranche en boucle autant à chaque fois : ceux d'un appareil
+/// parti sont donc retirés, sinon le pilote passerait pour sourd.
 const ORDRES: usize = 4 * SLOTS;
 const FRAPPES: usize = 64;
 /// Codes faux permis pour un code affiché, tous claviers confondus.
@@ -169,6 +170,19 @@ impl<T: Copy, const N: usize> Anneau<T, N> {
         self.n -= 1;
         Some(x)
     }
+    /// Ne garde que ce que `f` accepte, dans le même ordre.
+    fn garder(&mut self, f: impl Fn(T) -> bool) {
+        for _ in 0..self.n {
+            if let Some(x) = self.prendre().filter(|x| f(*x)) {
+                self.poser(x);
+            }
+        }
+    }
+}
+impl<T: Copy + PartialEq, const N: usize> Anneau<T, N> {
+    fn contient(&self, x: T) -> bool {
+        (0..self.n).any(|k| self.v[(self.tete + k) % N] == x)
+    }
 }
 
 pub struct Admission {
@@ -240,8 +254,18 @@ impl Admission {
         }
     }
     fn viser(&mut self, i: usize, slot: u8, nature: u64) {
-        let date = self.places[i][slot as usize].date;
-        self.commander(i, nature | u64::from(slot) << 8 | date << 16);
+        let ordre = nature | u64::from(slot) << 8 | self.places[i][slot as usize].date << 16;
+        if nature == fil::O_REFUSER {
+            self.oublier_ordres(i, slot);
+        }
+        if !self.ordres[i].contient(ordre) {
+            self.commander(i, ordre);
+        }
+    }
+    /// Retire les ordres en attente qui visent l'appareil de ce slot : parti ou refusé, plus
+    /// aucun ne vaut.
+    fn oublier_ordres(&mut self, i: usize, slot: u8) {
+        self.ordres[i].garder(|o| (o >> 8) as u8 != slot || matches!(o & 0xff, fil::O_HOSTILE | fil::O_CLE_CHERCHER));
     }
     /// Remet d'accord les places, le code et la question. Sans clavier autorisé,
     /// un seul code pour tous : celui qui le recopie est admis, quel que soit
@@ -400,6 +424,7 @@ impl Admission {
                 self.fait = Message::NonReconnu(RETIRE);
             }
             self.liberer(i, slot);
+            self.oublier_ordres(i, slot);
         }
         self.revoir(tirer);
     }

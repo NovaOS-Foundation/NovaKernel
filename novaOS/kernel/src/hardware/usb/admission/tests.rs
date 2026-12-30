@@ -209,6 +209,38 @@ fn hub_plein_de_claviers_ne_rend_pas_le_pilote_sourd() {
     assert!(!a.sourd(0));
 }
 
+#[test]
+fn hub_qui_se_rebranche_en_boucle_ne_rend_pas_le_pilote_sourd() {
+    let n = SLOTS as u8 - 1;
+    let mut a = Admission::neuve();
+    // Le pilote, occupé ailleurs, ne prend aucun ordre.
+    for tour in 0..50u64 {
+        (1..=n).for_each(|s| assert!(a.demander(0, s, 1, tour * 100 + u64::from(s), &mut code)));
+        assert!(!a.sourd(0));
+        if tour < 49 {
+            (1..=n).for_each(|s| a.partir(0, s, &mut code));
+        }
+    }
+    // Restent les seuls ordres du dernier branchement, dans l'ordre.
+    for s in 1..=n {
+        assert_eq!(a.ordre(0), ordre(fil::O_EPROUVER, s.into(), 4900 + u64::from(s)));
+    }
+    assert_eq!(a.ordre(0), 0);
+}
+#[test]
+fn refuser_remplace_les_ordres_du_meme_appareil() {
+    let mut a = Admission::neuve();
+    assert!(a.demander(0, 1, 1, 7, &mut code));
+    assert!(a.demander(0, 2, 1, 8, &mut code));
+    a.verrouiller(true, &mut code);
+    a.verrouiller(false, &mut code);
+    a.viser(0, 1, fil::O_REFUSER);
+    assert_eq!(a.ordre(0), ordre(fil::O_EPROUVER, 2, 8));
+    assert_eq!(a.ordre(0), fil::O_VERROUILLER);
+    assert_eq!(a.ordre(0), fil::O_DEVERROUILLER);
+    assert_eq!(a.ordre(0), ordre(fil::O_REFUSER, 1, 7));
+}
+
 // --- Clés et disques ---------------------------------------------------------------
 
 const ISSUE: Result<(u8, bool), u8> = Ok((3, true));
