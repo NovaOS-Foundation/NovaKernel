@@ -240,6 +240,22 @@ fn refuser_remplace_les_ordres_du_meme_appareil() {
     assert_eq!(a.ordre(0), fil::O_DEVERROUILLER);
     assert_eq!(a.ordre(0), ordre(fil::O_REFUSER, 1, 7));
 }
+#[test]
+fn verrouiller_remplace_les_verrous_en_attente() {
+    let mut a = Admission::neuve();
+    assert!(a.demander(0, 1, 1, 7, &mut code));
+    a.verrouiller(true, &mut code);
+    a.ordonner(0, fil::O_CLE_CHERCHER | 1 << 8);
+    for _ in 0..4 * ORDRES {
+        a.verrouiller(false, &mut code);
+        a.verrouiller(true, &mut code);
+    }
+    a.verrouiller(false, &mut code);
+    assert!(!a.sourd(0));
+    // Le verrou passe toujours, puis son contraire ; le reste garde sa place.
+    let recus: [u64; 5] = core::array::from_fn(|_| a.ordre(0));
+    assert_eq!(recus, [ordre(fil::O_EPROUVER, 1, 7), fil::O_CLE_CHERCHER | 1 << 8, fil::O_VERROUILLER, fil::O_DEVERROUILLER, 0]);
+}
 
 // --- Clés et disques ---------------------------------------------------------------
 

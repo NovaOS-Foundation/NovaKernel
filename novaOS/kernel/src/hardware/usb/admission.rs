@@ -644,6 +644,11 @@ impl Admission {
         }
         self.fait = if oui { Message::Verrouille } else { Message::Deverrouille };
         for i in 0..CONTROLEURS {
+            if oui {
+                // Il remet tout à zéro : ceux qui attendent encore ne feraient qu'occuper le
+                // pilote, qui relit chaque appareil à chaque fois.
+                self.ordres[i].garder(|o| !matches!(o & 0xff, fil::O_VERROUILLER | fil::O_DEVERROUILLER));
+            }
             self.commander(i, if oui { fil::O_VERROUILLER } else { fil::O_DEVERROUILLER });
         }
         self.revoir(tirer);
