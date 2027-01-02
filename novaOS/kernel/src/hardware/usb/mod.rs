@@ -678,7 +678,9 @@ fn consigner(detail: u32, v: u64) {
         fil::A_FICHIERS => noter(format_args!("USB fichiers slot={slot} pages={v}")),
         fil::A_FICHIERS_FAITS => noter(format_args!("USB fichiers perdus slot={slot} motif={}", v >> 16 & 0xff)),
         fil::A_CLE => noter(format_args!("USB cle de securite prete slot={slot} port={port}")),
-        fil::A_CLE_FAITE => noter(format_args!("USB cle de securite echange octets={} motif={}", v as u32, v >> 32)),
+        // Échec : motif du pilote, et le code que la clé a donné si elle a refusé.
+        fil::A_CLE_FAITE if v >> 32 != 0 => noter(format_args!("USB cle de securite echange manque motif={} code={:02x}", v >> 32, v as u8)),
+        fil::A_CLE_FAITE => noter(format_args!("USB cle de securite echange octets={} motif=0", v as u32)),
         fil::A_REFUS => noter(format_args!("USB refuse port={port} classe={:06x}", v & 0xff_ffff)),
         fil::A_ECHEC => noter(format_args!("USB echec port={port} cause={v:x}")),
         fil::A_DEPART => noter(format_args!("USB depart slot={slot}")),
